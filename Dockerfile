@@ -2,6 +2,7 @@ FROM python:3.12-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    DEBIAN_FRONTEND=noninteractive \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     ECOTEK_DATA_DIR=/app/cloud_data \
     PORT=7860
@@ -10,9 +11,14 @@ WORKDIR /app
 
 COPY requirements-cloud.txt .
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates fonts-dejavu-core \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        fonts-dejavu-core \
+        libatomic1 \
+        libglib2.0-0 \
+        libgomp1 \
     && pip install --no-cache-dir -r requirements-cloud.txt \
-    && playwright install --with-deps chromium \
+    && playwright install --with-deps --only-shell chromium \
     && chmod -R a+rX /ms-playwright \
     && rm -rf /var/lib/apt/lists/*
 
