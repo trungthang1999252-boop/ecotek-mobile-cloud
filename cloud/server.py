@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextvars
 import hashlib
 import hmac
 import importlib
@@ -35,7 +36,12 @@ def _compute_ui_version() -> str:
         return "cloud001"
 
 
-def _set_auth_cookie(response: Response, token: str) -> None:
+def _is_https_request(request: Request) -> bool:
+    xfp = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return xfp == "https" or request.url.scheme == "https"
+
+
+def _set_auth_cookie(response: Response, token: str, is_https: bool = False) -> None:
     q_tok = urllib.parse.quote(token, safe="")
     response.set_cookie(
         key=COOKIE_NAME,
@@ -43,7 +49,8 @@ def _set_auth_cookie(response: Response, token: str) -> None:
         max_age=31536000,
         path="/",
         httponly=True,
-        samesite="lax",
+        secure=bool(is_https),
+        samesite="none" if is_https else "lax",
     )
 
 
@@ -101,7 +108,12 @@ def create_app(
             return (urllib.parse.unquote(cookie_val), False)
         return ("", False)
 
+    _https_ctx: contextvars.ContextVar[bool] = contextvars.ContextVar(
+        "ecotek_https_req", default=False
+    )
+
     def _check_auth(request: Request) -> tuple[bool, Optional[str]]:
+        _https_ctx.set(_is_https_request(request))
         cand, from_query = _extract_token(request)
         if not _is_valid_token(cand):
             return (False, None)
@@ -118,7 +130,7 @@ def create_app(
             headers=_NO_STORE_HEADERS,
         )
         if cookie_tok is not None:
-            _set_auth_cookie(resp, cookie_tok)
+            _set_auth_cookie(resp, cookie_tok, is_https=_https_ctx.get())
         return resp
 
     @asynccontextmanager
@@ -171,6 +183,8 @@ def create_app(
 
     @app.post("/api/auth/login")
     async def auth_login(request: Request) -> Response:
+        is_https = _is_https_request(request)
+        _https_ctx.set(is_https)
         ct = (request.headers.get("content-type") or "").lower()
         raw = await request.body()
         token_val = ""
@@ -197,14 +211,21 @@ def create_app(
 
         if is_json:
             return _json({"ok": True}, status_code=200, cookie_tok=token_val)
-        resp = RedirectResponse(url="/", status_code=303)
-        _set_auth_cookie(resp, token_val)
+        q_tok = urllib.parse.quote(token_val, safe="")
+        resp = RedirectResponse(url=f"/?token={q_tok}", status_code=303)
+        _set_auth_cookie(resp, token_val, is_https=is_https)
         return resp
 
     @app.post("/api/auth/logout")
-    async def auth_logout() -> JSONResponse:
+    async def auth_logout(request: Request) -> JSONResponse:
+        is_https = _is_https_request(request)
         resp = JSONResponse({"ok": True}, headers=_NO_STORE_HEADERS)
-        resp.delete_cookie(COOKIE_NAME, path="/")
+        resp.delete_cookie(
+            COOKIE_NAME,
+            path="/",
+            secure=bool(is_https),
+            samesite="none" if is_https else "lax",
+        )
         return resp
 
     @app.get("/")
@@ -223,7 +244,7 @@ def create_app(
         )
         resp = HTMLResponse(html_str, status_code=200, headers=_NO_STORE_HEADERS)
         if cookie_tok is not None:
-            _set_auth_cookie(resp, cookie_tok)
+            _set_auth_cookie(resp, cookie_tok, is_https=_https_ctx.get())
         return resp
 
     @app.get("/manifest.json")
@@ -296,7 +317,7 @@ def create_app(
             return _json({"error": err or "no_frame"}, status_code=status)
         resp = Response(content=data, media_type="image/jpeg", headers=_NO_STORE_HEADERS)
         if cookie_tok is not None:
-            _set_auth_cookie(resp, cookie_tok)
+            _set_auth_cookie(resp, cookie_tok, is_https=_https_ctx.get())
         return resp
 
     @app.post("/api/activate")

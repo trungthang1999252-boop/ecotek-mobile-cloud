@@ -3,11 +3,14 @@ FROM python:3.12-slim-bookworm
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     DEBIAN_FRONTEND=noninteractive \
+    HOME=/home/user \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     ECOTEK_DATA_DIR=/app/cloud_data \
     PORT=7860
 
 WORKDIR /app
+
+RUN useradd -m -u 1000 user
 
 COPY requirements-cloud.txt .
 RUN apt-get update \
@@ -26,7 +29,11 @@ COPY src/ ./src/
 COPY cloud/ ./cloud/
 COPY cloud_app.py .
 
-RUN mkdir -p /app/cloud_data && chmod -R 777 /app/cloud_data
+RUN mkdir -p /app/cloud_data /home/user/.cache \
+    && chown -R user:user /app/cloud_data /home/user \
+    && chmod -R 777 /app/cloud_data
+
+USER user
 
 EXPOSE 7860
 

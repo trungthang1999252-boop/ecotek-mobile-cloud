@@ -1,3 +1,13 @@
+---
+title: EcoTek Cloud Studio
+emoji: 🚗
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # EcoTek LTX Multi-Session Studio
 
 Ứng dụng desktop Windows hỗ trợ đăng nhập và học **nhiều tài khoản cùng lúc** trên trang `https://hoclythuyetlaixe.eco-tek.com.vn/` với các phiên trình duyệt **tách biệt hoàn toàn** (dùng nhân Microsoft Edge WebView2 có sẵn trên Windows, hỗ trợ tốt video H.264/MP4/AAC/HLS).
