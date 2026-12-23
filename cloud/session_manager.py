@@ -1,0 +1,1302 @@
+"""Async Playwright multi-context browser manager for standalone EcoTek Cloud PWA."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import logging
+import os
+import re
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable, Optional
+from urllib.parse import urlparse
+
+from PIL import Image
+from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
+
+from src.config_store import (
+    DEFAULT_URL,
+    LOGIN_URL,
+    AccountItem,
+    ConfigStore,
+    clamp_zoom,
+)
+from src.lesson_timer import (
+    LESSON_TIMER_PROBE_JS,
+    LessonTimerState,
+    parse_probe_result,
+    sort_accounts_by_countdown,
+)
+from src.scroll_pin import (
+    SCROLL_PIN_CAPTURE_JS,
+    SCROLL_PIN_OBSERVER_JS,
+    ScrollPinState,
+    build_scroll_restore_js,
+    is_lesson_url,
+)
+
+logger = logging.getLogger(__name__)
+
+FRAME_CACHE_TTL = 0.15  # seconds
+VIEWPORT_WIDTH = 1024
+VIEWPORT_HEIGHT = 720
+_AUTO_LOGIN_JS_TMPL = r"""((cccd) => {
+  const hasCaptcha = Boolean(document.querySelector('iframe[src*="captcha"], .g-recaptcha, .cf-turnstile, .h-captcha'));
+  if (hasCaptcha) return { status: 'captcha' };
+  const form = document.querySelector('form.oe_login_form, form[action*="/web/login"]');
+  const uInput = document.querySelector('input#login, input[name="login"]');
+  const pInput = document.querySelector('input#password, input[name="password"]');
+  if (!form || !uInput || !pInput) return { status: 'no_form' };
+  const setVal = (el, val) => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+    if (setter) setter.call(el, val); else el.value = val;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  setVal(uInput, cccd);
+  setVal(pInput, cccd);
+  const btn = form.querySelector('button[type="submit"], input[type="submit"]');
+  if (btn) btn.click(); else form.submit();
+  return { status: 'submitted' };
+})"""
+
+_WEB_BOOST_STYLE_ID = "__ecotek_btn_boost__"
+_WEB_BOOST_CSS = """
+button:not([disabled]),
+[role="button"]:not([aria-disabled="true"]),
+a.btn,
+a.button,
+.btn,
+.button,
+.ant-btn,
+.el-button,
+.v-btn,
+.MuiButtonBase-root,
+.page-link,
+.pagination a,
+.pagination button,
+.nav-link,
+.nav-item > a,
+[role="tab"],
+.slick-arrow,
+.swiper-button-next,
+.swiper-button-prev,
+.carousel-control-prev,
+.carousel-control-next,
+input[type="button"],
+input[type="submit"] {
+  min-height: 36px !important;
+  min-width: 36px !important;
+  font-size: max(14px, 1em) !important;
+  line-height: 1.25 !important;
+  cursor: pointer !important;
+  box-sizing: border-box !important;
+}
+"""
+
+
+def _read_int_file(path: Path) -> Optional[int]:
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw or raw == "max":
+        return None
+    try:
+        val = int(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def detect_memory_limits() -> tuple[int, int]:
+    """Return (ram_used_mb, ram_limit_mb) safely on Linux containers or (0, 0) on Windows."""
+    if os.name == "nt":
+        return (0, 0)
+
+    limit_mb = 0
+    for cg_path in (
+        Path("/sys/fs/cgroup/memory.max"),
+        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    ):
+        val = _read_int_file(cg_path)
+        if val is not None and val < (1 << 48):
+            limit_mb = max(1, val // (1024 * 1024))
+            break
+
+    if limit_mb == 0:
+        try:
+            meminfo = Path("/proc/meminfo").read_text(encoding="utf-8")
+            m = re.search(r"MemTotal:\s+(\d+)\s+kB", meminfo)
+            if m:
+                limit_mb = max(1, int(m.group(1)) // 1024)
+        except OSError:
+            pass
+
+    used_kb = 0
+    my_pid = os.getpid()
+    proc_root = Path("/proc")
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                status_txt = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            name_m = re.search(r"^Name:\s+(\S+)", status_txt, re.M)
+            ppid_m = re.search(r"^PPid:\s+(\d+)", status_txt, re.M)
+            rss_m = re.search(r"^VmRSS:\s+(\d+)\s+kB", status_txt, re.M)
+            if not rss_m:
+                continue
+            proc_name = (name_m.group(1) if name_m else "").lower()
+            ppid = int(ppid_m.group(1)) if ppid_m else -1
+            if (
+                pid == my_pid
+                or ppid == my_pid
+                or any(tok in proc_name for tok in ("chrom", "headless_shell", "msedge"))
+            ):
+                used_kb += int(rss_m.group(1))
+    except OSError:
+        pass
+
+    return (used_kb // 1024, limit_mb)
+
+
+def _resize_jpeg_bytes(raw_data: bytes, max_w: int, quality: int) -> bytes:
+    try:
+        with Image.open(io.BytesIO(raw_data)) as img:
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            if max_w > 0 and img.width > max_w:
+                target_h = max(100, int(round(img.height * (max_w / float(img.width)))))
+                resampling = getattr(Image, "Resampling", Image).BILINEAR
+                img = img.resize((max_w, target_h), resampling)
+            out = io.BytesIO()
+            img.save(out, format="JPEG", quality=quality, optimize=False)
+            return out.getvalue()
+    except Exception:
+        return raw_data
+
+
+def _atomic_write_text(target: Path, text: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(target.parent), prefix=f".{target.stem}_", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+class CloudBrowserPane:
+    """Isolated Playwright BrowserContext + Page representing one student session."""
+
+    def __init__(self, manager: CloudSessionManager, account: AccountItem) -> None:
+        self._manager = manager
+        self.account_id = account.id
+        self.account_name = account.name
+        self.account_note = account.note
+        self.account_cccd = account.effective_cccd
+        self.profile_name = account.profile_name
+        self.muted = bool(account.muted)
+        self.zoom = clamp_zoom(account.zoom)
+
+        self.context: Optional[BrowserContext] = None
+        self.page: Optional[Page] = None
+        self.initialized: bool = False
+        self.status: str = "idle"  # idle | loading | ready | error
+        self.init_error: str = ""
+        self.page_title: str = ""
+        self.current_url: str = DEFAULT_URL
+        self.login_status: str = ""  # "" | logging_in | logged_in | captcha | error
+        self.can_go_back: bool = False
+        self.can_go_forward: bool = False
+        self.last_activity_mono: float = time.monotonic()
+
+        self.lesson_timer = LessonTimerState()
+        self.scroll_pin = ScrollPinState()
+        self.lock = asyncio.Lock()
+
+        self._raw_cache: Optional[tuple[float, bytes]] = None
+        self._resized_cache: dict[tuple[int, int], tuple[float, bytes]] = {}
+
+    @property
+    def state_file(self) -> Path:
+        return self._manager.sessions_dir / f"{self.profile_name}.json"
+
+    def sync_metadata(self, account: AccountItem) -> None:
+        self.account_name = account.name
+        self.account_note = account.note
+        self.account_cccd = account.effective_cccd
+        self.muted = bool(account.muted)
+        self.zoom = clamp_zoom(account.zoom)
+
+    def invalidate_frame_cache(self) -> None:
+        self._raw_cache = None
+        self._resized_cache.clear()
+
+    def _safe_storage_state_arg(self) -> Optional[str]:
+        sf = self.state_file
+        if not sf.exists():
+            return None
+        try:
+            parsed = json.loads(sf.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict) and "cookies" in parsed:
+                return str(sf)
+        except Exception:
+            pass
+        return None
+
+    async def _apply_page_enhancements(self) -> None:
+        page = self.page
+        if page is None or page.is_closed():
+            return
+        try:
+            if self._manager.store.web_button_boost:
+                await page.evaluate(
+                    """([sid, css]) => {
+                        if (!document.head || document.getElementById(sid)) return;
+                        const st = document.createElement('style');
+                        st.id = sid;
+                        st.textContent = css;
+                        document.head.appendChild(st);
+                    }""",
+                    [_WEB_BOOST_STYLE_ID, _WEB_BOOST_CSS],
+                )
+        except Exception:
+            pass
+
+        try:
+            if abs(self.zoom - 1.0) > 0.01:
+                await page.evaluate(
+                    "(z) => { if (document.documentElement) document.documentElement.style.zoom = String(z); }",
+                    self.zoom,
+                )
+        except Exception:
+            pass
+
+        try:
+            await page.evaluate(
+                "(m) => { document.querySelectorAll('video, audio').forEach(el => { el.muted = m; }); }",
+                self.muted,
+            )
+        except Exception:
+            pass
+
+        try:
+            url = page.url or self.current_url
+            if self._manager.store.pin_scroll_enabled and is_lesson_url(url):
+                await page.evaluate(SCROLL_PIN_OBSERVER_JS)
+                if self.scroll_pin.pinned:
+                    await page.evaluate(build_scroll_restore_js(self.scroll_pin))
+        except Exception:
+            pass
+
+    async def ensure_initialized(
+        self,
+        initial_url: Optional[str] = None,
+        auto_sleep_idle: bool = True,
+    ) -> tuple[bool, str]:
+        async with self.lock:
+            if self.initialized and self.page is not None and not self.page.is_closed():
+                self.last_activity_mono = time.monotonic()
+                return (True, "")
+
+            ok_cap, cap_err = await self._manager.ensure_tab_capacity(
+                exclude_id=self.account_id,
+                auto_sleep_idle=auto_sleep_idle,
+            )
+            if not ok_cap:
+                self.init_error = cap_err
+                return (False, cap_err)
+
+            browser = await self._manager.ensure_browser()
+            storage_arg = self._safe_storage_state_arg()
+            target_url = initial_url or self._manager.default_url
+
+            self.status = "loading"
+            self.init_error = ""
+            try:
+                ctx_kwargs: dict[str, Any] = {
+                    "viewport": {"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
+                    "locale": "vi-VN",
+                    "timezone_id": "Asia/Ho_Chi_Minh",
+                    "ignore_https_errors": False,
+                }
+                if storage_arg:
+                    ctx_kwargs["storage_state"] = storage_arg
+                ctx = await browser.new_context(**ctx_kwargs)
+                page = await ctx.new_page()
+                page.set_default_timeout(15000)
+
+                self.context = ctx
+                self.page = page
+
+                def _on_frame_nav(frame) -> None:
+                    if frame == page.main_frame:
+                        new_url = frame.url or self.current_url
+                        if new_url != self.current_url:
+                            self.current_url = new_url
+                            self.invalidate_frame_cache()
+
+                def _on_dom_ready() -> None:
+                    asyncio.create_task(self._apply_page_enhancements())
+
+                def _on_load() -> None:
+                    self.status = "ready"
+                    asyncio.create_task(self._refresh_meta_and_timer())
+
+                page.on("framenavigated", _on_frame_nav)
+                page.on("domcontentloaded", _on_dom_ready)
+                page.on("load", _on_load)
+
+                self.initialized = True
+                self.last_activity_mono = time.monotonic()
+
+                try:
+                    await page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
+                    self.current_url = page.url or target_url
+                    self.page_title = await page.title()
+                    self.status = "ready"
+                except Exception as nav_exc:
+                    self.current_url = page.url or target_url
+                    self.status = "error" if self.current_url == "about:blank" else "ready"
+                    self.init_error = str(nav_exc)
+                    logger.warning("Initial goto warning for %s: %s", self.profile_name, nav_exc)
+
+                await self._apply_page_enhancements()
+                await self._refresh_meta_and_timer_unlocked()
+                return (True, "")
+            except Exception as exc:
+                logger.error("Failed initializing context %s: %s", self.profile_name, exc)
+                self.initialized = False
+                self.status = "error"
+                self.init_error = str(exc)
+                await self._close_context_unlocked()
+                return (False, str(exc))
+
+    async def _close_context_unlocked(self) -> None:
+        ctx = self.context
+        self.context = None
+        self.page = None
+        self.initialized = False
+        self.status = "idle"
+        self.invalidate_frame_cache()
+        if ctx is not None:
+            try:
+                await ctx.close()
+            except Exception:
+                pass
+
+    async def save_storage_state(self) -> None:
+        async with self.lock:
+            await self._save_storage_state_unlocked()
+
+    async def _save_storage_state_unlocked(self) -> None:
+        if not self.initialized or self.context is None:
+            return
+        try:
+            state_obj = await self.context.storage_state()
+            _atomic_write_text(
+                self.state_file,
+                json.dumps(state_obj, ensure_ascii=False),
+            )
+        except Exception as exc:
+            logger.debug("save_storage_state failed for %s: %s", self.profile_name, exc)
+
+    async def sleep_tab(self) -> bool:
+        async with self.lock:
+            if not self.initialized:
+                return True
+            await self._save_storage_state_unlocked()
+            await self._close_context_unlocked()
+            self.lesson_timer.clear()
+            return True
+
+    async def logout_tab(self) -> bool:
+        async with self.lock:
+            if self.context is not None:
+                try:
+                    await self.context.clear_cookies()
+                except Exception:
+                    pass
+                if self.page is not None and not self.page.is_closed():
+                    try:
+                        await self.page.evaluate(
+                            "() => { try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} }"
+                        )
+                    except Exception:
+                        pass
+            try:
+                if self.state_file.exists():
+                    self.state_file.unlink()
+            except OSError:
+                pass
+            self.lesson_timer.clear()
+            self.scroll_pin.clear()
+            self.login_status = ""
+            self.invalidate_frame_cache()
+            if self.initialized and self.page is not None and not self.page.is_closed():
+                try:
+                    await self.page.goto(
+                        self._manager.login_url, wait_until="domcontentloaded", timeout=20000
+                    )
+                    self.current_url = self.page.url
+                    self.page_title = await self.page.title()
+                except Exception:
+                    pass
+            return True
+
+    async def _refresh_meta_and_timer(self) -> None:
+        if self.lock.locked():
+            return
+        async with self.lock:
+            await self._refresh_meta_and_timer_unlocked()
+
+    async def _refresh_meta_and_timer_unlocked(self) -> None:
+        page = self.page
+        if not self.initialized or page is None or page.is_closed():
+            return
+        try:
+            self.current_url = page.url or self.current_url
+            self.page_title = await page.title()
+        except Exception:
+            pass
+        try:
+            raw = await page.evaluate(LESSON_TIMER_PROBE_JS)
+            if isinstance(raw, dict):
+                self.lesson_timer.update_from_probe(raw)
+            elif raw is not None:
+                self.lesson_timer.update_from_probe(parse_probe_result(json.dumps(raw)))
+        except Exception:
+            pass
+        try:
+            self.can_go_back = bool(await page.evaluate("() => window.history.length > 1"))
+        except Exception:
+            pass
+
+    async def capture_jpeg(
+        self, max_w: int = 0, quality: int = 75
+    ) -> tuple[Optional[bytes], Optional[str]]:
+        w = max(200, min(1920, int(max_w))) if max_w and int(max_w) > 0 else 0
+        q = max(30, min(90, int(quality or 75)))
+        want_transform = w > 0 or q != 75
+        now = time.monotonic()
+
+        if want_transform:
+            rc = self._resized_cache.get((w, q))
+            if rc is not None and (now - rc[0]) < FRAME_CACHE_TTL:
+                return (rc[1], None)
+        elif self._raw_cache is not None and (now - self._raw_cache[0]) < FRAME_CACHE_TTL:
+            return (self._raw_cache[1], None)
+
+        async with self.lock:
+            now = time.monotonic()
+            raw_data: Optional[bytes] = None
+            if want_transform:
+                rc = self._resized_cache.get((w, q))
+                if rc is not None and (now - rc[0]) < FRAME_CACHE_TTL:
+                    return (rc[1], None)
+            if self._raw_cache is not None and (now - self._raw_cache[0]) < FRAME_CACHE_TTL:
+                raw_data = self._raw_cache[1]
+
+            if raw_data is None:
+                if not self.initialized or self.page is None or self.page.is_closed():
+                    return (None, "not_initialized")
+                try:
+                    raw_data = await self.page.screenshot(type="jpeg", quality=75)
+                    self._raw_cache = (time.monotonic(), raw_data)
+                except Exception as exc:
+                    return (None, str(exc))
+
+            if not want_transform:
+                return (raw_data, None)
+
+            transformed = await asyncio.to_thread(_resize_jpeg_bytes, raw_data, w, q)
+            self._resized_cache[(w, q)] = (time.monotonic(), transformed)
+            return (transformed, None)
+
+    async def dispatch_tap(self, nx: float, ny: float) -> bool:
+        async with self.lock:
+            if not self.initialized or self.page is None or self.page.is_closed():
+                return False
+            vp = self.page.viewport_size or {"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT}
+            cx = max(0.0, min(1.0, float(nx))) * float(vp["width"])
+            cy = max(0.0, min(1.0, float(ny))) * float(vp["height"])
+            self.last_activity_mono = time.monotonic()
+            await self.page.mouse.click(round(cx, 1), round(cy, 1))
+            self.invalidate_frame_cache()
+        await asyncio.sleep(0.08)
+        await self._refresh_meta_and_timer()
+        return True
+
+    async def dispatch_scroll(self, nx: float, ny: float, delta_y: float) -> bool:
+        async with self.lock:
+            if not self.initialized or self.page is None or self.page.is_closed():
+                return False
+            vp = self.page.viewport_size or {"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT}
+            cx = max(0.0, min(1.0, float(nx))) * float(vp["width"])
+            cy = max(0.0, min(1.0, float(ny))) * float(vp["height"])
+            dy = max(-1500.0, min(1500.0, float(delta_y)))
+            self.last_activity_mono = time.monotonic()
+            await self.page.mouse.move(round(cx, 1), round(cy, 1))
+            await self.page.mouse.wheel(0, dy)
+            self.invalidate_frame_cache()
+            if self._manager.store.pin_scroll_enabled and is_lesson_url(self.current_url):
+                try:
+                    raw = await self.page.evaluate(SCROLL_PIN_CAPTURE_JS)
+                    if isinstance(raw, dict):
+                        self.scroll_pin.update_from_capture(raw)
+                except Exception:
+                    pass
+        return True
+
+    async def dispatch_text(self, text: str) -> bool:
+        if not text:
+            return False
+        async with self.lock:
+            if not self.initialized or self.page is None or self.page.is_closed():
+                return False
+            self.last_activity_mono = time.monotonic()
+            await self.page.keyboard.insert_text(str(text))
+            self.invalidate_frame_cache()
+            return True
+
+    async def dispatch_key(self, key_name: str) -> bool:
+        if key_name not in ("Enter", "Backspace", "Tab", "Escape"):
+            return False
+        async with self.lock:
+            if not self.initialized or self.page is None or self.page.is_closed():
+                return False
+            self.last_activity_mono = time.monotonic()
+            await self.page.keyboard.press(key_name)
+            self.invalidate_frame_cache()
+        if key_name == "Enter":
+            await asyncio.sleep(0.15)
+            await self._refresh_meta_and_timer()
+        return True
+
+    async def navigate(self, action: str, url: str = "") -> bool:
+        act = (action or "").lower().strip()
+        if not self.initialized:
+            target = url if (act == "goto" and url) else self._manager.default_url
+            ok, _ = await self.ensure_initialized(initial_url=target)
+            return ok
+
+        async with self.lock:
+            page = self.page
+            if page is None or page.is_closed():
+                return False
+            self.last_activity_mono = time.monotonic()
+            try:
+                if act == "back":
+                    await page.go_back(wait_until="domcontentloaded", timeout=15000)
+                elif act == "forward":
+                    await page.go_forward(wait_until="domcontentloaded", timeout=15000)
+                elif act == "reload":
+                    await page.reload(wait_until="domcontentloaded", timeout=20000)
+                elif act == "home":
+                    await page.goto(
+                        self._manager.default_url, wait_until="domcontentloaded", timeout=20000
+                    )
+                elif act == "goto":
+                    parsed = urlparse(url.strip())
+                    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                        return False
+                    await page.goto(url.strip(), wait_until="domcontentloaded", timeout=20000)
+                else:
+                    return False
+                self.current_url = page.url or self.current_url
+                self.page_title = await page.title()
+                self.status = "ready"
+                self.invalidate_frame_cache()
+            except Exception as exc:
+                logger.debug("navigate(%s) failed for %s: %s", act, self.profile_name, exc)
+                return False
+        await self._refresh_meta_and_timer()
+        return True
+
+    async def apply_zoom(self, zoom: float) -> None:
+        self.zoom = clamp_zoom(zoom)
+        async with self.lock:
+            if self.initialized and self.page is not None and not self.page.is_closed():
+                try:
+                    await self.page.evaluate(
+                        "(z) => { if (document.documentElement) document.documentElement.style.zoom = String(z); }",
+                        self.zoom,
+                    )
+                    self.invalidate_frame_cache()
+                except Exception:
+                    pass
+
+    async def apply_mute(self, muted: bool) -> None:
+        self.muted = bool(muted)
+        async with self.lock:
+            if self.initialized and self.page is not None and not self.page.is_closed():
+                try:
+                    await self.page.evaluate(
+                        "(m) => { document.querySelectorAll('video, audio').forEach(el => { el.muted = m; }); }",
+                        self.muted,
+                    )
+                except Exception:
+                    pass
+
+    async def start_auto_login(self, cccd: str) -> str:
+        """Navigate to EcoTek login and submit the 12-digit CCCD once as user & password."""
+        digits = "".join(ch for ch in str(cccd or "") if ch.isdigit())
+        if len(digits) != 12:
+            self.login_status = "error"
+            return "error"
+
+        self.login_status = "logging_in"
+        ok, _ = await self.ensure_initialized(initial_url=self._manager.login_url)
+        if not ok or self.page is None:
+            self.login_status = "error"
+            return "error"
+
+        async with self.lock:
+            page = self.page
+            if page is None or page.is_closed():
+                self.login_status = "error"
+                return "error"
+            try:
+                if "/web/login" not in (page.url or "").lower():
+                    await page.goto(
+                        self._manager.login_url,
+                        wait_until="domcontentloaded",
+                        timeout=20000,
+                    )
+                res = await page.evaluate(_AUTO_LOGIN_JS_TMPL, digits)
+                res_status = str((res or {}).get("status") or "error")
+                if res_status == "captcha":
+                    self.login_status = "captcha"
+                    self.invalidate_frame_cache()
+                    return "captcha"
+                if res_status == "no_form":
+                    if "/web/login" not in (page.url or "").lower():
+                        self.login_status = "logged_in"
+                        await self._save_storage_state_unlocked()
+                    else:
+                        self.login_status = "error"
+                    self.invalidate_frame_cache()
+                    return self.login_status
+
+                if res_status == "submitted":
+                    for _ in range(12):
+                        await asyncio.sleep(0.5)
+                        cur = (page.url or "").lower()
+                        if "/web/login" not in cur:
+                            self.current_url = page.url or self.current_url
+                            self.page_title = await page.title()
+                            self.login_status = "logged_in"
+                            self.invalidate_frame_cache()
+                            await self._save_storage_state_unlocked()
+                            return "logged_in"
+                    self.current_url = page.url or self.current_url
+                    self.login_status = "error"
+                    self.invalidate_frame_cache()
+                    return "error"
+
+                self.login_status = "error"
+                return "error"
+            except Exception as exc:
+                logger.warning("Auto-login error for %s: %s", self.profile_name, exc)
+                self.login_status = "error"
+                return "error"
+
+
+class CloudSessionManager:
+    """Manages ConfigStore accounts, isolated Playwright contexts, and background timers."""
+
+    def __init__(
+        self,
+        data_dir: Path | str,
+        default_url: str = DEFAULT_URL,
+        login_url: str = LOGIN_URL,
+        browser_channel: Optional[str] = None,
+    ) -> None:
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.sessions_dir = self.data_dir / "sessions"
+        self.sessions_dir.mkdir(parents=True, exist_ok=True)
+
+        self.store = ConfigStore(self.data_dir)
+        self.default_url = default_url
+        self.login_url = login_url
+        self._browser_channel = (
+            browser_channel
+            if browser_channel is not None
+            else os.environ.get("ECOTEK_BROWSER_CHANNEL", "").strip() or None
+        )
+
+        _, ram_limit_mb = detect_memory_limits()
+        env_low = os.environ.get("ECOTEK_LOW_MEM", "").strip()
+        self.low_mem: bool = (env_low == "1") or (
+            env_low != "0" and 0 < ram_limit_mb <= 1024
+        )
+        raw_max_tabs = os.environ.get("ECOTEK_MAX_OPEN_TABS", "").strip()
+        if raw_max_tabs.isdigit():
+            self.max_open_tabs = max(1, min(20, int(raw_max_tabs)))
+        else:
+            self.max_open_tabs = 4 if self.low_mem else 12
+
+        self._started_mono = time.monotonic()
+        self._playwright: Optional[Playwright] = None
+        self._browser: Optional[Browser] = None
+        self._browser_lock = asyncio.Lock()
+        self._capacity_lock = asyncio.Lock()
+        self._bg_task: Optional[asyncio.Task] = None
+        self._stop_event = asyncio.Event()
+
+        self._panes: dict[str, CloudBrowserPane] = {}
+        self._batch_login_queue: list[tuple[str, str]] = []
+        self._sync_panes_from_store()
+
+    def _sync_panes_from_store(self) -> None:
+        valid_ids = {acc.id for acc in self.store.accounts}
+        for stale_id in [k for k in self._panes if k not in valid_ids]:
+            self._panes.pop(stale_id, None)
+        for acc in self.store.accounts:
+            pane = self._panes.get(acc.id)
+            if pane is None:
+                self._panes[acc.id] = CloudBrowserPane(self, acc)
+            else:
+                pane.sync_metadata(acc)
+
+    async def start(self) -> None:
+        self._stop_event.clear()
+        if self._bg_task is None or self._bg_task.done():
+            self._bg_task = asyncio.create_task(self._bg_loop(), name="EcoTekCloudBgLoop")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._bg_task is not None and not self._bg_task.done():
+            self._bg_task.cancel()
+            try:
+                await self._bg_task
+            except asyncio.CancelledError:
+                pass
+        self._bg_task = None
+
+        for pane in list(self._panes.values()):
+            try:
+                await pane.sleep_tab()
+            except Exception:
+                pass
+
+        async with self._browser_lock:
+            if self._browser is not None:
+                try:
+                    await self._browser.close()
+                except Exception:
+                    pass
+                self._browser = None
+            if self._playwright is not None:
+                try:
+                    await self._playwright.stop()
+                except Exception:
+                    pass
+                self._playwright = None
+
+    async def ensure_browser(self) -> Browser:
+        async with self._browser_lock:
+            if self._browser is not None and self._browser.is_connected():
+                return self._browser
+            if self._playwright is None:
+                self._playwright = await async_playwright().start()
+
+            args = [
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--disable-software-rasterizer",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--disable-default-apps",
+                "--disable-translate",
+                "--metrics-recording-only",
+                "--no-first-run",
+                "--mute-audio",
+                "--disable-background-timer-throttling",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+            ]
+            if self.low_mem:
+                args.extend(
+                    [
+                        "--renderer-process-limit=2",
+                        "--js-flags=--max-old-space-size=192",
+                    ]
+                )
+
+            channels: list[Optional[str]] = (
+                [self._browser_channel]
+                if self._browser_channel
+                else [None, "msedge", "chrome"]
+            )
+            last_exc: Optional[Exception] = None
+            for ch in channels:
+                try:
+                    if ch:
+                        self._browser = await self._playwright.chromium.launch(
+                            headless=True, channel=ch, args=args
+                        )
+                    else:
+                        self._browser = await self._playwright.chromium.launch(
+                            headless=True, args=args
+                        )
+                    logger.info("Playwright Chromium launched (channel=%s, low_mem=%s)", ch or "bundled", self.low_mem)
+                    return self._browser
+                except Exception as exc:
+                    last_exc = exc
+                    logger.debug("Playwright launch failed for channel=%s: %s", ch, exc)
+
+            raise RuntimeError(f"Unable to launch Playwright Chromium: {last_exc}")
+
+    def open_tab_count(self) -> int:
+        return sum(1 for p in self._panes.values() if p.initialized)
+
+    async def ensure_tab_capacity(
+        self, exclude_id: str, auto_sleep_idle: bool = True
+    ) -> tuple[bool, str]:
+        async with self._capacity_lock:
+            open_panes = [
+                p
+                for p in self._panes.values()
+                if p.initialized and p.account_id != exclude_id
+            ]
+            if len(open_panes) < self.max_open_tabs:
+                return (True, "")
+            if not auto_sleep_idle:
+                return (False, "max_tabs_reached")
+
+            # Prefer sleeping an inactive pane that has no running lesson countdown.
+            candidates = [
+                p for p in open_panes if p.account_id != self.store.active_account_id
+            ]
+            idle_no_timer = [
+                p for p in candidates if not p.lesson_timer.has_lesson
+            ]
+            pool = idle_no_timer
+            if not pool:
+                return (False, "max_tabs_reached")
+
+            pool.sort(key=lambda p: p.last_activity_mono)
+            victim = pool[0]
+            logger.info(
+                "Auto-sleeping idle tab %s (%s) to honor max_open_tabs=%d",
+                victim.account_name,
+                victim.account_id,
+                self.max_open_tabs,
+            )
+            await victim.sleep_tab()
+            return (True, "")
+
+    async def _bg_loop(self) -> None:
+        tick = 0
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.sleep(2.5)
+                if self._stop_event.is_set():
+                    break
+                tick += 1
+
+                # Refresh active lesson timers & page metadata.
+                for pane in list(self._panes.values()):
+                    if self._stop_event.is_set():
+                        break
+                    if pane.initialized and pane.page is not None and not pane.page.is_closed():
+                        await pane._refresh_meta_and_timer()
+
+                # Save storage state every ~30s so sessions survive restarts.
+                if tick % 12 == 0:
+                    for pane in list(self._panes.values()):
+                        if pane.initialized:
+                            await pane.save_storage_state()
+
+                # Process 1 queued batch login per tick (~1.5-2.5s staggered).
+                if self._batch_login_queue:
+                    acc_id, cccd = self._batch_login_queue.pop(0)
+                    pane = self._panes.get(acc_id)
+                    if pane is not None:
+                        await pane.start_auto_login(cccd)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.debug("Background loop warning: %s", exc)
+
+    def _ordered_accounts(self) -> list[AccountItem]:
+        if not self.store.auto_sort_by_timer:
+            return list(self.store.accounts)
+
+        def _lookup(acc: AccountItem):
+            pane = self._panes.get(acc.id)
+            if pane is None:
+                return (False, None)
+            return (pane.initialized, pane.lesson_timer)
+
+        return sort_accounts_by_countdown(self.store.accounts, _lookup)
+
+    def build_state(self) -> dict[str, Any]:
+        self._sync_panes_from_store()
+        ram_used, ram_limit = detect_memory_limits()
+        ordered = self._ordered_accounts()
+        accounts_out: list[dict[str, Any]] = []
+        for idx, acc in enumerate(ordered, start=1):
+            pane = self._panes.get(acc.id)
+            is_init = bool(pane is not None and pane.initialized)
+            has_timer = bool(pane is not None and is_init and pane.lesson_timer.has_lesson)
+            rem_val = pane.lesson_timer.remaining_seconds() if has_timer else None
+            is_paused = bool(pane is not None and has_timer and pane.lesson_timer.paused)
+            is_finished = bool(
+                pane is not None and has_timer and pane.lesson_timer.is_finished()
+            )
+            needs_attn = bool(
+                pane is not None
+                and has_timer
+                and pane.lesson_timer.needs_attention(self.store.reminder_minutes)
+            )
+            countdown_mmss = pane.lesson_timer.format_mmss() if has_timer else "--:--"
+            countdown_short = pane.lesson_timer.format_short() if has_timer else ""
+            progress_pct = (
+                int(round(pane.lesson_timer.progress_ratio() * 100)) if has_timer else 0
+            )
+            timer_note = pane.lesson_timer.status_note() if has_timer else ""
+            has_saved_session = bool(pane is not None and pane.state_file.exists())
+
+            accounts_out.append(
+                {
+                    "id": acc.id,
+                    "index": idx,
+                    "name": acc.name,
+                    "note": acc.note,
+                    "cccd": acc.effective_cccd,
+                    "zoom": acc.zoom,
+                    "status": pane.status if pane is not None else "idle",
+                    "login_status": pane.login_status if pane is not None else "",
+                    "page_title": pane.page_title if pane is not None else "",
+                    "current_url": pane.current_url if pane is not None else self.default_url,
+                    "muted": pane.muted if pane is not None else acc.muted,
+                    "playing": False,
+                    "initialized": is_init,
+                    "has_saved_session": has_saved_session,
+                    "can_go_back": pane.can_go_back if pane is not None else False,
+                    "can_go_forward": pane.can_go_forward if pane is not None else False,
+                    "elapsed_sec": int(rem_val) if rem_val is not None else 0,
+                    "elapsed_text": countdown_short,
+                    "elapsed_mmss": countdown_mmss,
+                    "needs_attention": needs_attn,
+                    "has_lesson_timer": has_timer,
+                    "remaining_sec": rem_val,
+                    "total_sec": pane.lesson_timer.total_sec if has_timer else 0,
+                    "timer_paused": is_paused,
+                    "timer_finished": is_finished,
+                    "progress_pct": progress_pct,
+                    "timer_note": timer_note,
+                }
+            )
+
+        return {
+            "accounts": accounts_out,
+            "active_account_id": self.store.active_account_id,
+            "layout_mode": self.store.layout_mode,
+            "reminder_minutes": self.store.reminder_minutes,
+            "auto_sort_by_timer": self.store.auto_sort_by_timer,
+            "server_info": {
+                "mode": "cloud",
+                "low_mem": self.low_mem,
+                "open_tabs": self.open_tab_count(),
+                "max_open_tabs": self.max_open_tabs,
+                "ram_used_mb": ram_used,
+                "ram_limit_mb": ram_limit,
+                "uptime_sec": int(time.monotonic() - self._started_mono),
+            },
+        }
+
+    # ------------------------------------------------------------------
+    # Account & Browser Control Actions
+    # ------------------------------------------------------------------
+    async def activate_account(self, acc_id: str) -> tuple[bool, str]:
+        if self.store.get_account(acc_id) is None:
+            return (False, "account_not_found")
+        self.store.set_active_account(acc_id, save=True)
+        pane = self._panes.get(acc_id)
+        if pane is None:
+            self._sync_panes_from_store()
+            pane = self._panes.get(acc_id)
+        if pane is None:
+            return (False, "account_not_found")
+        return await pane.ensure_initialized()
+
+    async def capture_frame(
+        self, acc_id: str, max_w: int = 0, quality: int = 75
+    ) -> tuple[Optional[bytes], Optional[str]]:
+        pane = self._panes.get(acc_id)
+        if pane is None:
+            return (None, "account_not_found")
+        if not pane.initialized:
+            return (None, "not_initialized")
+        return await pane.capture_jpeg(max_w=max_w, quality=quality)
+
+    async def navigate_account(self, acc_id: str, action: str, url: str = "") -> bool:
+        pane = self._panes.get(acc_id)
+        if pane is None:
+            return False
+        return await pane.navigate(action, url)
+
+    async def dispatch_tap(self, acc_id: str, nx: float, ny: float) -> bool:
+        pane = self._panes.get(acc_id)
+        if pane is None:
+            return False
+        return await pane.dispatch_tap(nx, ny)
+
+    async def dispatch_scroll(
+        self, acc_id: str, nx: float, ny: float, delta_y: float
+    ) -> bool:
+        pane = self._panes.get(acc_id)
+        if pane is None:
+            return False
+        return await pane.dispatch_scroll(nx, ny, delta_y)
+
+    async def dispatch_text(self, acc_id: str, text: str) -> bool:
+        pane = self._panes.get(acc_id)
+        if pane is None:
+            return False
+        return await pane.dispatch_text(text)
+
+    async def dispatch_key(self, acc_id: str, key_name: str) -> bool:
+        pane = self._panes.get(acc_id)
+        if pane is None:
+            return False
+        return await pane.dispatch_key(key_name)
+
+    async def zoom_account(self, acc_id: str, delta: float) -> bool:
+        acc = self.store.get_account(acc_id)
+        pane = self._panes.get(acc_id)
+        if acc is None or pane is None:
+            return False
+        acc.zoom = clamp_zoom(acc.zoom + float(delta))
+        self.store.save()
+        await pane.apply_zoom(acc.zoom)
+        return True
+
+    async def mute_account(self, acc_id: str, mode: str) -> bool:
+        m = (mode or "toggle").lower().strip()
+        if m == "mute_all":
+            for acc in self.store.accounts:
+                acc.muted = True
+                p = self._panes.get(acc.id)
+                if p is not None:
+                    await p.apply_mute(True)
+            self.store.save()
+            return True
+        if m == "solo":
+            if self.store.get_account(acc_id) is None:
+                return False
+            for acc in self.store.accounts:
+                target_mute = acc.id != acc_id
+                acc.muted = target_mute
+                p = self._panes.get(acc.id)
+                if p is not None:
+                    await p.apply_mute(target_mute)
+            self.store.save()
+            return True
+
+        acc = self.store.get_account(acc_id)
+        pane = self._panes.get(acc_id)
+        if acc is None or pane is None:
+            return False
+        if m == "mute":
+            acc.muted = True
+        elif m == "unmute":
+            acc.muted = False
+        else:
+            acc.muted = not acc.muted
+        self.store.save()
+        await pane.apply_mute(acc.muted)
+        return True
+
+    async def preload_all(self) -> dict[str, Any]:
+        self._sync_panes_from_store()
+        opened = 0
+        stopped_at_limit = False
+        for acc in self.store.accounts:
+            pane = self._panes.get(acc.id)
+            if pane is None:
+                continue
+            if pane.initialized:
+                continue
+            ok, err = await pane.ensure_initialized(auto_sleep_idle=False)
+            if ok:
+                opened += 1
+            elif err == "max_tabs_reached":
+                stopped_at_limit = True
+                break
+        return {
+            "ok": True,
+            "opened": opened,
+            "open_tabs": self.open_tab_count(),
+            "max_open_tabs": self.max_open_tabs,
+            "stopped_at_limit": stopped_at_limit,
+        }
+
+    async def reset_timer(self, acc_id: str) -> bool:
+        pane = self._panes.get(acc_id)
+        if pane is None or not pane.initialized:
+            return False
+        pane.lesson_timer.clear()
+        await pane._refresh_meta_and_timer()
+        return True
+
+    async def reset_all_timers(self) -> bool:
+        for pane in list(self._panes.values()):
+            if pane.initialized:
+                pane.lesson_timer.clear()
+                await pane._refresh_meta_and_timer()
+        return True
+
+    def set_reminder_minutes(self, minutes: int) -> bool:
+        if minutes != 0 and not (1 <= int(minutes) <= 60):
+            return False
+        self.store.set_reminder_minutes(int(minutes), save=True)
+        return True
+
+    def set_auto_sort(self, enabled: bool) -> bool:
+        self.store.set_auto_sort_by_timer(bool(enabled), save=True)
+        return True
+
+    # ------------------------------------------------------------------
+    # Standalone Account CRUD & Batch CCCD Login
+    # ------------------------------------------------------------------
+    def add_account(self, name: str, note: str = "") -> AccountItem:
+        item = self.store.add_account(name, note)
+        self._sync_panes_from_store()
+        return item
+
+    def add_accounts_batch(self, lines: list[str]) -> list[AccountItem]:
+        created = self.store.add_accounts_batch(lines)
+        self._sync_panes_from_store()
+        return created
+
+    def update_account(self, acc_id: str, name: str, note: str) -> Optional[AccountItem]:
+        item = self.store.update_account(acc_id, name, note)
+        self._sync_panes_from_store()
+        return item
+
+    async def delete_account(self, acc_id: str) -> bool:
+        pane = self._panes.get(acc_id)
+        if pane is not None:
+            await pane.sleep_tab()
+            try:
+                if pane.state_file.exists():
+                    pane.state_file.unlink()
+            except OSError:
+                pass
+        ok = self.store.delete_account(acc_id)
+        self._sync_panes_from_store()
+        return ok
+
+    def move_account(self, acc_id: str, delta: int) -> bool:
+        return self.store.move_account(acc_id, delta)
+
+    async def sleep_account(self, acc_id: str) -> bool:
+        pane = self._panes.get(acc_id)
+        if pane is None:
+            return False
+        return await pane.sleep_tab()
+
+    async def sleep_idle_accounts(self) -> int:
+        count = 0
+        for acc_id, pane in list(self._panes.items()):
+            if acc_id == self.store.active_account_id:
+                continue
+            if pane.initialized:
+                await pane.sleep_tab()
+                count += 1
+        return count
+
+    async def logout_account(self, acc_id: str) -> bool:
+        pane = self._panes.get(acc_id)
+        if pane is None:
+            return False
+        return await pane.logout_tab()
+
+    async def login_account(self, acc_id: str, cccd: str = "") -> tuple[bool, str]:
+        acc = self.store.get_account(acc_id)
+        pane = self._panes.get(acc_id)
+        if acc is None or pane is None:
+            return (False, "account_not_found")
+        digits = "".join(ch for ch in str(cccd or acc.effective_cccd) if ch.isdigit())
+        if len(digits) != 12:
+            return (False, "invalid_cccd")
+        acc.cccd = digits
+        if not acc.note:
+            acc.note = digits
+        self.store.save()
+        pane.sync_metadata(acc)
+        status = await pane.start_auto_login(digits)
+        return (status in ("logged_in", "logging_in"), status)
+
+    async def apply_cccd_batch(
+        self,
+        entries: list[tuple[str, str]],
+        remove_empty_placeholders: bool = False,
+        move_to_front: bool = True,
+        auto_login: bool = True,
+    ) -> dict[str, Any]:
+        # Clean up any removed placeholder session files.
+        before_ids = {acc.id for acc in self.store.accounts}
+        batch_accounts, removed_ids = self.store.sync_batch_cccd_accounts(
+            entries=entries,
+            remove_empty_placeholders=remove_empty_placeholders,
+            move_to_front=move_to_front,
+        )
+        for rid in removed_ids:
+            pane = self._panes.get(rid)
+            if pane is not None:
+                await pane.sleep_tab()
+                try:
+                    if pane.state_file.exists():
+                        pane.state_file.unlink()
+                except OSError:
+                    pass
+        self._sync_panes_from_store()
+
+        queued_ids: list[str] = []
+        if auto_login and batch_accounts:
+            # Start the first account immediately if within tab limits, queue the rest staggered.
+            for idx, acc in enumerate(batch_accounts):
+                cccd = acc.effective_cccd
+                if len(cccd) != 12:
+                    continue
+                if idx == 0:
+                    pane = self._panes.get(acc.id)
+                    if pane is not None:
+                        asyncio.create_task(pane.start_auto_login(cccd))
+                else:
+                    self._batch_login_queue.append((acc.id, cccd))
+                queued_ids.append(acc.id)
+
+        return {
+            "ok": True,
+            "applied_count": len(batch_accounts),
+            "removed_ids": removed_ids,
+            "queued_login_ids": queued_ids,
+            "new_ids": [acc.id for acc in batch_accounts if acc.id not in before_ids],
+        }

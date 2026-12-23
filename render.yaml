@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: ecotek-mobile-cloud
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /healthz
+    envVars:
+      - key: ECOTEK_ACCESS_TOKEN
+        generateValue: true
+      - key: ECOTEK_LOW_MEM
+        value: "1"
+      - key: ECOTEK_MAX_OPEN_TABS
+        value: "4"
+      - key: ECOTEK_DATA_DIR
+        value: /app/cloud_data

@@ -1,0 +1,650 @@
+"""FastAPI HTTP server hosting the standalone EcoTek Cloud Mobile PWA and APIs."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import importlib
+import json
+import os
+import urllib.parse
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+
+import cloud.cloud_ui as cloud_ui_mod
+from cloud.ocr_worker import scan_image_bytes_subprocess
+from cloud.session_manager import CloudSessionManager
+from src.mobile_server import COOKIE_NAME, generate_app_icon_png
+
+_NO_STORE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+}
+
+
+def _compute_ui_version() -> str:
+    try:
+        sample = cloud_ui_mod.render_cloud_html("__ver__", app_version="0")
+        return hashlib.sha256(sample.encode("utf-8")).hexdigest()[:8]
+    except Exception:
+        return "cloud001"
+
+
+def _set_auth_cookie(response: Response, token: str) -> None:
+    q_tok = urllib.parse.quote(token, safe="")
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=q_tok,
+        max_age=31536000,
+        path="/",
+        httponly=True,
+        samesite="lax",
+    )
+
+
+async def _read_json_body(request: Request) -> dict[str, Any]:
+    try:
+        raw = await request.body()
+        if not raw:
+            return {}
+        parsed = json.loads(raw.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def create_app(
+    data_dir: Path | str | None = None,
+    access_token: str | None = None,
+    manager: Any = None,
+) -> FastAPI:
+    """Create the standalone EcoTek Cloud FastAPI application."""
+    resolved_dir = Path(
+        data_dir or os.environ.get("ECOTEK_DATA_DIR", "cloud_data")
+    ).resolve()
+    mgr = manager if manager is not None else CloudSessionManager(resolved_dir)
+
+    env_tok = os.environ.get("ECOTEK_ACCESS_TOKEN", "").strip()
+    active_token = (
+        str(access_token).strip()
+        if access_token is not None and str(access_token).strip()
+        else (env_tok or mgr.store.mobile_token)
+    )
+
+    state_meta = {
+        "token": active_token,
+        "ui_version": _compute_ui_version(),
+        "icon_192": generate_app_icon_png(192),
+        "icon_512": generate_app_icon_png(512),
+    }
+
+    def _is_valid_token(candidate: str) -> bool:
+        expected = state_meta["token"]
+        if not expected or not candidate:
+            return False
+        return hmac.compare_digest(str(candidate), expected)
+
+    def _extract_token(request: Request) -> tuple[str, bool]:
+        q_tok = (request.query_params.get("token") or "").strip()
+        if q_tok:
+            return (q_tok, True)
+        hdr = (request.headers.get("X-Auth-Token") or "").strip()
+        if hdr:
+            return (hdr, False)
+        cookie_val = (request.cookies.get(COOKIE_NAME) or "").strip()
+        if cookie_val:
+            return (urllib.parse.unquote(cookie_val), False)
+        return ("", False)
+
+    def _check_auth(request: Request) -> tuple[bool, Optional[str]]:
+        cand, from_query = _extract_token(request)
+        if not _is_valid_token(cand):
+            return (False, None)
+        return (True, cand if from_query else None)
+
+    def _json(
+        payload: dict[str, Any],
+        status_code: int = 200,
+        cookie_tok: Optional[str] = None,
+    ) -> JSONResponse:
+        resp = JSONResponse(
+            content=payload,
+            status_code=status_code,
+            headers=_NO_STORE_HEADERS,
+        )
+        if cookie_tok is not None:
+            _set_auth_cookie(resp, cookie_tok)
+        return resp
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if hasattr(mgr, "start"):
+            await mgr.start()
+        try:
+            yield
+        finally:
+            if hasattr(mgr, "stop"):
+                await mgr.stop()
+
+    app = FastAPI(title="EcoTek Cloud Mobile Studio", lifespan=lifespan)
+    app.state.manager = mgr
+    app.state.access_token = active_token
+
+    @app.get("/healthz")
+    async def healthz() -> JSONResponse:
+        st = mgr.build_state() if hasattr(mgr, "build_state") else {}
+        si = st.get("server_info") or {}
+        return JSONResponse(
+            {
+                "ok": True,
+                "open_tabs": si.get("open_tabs", 0),
+                "max_open_tabs": si.get("max_open_tabs", 4),
+                "uptime_sec": si.get("uptime_sec", 0),
+            },
+            headers=_NO_STORE_HEADERS,
+        )
+
+    @app.get("/robots.txt")
+    async def robots() -> Response:
+        return Response("User-agent: *\nDisallow: /\n", media_type="text/plain")
+
+    @app.get("/icon-192.png")
+    async def icon_192() -> Response:
+        return Response(
+            content=state_meta["icon_192"],
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @app.get("/icon-512.png")
+    async def icon_512() -> Response:
+        return Response(
+            content=state_meta["icon_512"],
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @app.post("/api/auth/login")
+    async def auth_login(request: Request) -> Response:
+        ct = (request.headers.get("content-type") or "").lower()
+        raw = await request.body()
+        token_val = ""
+        is_json = "application/json" in ct
+        if is_json:
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+                token_val = str(obj.get("token") or "").strip()
+            except Exception:
+                token_val = ""
+        else:
+            qs = urllib.parse.parse_qs(raw.decode("utf-8", errors="ignore"))
+            vals = qs.get("token")
+            token_val = str(vals[0]).strip() if vals else ""
+
+        if not _is_valid_token(token_val):
+            if is_json:
+                return _json({"ok": False, "error": "unauthorized"}, status_code=401)
+            return HTMLResponse(
+                cloud_ui_mod.render_login_html("Mã truy cập không đúng."),
+                status_code=401,
+                headers=_NO_STORE_HEADERS,
+            )
+
+        if is_json:
+            return _json({"ok": True}, status_code=200, cookie_tok=token_val)
+        resp = RedirectResponse(url="/", status_code=303)
+        _set_auth_cookie(resp, token_val)
+        return resp
+
+    @app.post("/api/auth/logout")
+    async def auth_logout() -> JSONResponse:
+        resp = JSONResponse({"ok": True}, headers=_NO_STORE_HEADERS)
+        resp.delete_cookie(COOKIE_NAME, path="/")
+        return resp
+
+    @app.get("/")
+    async def root(request: Request) -> Response:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            supplied_bad = bool((request.query_params.get("token") or "").strip())
+            msg = "Mã truy cập không hợp lệ hoặc đã hết hạn." if supplied_bad else ""
+            return HTMLResponse(
+                cloud_ui_mod.render_login_html(msg),
+                status_code=401 if supplied_bad else 200,
+                headers=_NO_STORE_HEADERS,
+            )
+        html_str = cloud_ui_mod.render_cloud_html(
+            state_meta["token"], app_version=state_meta["ui_version"]
+        )
+        resp = HTMLResponse(html_str, status_code=200, headers=_NO_STORE_HEADERS)
+        if cookie_tok is not None:
+            _set_auth_cookie(resp, cookie_tok)
+        return resp
+
+    @app.get("/manifest.json")
+    async def manifest(request: Request) -> Response:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        q_tok = urllib.parse.quote(state_meta["token"], safe="")
+        data = {
+            "name": "EcoTek Cloud Multi-Session",
+            "short_name": "EcoTek Cloud",
+            "description": "App học đa tài khoản EcoTek độc lập 24/7 trên Cloud.",
+            "start_url": f"/?token={q_tok}",
+            "scope": "/",
+            "display": "standalone",
+            "background_color": "#0B1120",
+            "theme_color": "#0F172A",
+            "icons": [
+                {
+                    "src": "/icon-192.png",
+                    "sizes": "192x192",
+                    "type": "image/png",
+                    "purpose": "any maskable",
+                },
+                {
+                    "src": "/icon-512.png",
+                    "sizes": "512x512",
+                    "type": "image/png",
+                    "purpose": "any maskable",
+                },
+            ],
+        }
+        return _json(data, cookie_tok=cookie_tok)
+
+    @app.get("/api/version")
+    async def api_version(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        return _json(
+            {"ok": True, "ui_version": state_meta["ui_version"]},
+            cookie_tok=cookie_tok,
+        )
+
+    @app.get("/api/state")
+    async def api_state(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        state = dict(mgr.build_state() or {})
+        state["ui_version"] = state_meta["ui_version"]
+        return _json(state, cookie_tok=cookie_tok)
+
+    @app.get("/api/frame/{acc_id}")
+    async def api_frame(request: Request, acc_id: str) -> Response:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        try:
+            max_w = int(request.query_params.get("w") or 0)
+        except ValueError:
+            max_w = 0
+        try:
+            quality = int(request.query_params.get("q") or 75)
+        except ValueError:
+            quality = 75
+        data, err = await mgr.capture_frame(acc_id, max_w=max_w, quality=quality)
+        if not data:
+            status = 404 if err == "account_not_found" else 503
+            return _json({"error": err or "no_frame"}, status_code=status)
+        resp = Response(content=data, media_type="image/jpeg", headers=_NO_STORE_HEADERS)
+        if cookie_tok is not None:
+            _set_auth_cookie(resp, cookie_tok)
+        return resp
+
+    @app.post("/api/activate")
+    async def api_activate(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        acc_id = str(body.get("account_id") or "")
+        success, err = await mgr.activate_account(acc_id)
+        if not success:
+            code = 404 if err == "account_not_found" else (429 if err == "max_tabs_reached" else 500)
+            return _json({"ok": False, "error": err}, status_code=code, cookie_tok=cookie_tok)
+        return _json({"ok": True}, cookie_tok=cookie_tok)
+
+    @app.post("/api/navigate")
+    async def api_navigate(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        success = await mgr.navigate_account(
+            str(body.get("account_id") or ""),
+            str(body.get("action") or ""),
+            str(body.get("url") or ""),
+        )
+        return _json({"ok": bool(success)}, status_code=200 if success else 400, cookie_tok=cookie_tok)
+
+    @app.post("/api/tap")
+    async def api_tap(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        try:
+            nx = float(body.get("nx"))
+            ny = float(body.get("ny"))
+        except (TypeError, ValueError):
+            return _json({"error": "invalid_coords"}, status_code=400)
+        success = await mgr.dispatch_tap(str(body.get("account_id") or ""), nx, ny)
+        return _json({"ok": bool(success)}, status_code=200 if success else 404, cookie_tok=cookie_tok)
+
+    @app.post("/api/scroll")
+    async def api_scroll(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        try:
+            nx = float(body.get("nx", 0.5))
+            ny = float(body.get("ny", 0.5))
+            delta_y = float(body.get("delta_y", 300.0))
+        except (TypeError, ValueError):
+            return _json({"error": "invalid_scroll"}, status_code=400)
+        success = await mgr.dispatch_scroll(str(body.get("account_id") or ""), nx, ny, delta_y)
+        return _json({"ok": bool(success)}, status_code=200 if success else 404, cookie_tok=cookie_tok)
+
+    @app.post("/api/text")
+    async def api_text(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        text = str(body.get("text") or "")
+        if not text:
+            return _json({"error": "empty_text"}, status_code=400)
+        success = await mgr.dispatch_text(str(body.get("account_id") or ""), text)
+        return _json({"ok": bool(success)}, status_code=200 if success else 404, cookie_tok=cookie_tok)
+
+    @app.post("/api/key")
+    async def api_key(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        success = await mgr.dispatch_key(
+            str(body.get("account_id") or ""), str(body.get("key") or "")
+        )
+        return _json({"ok": bool(success)}, status_code=200 if success else 400, cookie_tok=cookie_tok)
+
+    @app.post("/api/zoom")
+    async def api_zoom(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        try:
+            delta = max(-0.5, min(0.5, float(body.get("delta", 0.0))))
+        except (TypeError, ValueError):
+            return _json({"error": "invalid_zoom"}, status_code=400)
+        success = await mgr.zoom_account(str(body.get("account_id") or ""), delta)
+        return _json({"ok": bool(success)}, status_code=200 if success else 404, cookie_tok=cookie_tok)
+
+    @app.post("/api/mute")
+    async def api_mute(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        success = await mgr.mute_account(
+            str(body.get("account_id") or ""), str(body.get("mode") or "toggle")
+        )
+        return _json({"ok": bool(success)}, status_code=200 if success else 400, cookie_tok=cookie_tok)
+
+    @app.post("/api/preload_all")
+    async def api_preload_all(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        res = await mgr.preload_all()
+        return _json(res, cookie_tok=cookie_tok)
+
+    @app.post("/api/reset_timer")
+    async def api_reset_timer(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        success = await mgr.reset_timer(str(body.get("account_id") or ""))
+        return _json({"ok": bool(success)}, status_code=200 if success else 404, cookie_tok=cookie_tok)
+
+    @app.post("/api/reset_all_timers")
+    async def api_reset_all_timers(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        success = await mgr.reset_all_timers()
+        return _json({"ok": bool(success)}, status_code=200 if success else 500, cookie_tok=cookie_tok)
+
+    @app.post("/api/reminder")
+    async def api_reminder(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        try:
+            minutes = int(body.get("minutes"))
+        except (TypeError, ValueError):
+            return _json({"error": "invalid_minutes"}, status_code=400)
+        success = bool(mgr.set_reminder_minutes(minutes))
+        return _json(
+            {"ok": True, "reminder_minutes": minutes} if success else {"error": "invalid_minutes"},
+            status_code=200 if success else 400,
+            cookie_tok=cookie_tok,
+        )
+
+    @app.post("/api/auto_sort")
+    async def api_auto_sort(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        enabled = bool(body.get("enabled", True))
+        success = bool(mgr.set_auto_sort(enabled))
+        return _json(
+            {"ok": True, "auto_sort_by_timer": enabled} if success else {"error": "failed"},
+            status_code=200 if success else 400,
+            cookie_tok=cookie_tok,
+        )
+
+    @app.api_route("/api/update_app", methods=["GET", "POST"])
+    async def api_update_app(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        prev = state_meta["ui_version"]
+        try:
+            importlib.invalidate_caches()
+            importlib.reload(cloud_ui_mod)
+        except Exception:
+            pass
+        new_ver = _compute_ui_version()
+        state_meta["ui_version"] = new_ver
+        return _json(
+            {"ok": True, "ui_version": new_ver, "updated": new_ver != prev},
+            cookie_tok=cookie_tok,
+        )
+
+    # ------------------------------------------------------------------
+    # Standalone Account CRUD & Batch CCCD Endpoints
+    # ------------------------------------------------------------------
+    @app.post("/api/accounts")
+    async def api_add_account(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        item = mgr.add_account(
+            str(body.get("name") or ""), str(body.get("note") or "")
+        )
+        return _json(
+            {"ok": True, "account": {"id": item.id, "name": item.name, "note": item.note, "cccd": item.effective_cccd}},
+            cookie_tok=cookie_tok,
+        )
+
+    @app.post("/api/accounts/batch")
+    async def api_add_accounts_batch(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        raw_lines = body.get("lines")
+        if isinstance(raw_lines, str):
+            lines = raw_lines.splitlines()
+        elif isinstance(raw_lines, list):
+            lines = [str(x) for x in raw_lines]
+        else:
+            lines = []
+        created = mgr.add_accounts_batch(lines)
+        return _json(
+            {"ok": True, "added_count": len(created)},
+            cookie_tok=cookie_tok,
+        )
+
+    @app.post("/api/accounts/sleep_idle")
+    async def api_sleep_idle(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        slept = await mgr.sleep_idle_accounts()
+        return _json({"ok": True, "slept_count": int(slept)}, cookie_tok=cookie_tok)
+
+    @app.put("/api/accounts/{acc_id}")
+    async def api_update_account(request: Request, acc_id: str) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        item = mgr.update_account(
+            acc_id, str(body.get("name") or ""), str(body.get("note") or "")
+        )
+        if item is None:
+            return _json({"error": "account_not_found"}, status_code=404)
+        return _json(
+            {"ok": True, "account": {"id": item.id, "name": item.name, "note": item.note, "cccd": item.effective_cccd}},
+            cookie_tok=cookie_tok,
+        )
+
+    @app.delete("/api/accounts/{acc_id}")
+    async def api_delete_account(request: Request, acc_id: str) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        success = await mgr.delete_account(acc_id)
+        return _json({"ok": bool(success)}, status_code=200 if success else 404, cookie_tok=cookie_tok)
+
+    @app.post("/api/accounts/{acc_id}/move")
+    async def api_move_account(request: Request, acc_id: str) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        try:
+            delta = int(body.get("delta", 0))
+        except (TypeError, ValueError):
+            return _json({"error": "invalid_delta"}, status_code=400)
+        success = bool(mgr.move_account(acc_id, delta))
+        return _json({"ok": success}, cookie_tok=cookie_tok)
+
+    @app.post("/api/accounts/{acc_id}/login")
+    async def api_login_account(request: Request, acc_id: str) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        success, login_status = await mgr.login_account(acc_id, str(body.get("cccd") or ""))
+        return _json(
+            {"ok": bool(success), "login_status": login_status},
+            status_code=200 if login_status != "account_not_found" else 404,
+            cookie_tok=cookie_tok,
+        )
+
+    @app.post("/api/accounts/{acc_id}/sleep")
+    async def api_sleep_account(request: Request, acc_id: str) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        success = await mgr.sleep_account(acc_id)
+        return _json({"ok": bool(success)}, status_code=200 if success else 404, cookie_tok=cookie_tok)
+
+    @app.post("/api/accounts/{acc_id}/logout")
+    async def api_logout_account(request: Request, acc_id: str) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        success = await mgr.logout_account(acc_id)
+        return _json({"ok": bool(success)}, status_code=200 if success else 404, cookie_tok=cookie_tok)
+
+    @app.post("/api/cccd/scan")
+    async def api_cccd_scan(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        raw_images = body.get("images") or []
+        if not isinstance(raw_images, list) or not raw_images:
+            return _json({"ok": False, "error": "missing_images"}, status_code=400)
+
+        decoded: list[tuple[str, bytes]] = []
+        for idx, item in enumerate(raw_images[:8], start=1):
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or f"cccd_{idx}.jpg")
+            b64 = str(item.get("data_b64") or "").strip()
+            if "," in b64 and b64.startswith("data:"):
+                b64 = b64.split(",", 1)[1]
+            if not b64:
+                continue
+            try:
+                raw_bytes = base64.b64decode(b64, validate=False)
+            except Exception:
+                continue
+            if 0 < len(raw_bytes) <= 12 * 1024 * 1024:
+                decoded.append((name, raw_bytes))
+
+        if not decoded:
+            return _json({"ok": False, "error": "invalid_image_data"}, status_code=400)
+
+        result = await scan_image_bytes_subprocess(decoded, timeout=90.0)
+        return _json(
+            result,
+            status_code=200 if result.get("ok") else 500,
+            cookie_tok=cookie_tok,
+        )
+
+    @app.post("/api/cccd/apply_login")
+    async def api_cccd_apply_login(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        raw_entries = body.get("entries") or []
+        pairs: list[tuple[str, str]] = []
+        for ent in raw_entries:
+            if isinstance(ent, dict):
+                pairs.append((str(ent.get("name") or ""), str(ent.get("cccd") or "")))
+            elif isinstance(ent, (list, tuple)) and len(ent) >= 2:
+                pairs.append((str(ent[0] or ""), str(ent[1] or "")))
+
+        if not pairs:
+            return _json({"ok": False, "error": "empty_entries"}, status_code=400)
+
+        res = await mgr.apply_cccd_batch(
+            entries=pairs,
+            remove_empty_placeholders=bool(body.get("remove_empty_placeholders", False)),
+            move_to_front=bool(body.get("move_to_front", True)),
+            auto_login=bool(body.get("auto_login", True)),
+        )
+        return _json(res, cookie_tok=cookie_tok)
+
+    return app

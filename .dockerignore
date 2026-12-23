@@ -1,0 +1,12 @@
+.git/
+data/
+cloud_data/
+__pycache__/
+*.pyc
+*.pyo
+tests/
+Chay_App*.bat
+app.py
+*.md
+.env
+.env.*

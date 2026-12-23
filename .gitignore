@@ -1,0 +1,21 @@
+# Runtime user data, browser profiles, cookies & logs (NEVER commit)
+data/
+cloud_data/
+*.log
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Secrets & editor
+.env
+.env.*
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

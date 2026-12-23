@@ -1,0 +1,17 @@
+services:
+  ecotek-cloud:
+    build: .
+    container_name: ecotek-mobile-cloud
+    ports:
+      - "7860:7860"
+    shm_size: "512m"
+    restart: unless-stopped
+    volumes:
+      - ./cloud_data:/app/cloud_data
+    environment:
+      - PORT=7860
+      - ECOTEK_DATA_DIR=/app/cloud_data
+      - ECOTEK_LOW_MEM=0
+      - ECOTEK_MAX_OPEN_TABS=10
+      # Đặt mã bảo mật cố định của bạn trước khi chạy công khai:
+      - ECOTEK_ACCESS_TOKEN=${ECOTEK_ACCESS_TOKEN:-ecotek_change_me_token}

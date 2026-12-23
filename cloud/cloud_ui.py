@@ -1,0 +1,1714 @@
+"""Standalone mobile-first Vietnamese PWA UI for EcoTek Cloud Multi-Session."""
+
+from __future__ import annotations
+
+import html
+import json
+import urllib.parse
+
+
+def render_login_html(error_msg: str = "") -> str:
+    """Return the mobile-friendly login page when no valid access token/cookie is present."""
+    err_html = (
+        f'<div class="err-box">{html.escape(error_msg)}</div>'
+        if error_msg
+        else ""
+    )
+    return f"""<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0F172A" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="EcoTek Cloud" />
+  <link rel="apple-touch-icon" sizes="192x192" href="/icon-192.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <title>EcoTek Cloud — Đăng nhập</title>
+  <style>
+    * {{ box-sizing: border-box; }}
+    html, body {{
+      margin: 0; padding: 0; min-height: 100%;
+      background: #0B1120; color: #F8FAFC;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }}
+    body {{
+      display: flex; align-items: center; justify-content: center; padding: 20px;
+    }}
+    .card {{
+      width: 100%; max-width: 400px; background: #0F172A;
+      border: 1px solid #334155; border-radius: 18px; padding: 24px 20px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+      display: flex; flex-direction: column; gap: 14px;
+    }}
+    .logo-row {{ display: flex; align-items: center; gap: 12px; }}
+    .logo-row img {{ width: 48px; height: 48px; border-radius: 12px; }}
+    h1 {{ margin: 0; font-size: 18px; }}
+    p {{ margin: 0; font-size: 13px; color: #94A3B8; line-height: 1.45; }}
+    label {{ font-size: 12.5px; font-weight: 600; color: #CBD5E1; }}
+    input {{
+      width: 100%; height: 44px; border-radius: 11px;
+      border: 1px solid #334155; background: #020617; color: #F8FAFC;
+      padding: 0 14px; font-size: 15px; outline: none;
+    }}
+    input:focus {{ border-color: #3B82F6; }}
+    button {{
+      width: 100%; height: 44px; border: none; border-radius: 11px;
+      background: #2563EB; color: #fff; font-size: 15px; font-weight: 700;
+      cursor: pointer;
+    }}
+    button:active {{ transform: scale(0.98); }}
+    .err-box {{
+      background: rgba(239, 68, 68, 0.16); border: 1px solid #EF4444;
+      color: #FCA5A5; border-radius: 10px; padding: 10px 12px; font-size: 13px;
+    }}
+    .hint {{
+      background: #020617; border-radius: 10px; padding: 10px 12px;
+      font-size: 12px; color: #94A3B8; line-height: 1.5;
+    }}
+  </style>
+</head>
+<body>
+  <form class="card" method="post" action="/api/auth/login">
+    <div class="logo-row">
+      <img src="/icon-192.png" alt="EcoTek Cloud" />
+      <div>
+        <h1>EcoTek Cloud Studio</h1>
+        <p>App điện thoại độc lập 24/7</p>
+      </div>
+    </div>
+    {err_html}
+    <div style="display:flex;flex-direction:column;gap:6px;">
+      <label for="tokenInput">Mã truy cập bảo mật (ECOTEK_ACCESS_TOKEN)</label>
+      <input id="tokenInput" name="token" type="password" placeholder="Nhập mã truy cập..." autocomplete="current-password" required autofocus />
+    </div>
+    <button type="submit">Đăng nhập Cloud App</button>
+    <div class="hint">
+      • Mở link có sẵn <code>?token=...</code> để tự đăng nhập và lưu phiên.<br/>
+      • Trên iPhone (Safari): bấm <b>Chia sẻ → Thêm vào Màn hình chính</b> sau khi đăng nhập.
+    </div>
+  </form>
+</body>
+</html>"""
+
+
+_CLOUD_HTML_TEMPLATE = """<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0F172A" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="EcoTek Cloud" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="/manifest.json?token=__ECOTEK_TOKEN_URL__" />
+  <link rel="apple-touch-icon" sizes="192x192" href="/icon-192.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <title>EcoTek Cloud — Học đa tài khoản</title>
+  <style>
+    :root {
+      --bg: #0B1120;
+      --surface: #0F172A;
+      --surface-2: #1E293B;
+      --border: #334155;
+      --primary: #2563EB;
+      --primary-light: #3B82F6;
+      --text: #F8FAFC;
+      --muted: #94A3B8;
+      --ok: #22C55E;
+      --warn: #F59E0B;
+      --err: #EF4444;
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-bot: env(safe-area-inset-bottom, 0px);
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0; height: 100%; overflow: hidden;
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    body {
+      display: flex; flex-direction: column;
+      padding-top: var(--safe-top);
+      padding-bottom: var(--safe-bot);
+    }
+    button, .btn-like {
+      border: none; background: var(--surface-2); color: var(--text);
+      border-radius: 10px; font-size: 13.5px; font-weight: 600;
+      cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+      transition: transform 0.08s, background 0.12s;
+    }
+    button:active, .btn-like:active { transform: scale(0.95); background: #334155; }
+    button.active { background: var(--primary); color: #fff; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    input, textarea {
+      background: #020617; color: var(--text); border: 1px solid var(--border);
+      border-radius: 9px; padding: 8px 10px; font-size: 14px; outline: none;
+      font-family: inherit;
+    }
+    input:focus, textarea:focus { border-color: var(--primary-light); }
+
+    /* Header */
+    .topbar {
+      background: var(--surface); border-bottom: 1px solid #1E293B;
+      padding: 6px 8px; display: flex; flex-direction: column; gap: 6px;
+      flex-shrink: 0; z-index: 20;
+    }
+    .row { display: flex; align-items: center; gap: 6px; }
+    .title-wrap {
+      display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0;
+    }
+    .dot {
+      width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; background: #64748B;
+    }
+    .dot.ready { background: var(--ok); }
+    .dot.loading { background: var(--warn); }
+    .dot.error { background: var(--err); }
+    .acc-title {
+      font-size: 13px; font-weight: 700; white-space: nowrap;
+      overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0;
+    }
+    .clock-badge {
+      flex-shrink: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px; font-weight: 700; padding: 2px 6px; border-radius: 6px;
+      background: var(--surface-2); color: #93C5FD;
+    }
+    .clock-badge.attn {
+      background: rgba(180, 83, 9, 0.45); color: #FDE047; border: 1px solid var(--warn);
+    }
+    .seg {
+      display: flex; background: #020617; padding: 2px; border-radius: 10px; gap: 2px;
+      flex-shrink: 0;
+    }
+    .seg button {
+      padding: 5px 7px; font-size: 11.5px; border-radius: 8px; background: transparent; color: var(--muted);
+    }
+    .seg button.active { background: var(--primary); color: #fff; }
+    .nav-bar { display: flex; align-items: center; gap: 4px; }
+    .nav-bar button { flex: 1; height: 34px; font-size: 15px; border-radius: 9px; }
+    #btnMenu { position: relative; }
+    #btnMenu.has-update::after {
+      content: ""; position: absolute; top: 4px; right: 6px;
+      width: 8px; height: 8px; border-radius: 50%;
+      background: var(--ok); box-shadow: 0 0 0 2px var(--surface);
+    }
+
+    #reconnectBanner {
+      display: none; align-items: center; justify-content: center; gap: 8px;
+      background: #92400E; color: #FEF3C7; padding: 5px 10px;
+      font-size: 12px; font-weight: 600; flex-shrink: 0;
+    }
+    #updateBanner {
+      display: none; align-items: center; justify-content: space-between; gap: 8px;
+      background: linear-gradient(90deg, #1D4ED8, #2563EB);
+      padding: 7px 10px; border-bottom: 1px solid #3B82F6; flex-shrink: 0; z-index: 19;
+    }
+    #updateBannerText { font-size: 12.5px; font-weight: 700; color: #fff; flex: 1; min-width: 0; }
+    #btnBannerUpdate {
+      height: 28px; padding: 0 10px; font-size: 12px; background: #10B981;
+      color: #fff; border-radius: 8px; flex-shrink: 0;
+    }
+    #btnBannerDismiss {
+      width: 26px; height: 26px; font-size: 12px;
+      background: rgba(255, 255, 255, 0.18); color: #fff; border-radius: 8px; flex-shrink: 0;
+    }
+
+    /* Main stage */
+    .stage {
+      position: relative; flex: 1; overflow: hidden; background: #020617;
+      display: flex; align-items: center; justify-content: center;
+    }
+    #singleView {
+      position: relative; width: 100%; height: 100%;
+      display: flex; align-items: center; justify-content: center;
+      touch-action: none; user-select: none; overflow: hidden;
+    }
+    #singleView.fit-width { overflow-y: auto; align-items: flex-start; touch-action: pan-y; }
+    #liveImg {
+      max-width: 100%; max-height: 100%; width: 100%; height: 100%;
+      object-fit: contain; display: block; background: #020617; pointer-events: auto;
+    }
+    #singleView.fit-width #liveImg { width: 100%; height: auto; max-height: none; object-fit: unset; }
+    .placeholder {
+      position: absolute; inset: 0; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; padding: 24px;
+      text-align: center; color: var(--muted); gap: 10px; background: rgba(2, 6, 23, 0.85);
+    }
+    #btnWakeActive {
+      height: 38px; padding: 0 16px; background: var(--primary); color: #fff;
+      border-radius: 10px; font-size: 13.5px; display: none;
+    }
+    .ripple {
+      position: absolute; width: 36px; height: 36px; margin-left: -18px; margin-top: -18px;
+      border-radius: 50%; border: 3px solid var(--primary-light);
+      background: rgba(59, 130, 246, 0.25); pointer-events: none;
+      animation: rip 0.45s ease-out forwards;
+    }
+    @keyframes rip {
+      from { transform: scale(0.4); opacity: 1; }
+      to { transform: scale(1.6); opacity: 0; }
+    }
+    .scroll-fab {
+      position: absolute; right: 10px; bottom: 14px; display: flex; flex-direction: column; gap: 8px;
+      z-index: 15;
+    }
+    .scroll-fab button {
+      width: 40px; height: 40px; border-radius: 50%;
+      background: rgba(15, 23, 42, 0.85); border: 1px solid #475569;
+      font-size: 16px; box-shadow: 0 2px 8px rgba(0,0,0,0.45);
+    }
+
+    /* Grid View */
+    #gridView {
+      display: none; width: 100%; height: 100%; overflow-y: auto;
+      padding: 8px; grid-template-columns: repeat(2, 1fr); gap: 8px; align-content: start;
+    }
+    .grid-card {
+      position: relative; background: var(--surface); border: 2px solid #1E293B; border-radius: 12px;
+      overflow: hidden; display: flex; flex-direction: column; cursor: pointer;
+    }
+    .grid-card.active { border-color: var(--primary-light); }
+    .grid-card.attn { border-color: var(--warn); }
+    .grid-thumb-wrap { position: relative; width: 100%; aspect-ratio: 16 / 10; background: #020617; }
+    .grid-thumb { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .grid-idle-badge {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      padding: 8px; text-align: center; font-size: 11.5px; color: var(--muted);
+      background: rgba(2, 6, 23, 0.72);
+    }
+    .grid-meta {
+      padding: 6px 8px; display: flex; align-items: center; gap: 5px;
+      font-size: 12px; font-weight: 600;
+    }
+    .grid-meta .name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .grid-meta .elapsed { font-size: 11px; color: var(--muted); flex-shrink: 0; font-family: ui-monospace, monospace; }
+    .grid-card.attn .grid-meta .elapsed { color: #FDE68A; }
+
+    /* Timer View */
+    #timerView, #accountsView {
+      display: none; width: 100%; height: 100%; overflow-y: auto;
+      padding: 10px; flex-direction: column; gap: 10px;
+    }
+    .panel-card {
+      background: var(--surface); border: 1px solid #1E293B; border-radius: 12px;
+      padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
+    }
+    .rem-row { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+    .rem-row button { height: 32px; font-size: 12.5px; }
+    .timer-list { display: flex; flex-direction: column; gap: 8px; }
+    .timer-card {
+      background: var(--surface); border: 2px solid #1E293B; border-radius: 12px;
+      padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; cursor: pointer;
+    }
+    .timer-card.active { border-color: var(--primary-light); background: rgba(30, 58, 138, 0.35); }
+    .timer-card.attn { border-color: var(--warn); }
+    .timer-card.done { border-color: var(--ok); }
+    .timer-card.paused { border-color: #FB923C; }
+    .timer-top { display: flex; align-items: center; gap: 8px; }
+    .timer-name {
+      flex: 1; font-size: 14px; font-weight: 700; white-space: nowrap;
+      overflow: hidden; text-overflow: ellipsis;
+    }
+    .timer-mmss {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 18px; font-weight: 800; color: #93C5FD; flex-shrink: 0;
+    }
+    .timer-card.attn .timer-mmss { color: #FDE047; }
+    .timer-card.done .timer-mmss { color: #4ADE80; }
+    .timer-card.paused .timer-mmss { color: #FB923C; }
+    .timer-card.idle .timer-mmss { color: var(--muted); }
+    .timer-sub { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+    .timer-page { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .timer-reset-btn { height: 28px; padding: 0 10px; font-size: 12.5px; border-radius: 8px; flex-shrink: 0; }
+    .prog-track { width: 100%; height: 5px; border-radius: 3px; background: #020617; overflow: hidden; }
+    .prog-fill { height: 100%; width: 0%; background: var(--primary-light); transition: width 0.3s; }
+    .timer-card.attn .prog-fill { background: var(--warn); }
+    .timer-card.done .prog-fill { background: var(--ok); }
+    .timer-card.paused .prog-fill { background: #FB923C; }
+
+    /* Accounts & CCCD View */
+    .badge {
+      font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px;
+      background: var(--surface-2); color: var(--muted); flex-shrink: 0;
+    }
+    .badge.ok { background: rgba(21, 128, 61, 0.35); color: #86EFAC; }
+    .badge.warn { background: rgba(180, 83, 9, 0.35); color: #FDE047; }
+    .badge.err { background: rgba(185, 28, 28, 0.35); color: #FCA5A5; }
+    .badge.info { background: rgba(37, 99, 235, 0.3); color: #93C5FD; }
+    .cccd-row {
+      background: #020617; border: 1px solid #1E293B; border-radius: 10px;
+      padding: 8px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .cccd-crop {
+      max-width: 100%; max-height: 46px; object-fit: contain;
+      background: #fff; border-radius: 6px; padding: 2px;
+    }
+    .acc-card {
+      background: var(--surface); border: 1.5px solid #1E293B; border-radius: 12px;
+      padding: 10px; display: flex; flex-direction: column; gap: 7px;
+    }
+    .acc-card.active { border-color: var(--primary-light); }
+    .acc-actions {
+      display: flex; flex-wrap: wrap; gap: 5px;
+    }
+    .acc-actions button {
+      height: 30px; padding: 0 9px; font-size: 12px; border-radius: 8px;
+    }
+
+    /* Keyboard drawer */
+    #kbdBar {
+      display: none; background: var(--surface); border-top: 1px solid var(--border);
+      padding: 6px 8px; gap: 6px; align-items: center; flex-shrink: 0;
+    }
+    #kbdInput { flex: 1; min-width: 0; height: 36px; font-size: 15px; }
+    #kbdBar button { height: 36px; padding: 0 10px; font-size: 13px; flex-shrink: 0; }
+    #kbdSend { background: var(--primary); color: #fff; }
+
+    /* Bottom switcher */
+    .bottombar {
+      background: var(--surface); border-top: 1px solid #1E293B;
+      padding: 6px 8px; display: flex; align-items: center; gap: 5px; flex-shrink: 0;
+    }
+    .cycle-btn { width: 34px; height: 36px; flex-shrink: 0; font-size: 15px; }
+    .pill-scroll {
+      flex: 1; display: flex; gap: 6px; overflow-x: auto; padding-bottom: 1px; scrollbar-width: none;
+    }
+    .pill-scroll::-webkit-scrollbar { display: none; }
+    .acc-pill {
+      flex-shrink: 0; height: 36px; padding: 0 11px; border-radius: 18px;
+      background: var(--surface-2); color: var(--muted); font-size: 12.5px;
+      font-weight: 600; gap: 6px; border: 1px solid transparent;
+    }
+    .acc-pill.active { background: rgba(37, 99, 235, 0.25); color: #fff; border-color: var(--primary-light); }
+    .acc-pill.attn:not(.active) { border-color: var(--warn); color: #FDE68A; background: rgba(180, 83, 9, 0.25); }
+    .acc-pill.done:not(.active) { border-color: var(--ok); color: #BBF7D0; background: rgba(21, 128, 61, 0.35); }
+
+    /* Modals */
+    .modal-bg {
+      display: none; position: fixed; inset: 0; background: rgba(2, 6, 23, 0.72);
+      z-index: 50; align-items: flex-end; justify-content: center;
+    }
+    .sheet {
+      width: 100%; max-width: 480px; background: var(--surface);
+      border-top-left-radius: 18px; border-top-right-radius: 18px;
+      border: 1px solid var(--border); padding: 14px 16px calc(18px + var(--safe-bot));
+      display: flex; flex-direction: column; gap: 10px; max-height: 86vh; overflow-y: auto;
+    }
+    .sheet h3 { margin: 0; font-size: 15px; }
+    .health-box {
+      background: #020617; border: 1px solid #1E293B; border-radius: 10px;
+      padding: 9px 11px; font-size: 12px; color: #CBD5E1; line-height: 1.5;
+    }
+    .guide {
+      background: #020617; border-radius: 10px; padding: 10px 12px;
+      font-size: 12.5px; line-height: 1.5; color: var(--muted);
+    }
+    .version-meta { font-size: 11.5px; color: var(--muted); text-align: center; }
+    .toast {
+      position: fixed; left: 50%; top: 96px; transform: translateX(-50%);
+      background: rgba(15, 23, 42, 0.95); border: 1px solid var(--border);
+      color: var(--text); padding: 7px 14px; border-radius: 20px;
+      font-size: 12.5px; z-index: 70; display: none; pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="row">
+      <div class="title-wrap">
+        <span id="activeDot" class="dot"></span>
+        <span id="activeTitle" class="acc-title">Đang kết nối Cloud...</span>
+        <span id="activeClock" class="clock-badge">--:--</span>
+      </div>
+      <div class="seg">
+        <button id="modeSingle" class="active" type="button">Học</button>
+        <button id="modeGrid" type="button">Lưới</button>
+        <button id="modeTimer" type="button">⏱ Giờ</button>
+        <button id="modeAccounts" type="button">👥 TK</button>
+      </div>
+    </div>
+    <div class="nav-bar">
+      <button id="btnBack" type="button" title="Quay lại">←</button>
+      <button id="btnFwd" type="button" title="Tiến tới">→</button>
+      <button id="btnReload" type="button" title="Tải lại">↻</button>
+      <button id="btnHome" type="button" title="Trang chủ">🏠</button>
+      <button id="btnMute" type="button" title="Tắt/Bật tiếng">🔊</button>
+      <button id="btnFit" type="button" title="Vừa khung / Phóng ngang">🔍</button>
+      <button id="btnKbd" type="button" title="Nhập chữ">⌨️</button>
+      <button id="btnMenu" type="button" title="Tùy chọn">⋯</button>
+    </div>
+  </div>
+
+  <div id="reconnectBanner">⏳ Đang kết nối lại máy chủ Cloud (nếu mới thức dậy xin chờ vài giây)...</div>
+
+  <div id="updateBanner">
+    <span id="updateBannerText">✨ Có bản cập nhật mới cho Cloud App</span>
+    <button id="btnBannerUpdate" type="button">Cập nhật ngay</button>
+    <button id="btnBannerDismiss" type="button" aria-label="Đóng thông báo">✕</button>
+  </div>
+
+  <div class="stage">
+    <div id="singleView">
+      <img id="liveImg" alt="Màn hình tài khoản" draggable="false" />
+      <div id="placeholder" class="placeholder">
+        <div id="phText">Đang kết nối phiên học trên Cloud...</div>
+        <button id="btnWakeActive" type="button">▶ Mở phiên học này</button>
+        <div style="font-size:12px;">Chạm trực tiếp vào màn hình để bấm. Vuốt dọc hoặc dùng nút ▲/▼ để cuộn.</div>
+      </div>
+      <div class="scroll-fab">
+        <button id="btnScrollUp" type="button" aria-label="Cuộn lên">▲</button>
+        <button id="btnScrollDown" type="button" aria-label="Cuộn xuống">▼</button>
+      </div>
+    </div>
+
+    <div id="gridView"></div>
+
+    <div id="timerView">
+      <div class="panel-card">
+        <div class="row" style="justify-content:space-between;">
+          <span style="font-size:13px;font-weight:700;">⏱ Giờ bài học (đếm ngược)</span>
+          <span style="font-size:11.5px;color:var(--muted);">Chạy 24/7 trên Cloud về 00:00</span>
+        </div>
+        <div class="rem-row">
+          <button data-rem="0" type="button">Tắt</button>
+          <button data-rem="1" type="button">1p</button>
+          <button data-rem="2" type="button">2p</button>
+          <button data-rem="3" type="button">3p</button>
+          <button data-rem="5" type="button">5p</button>
+        </div>
+        <div class="row">
+          <button id="btnResetAllTimers" type="button" style="flex:1;height:34px;font-size:13px;">↻ Đồng bộ hết</button>
+          <button id="btnTimerPreload" type="button" style="flex:1;height:34px;font-size:13px;">⚡ Mở tất cả</button>
+        </div>
+        <div class="row">
+          <button id="btnAutoSort" type="button" style="flex:1;height:34px;font-size:12.5px;">↕ Đang xếp: 00:00 lên đầu • Ít → Nhiều</button>
+        </div>
+      </div>
+      <div id="timerList" class="timer-list"></div>
+    </div>
+
+    <div id="accountsView">
+      <!-- CCCD Scanner Card -->
+      <div class="panel-card">
+        <div class="row" style="justify-content:space-between;">
+          <span style="font-size:13.5px;font-weight:700;">📷 Quét ảnh CCCD &amp; Đăng nhập hàng loạt</span>
+          <span id="cccdCountBadge" class="badge">0 CCCD</span>
+        </div>
+        <div style="font-size:12px;color:var(--muted);line-height:1.45;">
+          Chọn hoặc chụp ảnh danh sách học viên có CCCD 12 số. App tự lọc trùng (1 CCCD = 1 tab) và tự điền đăng nhập.
+        </div>
+        <input id="cccdFileInput" type="file" accept="image/*" multiple style="display:none;" />
+        <label for="cccdFileInput" class="btn-like" style="height:38px;background:var(--primary);color:#fff;width:100%;">
+          📷 Chọn / Chụp ảnh danh sách CCCD
+        </label>
+        <div id="cccdScanStatus" style="font-size:12px;color:#93C5FD;display:none;"></div>
+        <div id="cccdPreviewBox" style="display:none;flex-direction:column;gap:8px;">
+          <div id="cccdPreviewList" style="display:flex;flex-direction:column;gap:6px;"></div>
+          <label class="row" style="font-size:12.5px;color:#CBD5E1;cursor:pointer;">
+            <input id="chkRemovePlaceholders" type="checkbox" style="width:16px;height:16px;padding:0;" />
+            Xóa các tab trống chưa có CCCD
+          </label>
+          <div class="row">
+            <button id="btnApplyCccdLogin" type="button" style="flex:1;height:38px;background:#059669;color:#fff;">
+              🚀 Tạo tab &amp; Tự đăng nhập
+            </button>
+            <button id="btnClearCccdScan" type="button" style="height:38px;padding:0 12px;">Xóa</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Add Account Card -->
+      <div class="panel-card">
+        <div class="row" style="justify-content:space-between;">
+          <span style="font-size:13.5px;font-weight:700;">➕ Thêm tài khoản</span>
+          <button id="btnToggleBatch" type="button" style="height:28px;padding:0 10px;font-size:12px;">Dán nhiều dòng</button>
+        </div>
+        <div id="singleAddForm" class="row">
+          <input id="newAccName" type="text" placeholder="Tên học viên..." style="flex:1;min-width:0;" />
+          <input id="newAccNote" type="text" placeholder="CCCD / Ghi chú" style="flex:1;min-width:0;" />
+          <button id="btnAddAcc" type="button" style="height:36px;padding:0 12px;background:var(--primary);color:#fff;">Thêm</button>
+        </div>
+        <div id="batchAddForm" style="display:none;flex-direction:column;gap:6px;">
+          <textarea id="batchAccLines" rows="4" placeholder="Mỗi dòng 1 người dạng:&#10;Nguyễn Văn A | 038095001234&#10;Trần Thị B | 079198004567"></textarea>
+          <button id="btnAddAccBatch" type="button" style="height:36px;background:var(--primary);color:#fff;">Thêm danh sách</button>
+        </div>
+      </div>
+
+      <!-- Account List -->
+      <div class="row" style="justify-content:space-between;padding:0 2px;">
+        <span style="font-size:13px;font-weight:700;">Danh sách tài khoản</span>
+        <button id="btnAccSleepIdle" type="button" style="height:28px;padding:0 10px;font-size:12px;">💤 Ngủ tab khác</button>
+      </div>
+      <div id="accountsList" style="display:flex;flex-direction:column;gap:8px;"></div>
+    </div>
+  </div>
+
+  <div id="kbdBar">
+    <input id="kbdInput" type="text" placeholder="Nhập CCCD, mật khẩu, nội dung..." autocomplete="off" />
+    <button id="kbdSend" type="button">Gửi</button>
+    <button id="kbdEnter" type="button">↵</button>
+    <button id="kbdBksp" type="button">⌫</button>
+  </div>
+
+  <div class="bottombar">
+    <button id="btnPrev" class="cycle-btn" type="button" aria-label="Tài khoản trước">◀</button>
+    <button id="btnLongest" class="cycle-btn" type="button" title="Nhảy tới bài sắp xong nhất">⏱</button>
+    <div id="pillList" class="pill-scroll"></div>
+    <button id="btnNext" class="cycle-btn" type="button" aria-label="Tài khoản sau">▶</button>
+  </div>
+
+  <!-- Menu Sheet -->
+  <div id="menuModal" class="modal-bg">
+    <div class="sheet">
+      <div class="row" style="justify-content:space-between;">
+        <h3>Tùy chọn Cloud &amp; Tài nguyên</h3>
+        <button id="btnCloseMenu" type="button" style="width:32px;height:32px;">✕</button>
+      </div>
+      <div id="serverHealthBox" class="health-box">Đang đọc thông số máy chủ Cloud...</div>
+      <div class="row">
+        <button id="btnZoomOut" type="button" style="flex:1;height:36px;">Zoom −</button>
+        <button id="btnZoomIn" type="button" style="flex:1;height:36px;">Zoom +</button>
+        <button id="btnResetTimer" type="button" style="flex:1.2;height:36px;">↻ Đồng bộ giờ</button>
+      </div>
+      <div class="row">
+        <button id="btnPreloadAll" type="button" style="flex:1;height:36px;">⚡ Mở tất cả</button>
+        <button id="btnSleepIdle" type="button" style="flex:1;height:36px;">💤 Ngủ tab khác</button>
+      </div>
+      <div class="row">
+        <button id="btnMuteAll" type="button" style="flex:1;height:36px;">🔇 Tắt hết</button>
+        <button id="btnSolo" type="button" style="flex:1;height:36px;">🔊 Chỉ TK này</button>
+      </div>
+      <div class="row">
+        <button id="btnCopyShareUrl" type="button" style="flex:1;height:36px;">📋 Copy link truy cập</button>
+        <button id="btnCloudLogout" type="button" style="flex:1;height:36px;background:#7F1D1D;">🚪 Đăng xuất</button>
+      </div>
+      <div class="row">
+        <button id="btnUpdateApp" type="button" style="flex:1;height:38px;background:var(--primary);color:#fff;">🔄 Cập nhật Cloud App</button>
+      </div>
+      <div id="appVersionMeta" class="version-meta">Phiên bản Cloud PWA: <code>__ECOTEK_VERSION_HTML__</code></div>
+      <div class="guide">
+        <b>Dùng như app độc lập trên điện thoại:</b><br/>
+        • <b>iPhone (Safari):</b> Bấm <b>Chia sẻ</b> → <b>Thêm vào Màn hình chính</b>.<br/>
+        • <b>Android (Chrome):</b> Bấm <b>⋮</b> → <b>Thêm vào màn hình chính</b> / <b>Cài đặt ứng dụng</b>.<br/>
+        • Các phiên học chạy trên Cloud nên <b>tắt máy tính hoặc khóa màn hình ĐT vẫn đếm giờ bình thường</b>. Dùng <b>💤 Ngủ tab</b> để giữ đăng nhập mà không tốn RAM cho các tab tạm nghỉ.
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Account Modal (avoids blocking window.prompt on iOS PWA) -->
+  <div id="editAccModal" class="modal-bg">
+    <div class="sheet">
+      <div class="row" style="justify-content:space-between;">
+        <h3>Sửa thông tin tài khoản</h3>
+        <button id="btnCloseEdit" type="button" style="width:32px;height:32px;">✕</button>
+      </div>
+      <input id="editAccId" type="hidden" />
+      <label style="font-size:12px;color:var(--muted);">Tên học viên</label>
+      <input id="editAccName" type="text" placeholder="Tên học viên" />
+      <label style="font-size:12px;color:var(--muted);">CCCD (12 số) hoặc Ghi chú</label>
+      <input id="editAccNote" type="text" placeholder="CCCD / Ghi chú" />
+      <div class="row" style="margin-top:4px;">
+        <button id="btnSaveEdit" type="button" style="flex:1;height:40px;background:var(--primary);color:#fff;">Lưu thay đổi</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    (() => {
+      const TOKEN = __ECOTEK_TOKEN_JSON__;
+      const CLIENT_VERSION = __ECOTEK_VERSION_JSON__;
+      let state = {
+        accounts: [],
+        active_account_id: "",
+        layout_mode: "1x1",
+        reminder_minutes: 5,
+        auto_sort_by_timer: true,
+        server_info: {},
+        ui_version: CLIENT_VERSION
+      };
+      let stateFetchedAt = Date.now();
+      let viewMode = "single"; // single | grid | timer | accounts
+      let fitMode = "contain"; // contain | width
+      let loopTimer = null;
+      let fetchingFrame = false;
+      let lastBlobUrl = null;
+      let gridBlobUrls = {};
+      let kbdOpen = false;
+      let touchInfo = null;
+      let bannerDismissedFor = "";
+      let updatingApp = false;
+      let scannedCccdRows = [];
+      let autoWokeOnce = false;
+      let pendingDeleteId = "";
+
+      const elTitle = document.getElementById("activeTitle");
+      const elClock = document.getElementById("activeClock");
+      const elDot = document.getElementById("activeDot");
+      const elMute = document.getElementById("btnMute");
+      const elFit = document.getElementById("btnFit");
+      const elSingle = document.getElementById("singleView");
+      const elGrid = document.getElementById("gridView");
+      const elTimerView = document.getElementById("timerView");
+      const elAccountsView = document.getElementById("accountsView");
+      const elTimerList = document.getElementById("timerList");
+      const elAccountsList = document.getElementById("accountsList");
+      const elImg = document.getElementById("liveImg");
+      const elPh = document.getElementById("placeholder");
+      const elPhText = document.getElementById("phText");
+      const elWakeActive = document.getElementById("btnWakeActive");
+      const elPills = document.getElementById("pillList");
+      const elKbdBar = document.getElementById("kbdBar");
+      const elKbdInput = document.getElementById("kbdInput");
+      const elMenu = document.getElementById("menuModal");
+      const elEditModal = document.getElementById("editAccModal");
+      const elBtnMenu = document.getElementById("btnMenu");
+      const elReconnect = document.getElementById("reconnectBanner");
+      const elUpdateBanner = document.getElementById("updateBanner");
+      const elBtnBannerUpdate = document.getElementById("btnBannerUpdate");
+      const elBtnBannerDismiss = document.getElementById("btnBannerDismiss");
+      const elBtnUpdateApp = document.getElementById("btnUpdateApp");
+      const elAppVersionMeta = document.getElementById("appVersionMeta");
+      const elServerHealth = document.getElementById("serverHealthBox");
+      const elToast = document.getElementById("toast");
+
+      function showToast(msg) {
+        elToast.textContent = msg;
+        elToast.style.display = "block";
+        clearTimeout(showToast._t);
+        showToast._t = setTimeout(() => { elToast.style.display = "none"; }, 2200);
+      }
+
+      function escapeHtml(s) {
+        return String(s || "").replace(/[&<>"']/g, c => ({
+          "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+        }[c]));
+      }
+
+      function authHeaders(extra = {}) {
+        return Object.assign({ "X-Auth-Token": TOKEN }, extra);
+      }
+
+      function liveRemainingSec(acc) {
+        if (!acc || !acc.initialized || !acc.has_lesson_timer || acc.remaining_sec == null) return null;
+        if (acc.timer_finished) return 0;
+        if (acc.timer_paused) return Math.max(0, Math.floor(acc.remaining_sec));
+        const drift = Math.max(0, Math.floor((Date.now() - stateFetchedAt) / 1000));
+        return Math.max(0, Math.floor(acc.remaining_sec - drift));
+      }
+
+      function isTimerFinished(acc) {
+        const rem = liveRemainingSec(acc);
+        return !!(acc && acc.initialized && acc.has_lesson_timer && (acc.timer_finished || (rem !== null && rem <= 0 && !acc.timer_paused)));
+      }
+
+      function formatMmSs(acc) {
+        const sec = liveRemainingSec(acc);
+        if (sec === null) return "--:--";
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        const s = sec % 60;
+        const pad = n => String(n).padStart(2, "0");
+        const txt = h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+        return acc && acc.timer_paused ? `⏸ ${txt}` : txt;
+      }
+
+      function isNeedsAttn(acc) {
+        if (!acc || !acc.initialized || !acc.has_lesson_timer) return false;
+        if (isTimerFinished(acc) || acc.timer_paused) return true;
+        const remMin = Number(state.reminder_minutes || 0);
+        const rem = liveRemainingSec(acc);
+        return !!(remMin > 0 && rem !== null && rem <= remMin * 60);
+      }
+
+      function progressPct(acc) {
+        if (!acc || !acc.initialized || !acc.has_lesson_timer) return 0;
+        if (isTimerFinished(acc)) return 100;
+        const tot = Number(acc.total_sec || 0);
+        const rem = liveRemainingSec(acc);
+        if (tot <= 0 || rem === null) return Number(acc.progress_pct || 0);
+        return Math.min(100, Math.max(0, Math.round((1 - rem / tot) * 100)));
+      }
+
+      async function apiReq(method, path, body) {
+        try {
+          const opts = {
+            method,
+            credentials: "same-origin",
+            headers: authHeaders(body !== undefined ? { "Content-Type": "application/json" } : {})
+          };
+          if (body !== undefined) opts.body = JSON.stringify(body);
+          const res = await fetch(path, opts);
+          elReconnect.style.display = "none";
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            const msg = data.error || ("HTTP " + res.status);
+            showToast(msg === "max_tabs_reached" ? "Đạt giới hạn tab RAM — hãy ngủ bớt tab khác" : "Lỗi: " + msg);
+            return null;
+          }
+          if (viewMode === "single" && method === "POST" && !path.startsWith("/api/accounts") && !path.startsWith("/api/cccd")) {
+            setTimeout(refreshSingleNow, 120);
+          }
+          return data;
+        } catch (e) {
+          elReconnect.style.display = "flex";
+          showToast("Mất kết nối tạm thời tới Cloud");
+          return null;
+        }
+      }
+
+      const apiPost = (path, body) => apiReq("POST", path, body || {});
+
+      async function loadState() {
+        try {
+          const res = await fetch("/api/state", {
+            credentials: "same-origin",
+            headers: authHeaders(),
+            cache: "no-store"
+          });
+          if (res.status === 401) {
+            window.location.href = "/";
+            return;
+          }
+          if (!res.ok) {
+            elReconnect.style.display = "flex";
+            return;
+          }
+          elReconnect.style.display = "none";
+          state = await res.json();
+          stateFetchedAt = Date.now();
+          syncUpdateNotice(state.ui_version);
+          renderUI();
+          if (!autoWokeOnce) {
+            autoWokeOnce = true;
+            const act = activeAccount();
+            if (act && !act.initialized) {
+              apiPost("/api/activate", { account_id: act.id }).then(() => loadState());
+            }
+          }
+        } catch (e) {
+          elReconnect.style.display = "flex";
+        }
+      }
+
+      function activeAccount() {
+        return state.accounts.find(a => a.id === state.active_account_id) || state.accounts[0] || null;
+      }
+
+      function updateLiveClocksOnly() {
+        const acc = activeAccount();
+        if (acc) {
+          elClock.textContent = formatMmSs(acc);
+          const fin = isTimerFinished(acc);
+          elClock.classList.toggle("attn", !fin && isNeedsAttn(acc));
+          elClock.style.color = fin ? "#4ADE80" : (acc.timer_paused ? "#FB923C" : "");
+        }
+        if (viewMode === "timer") {
+          for (const a of state.accounts) {
+            const card = elTimerList.querySelector(`[data-tid="${a.id}"]`);
+            if (!card) continue;
+            const fin = isTimerFinished(a);
+            const paused = !!a.timer_paused && !fin;
+            const attn = !fin && !paused && isNeedsAttn(a);
+            card.classList.toggle("done", fin);
+            card.classList.toggle("paused", paused);
+            card.classList.toggle("attn", attn);
+            card.classList.toggle("idle", !a.initialized || !a.has_lesson_timer);
+            card.querySelector(".timer-mmss").textContent = formatMmSs(a);
+            card.querySelector(".prog-fill").style.width = progressPct(a) + "%";
+          }
+        }
+      }
+
+      function renderHealth() {
+        const si = state.server_info || {};
+        const open = Number(si.open_tabs || 0);
+        const maxT = Number(si.max_open_tabs || 4);
+        const rUsed = Number(si.ram_used_mb || 0);
+        const rLim = Number(si.ram_limit_mb || 0);
+        const up = Number(si.uptime_sec || 0);
+        const ramStr = rLim > 0 ? `${rUsed} / ${rLim} MB` : (rUsed > 0 ? `${rUsed} MB` : "Cloud Linux");
+        const upM = Math.floor(up / 60);
+        const tip = si.low_mem
+          ? `<div style="color:#FDE047;margin-top:4px;">⚡ Gói Free tiết kiệm RAM: mở tối đa ${maxT} tab cùng lúc; các tab ngủ vẫn giữ đăng nhập.</div>`
+          : "";
+        elServerHealth.innerHTML =
+          `<b>Trạng thái Cloud:</b> Đang mở <b>${open}/${maxT}</b> tab • RAM: <b>${ramStr}</b> • Uptime: <b>${upM} phút</b>${tip}`;
+      }
+
+      function renderUI() {
+        const acc = activeAccount();
+        if (acc) {
+          elTitle.textContent = "#" + acc.index + " " + acc.name + (acc.page_title ? " • " + acc.page_title : "");
+          elDot.className = "dot " + (acc.status || "idle");
+          elMute.textContent = acc.muted ? "🔇" : "🔊";
+          elClock.textContent = formatMmSs(acc);
+          const fin = isTimerFinished(acc);
+          elClock.classList.toggle("attn", !fin && isNeedsAttn(acc));
+          elClock.style.color = fin ? "#4ADE80" : (acc.timer_paused ? "#FB923C" : "");
+          elWakeActive.style.display = acc.initialized ? "none" : "inline-flex";
+          if (!acc.initialized) {
+            elPh.style.display = "flex";
+            elPhText.textContent = "Tài khoản này đang ở trạng thái ngủ (giữ sẵn cookie).";
+          }
+        }
+        elPills.innerHTML = "";
+        for (const a of state.accounts) {
+          const b = document.createElement("button");
+          b.type = "button";
+          let cls = "acc-pill";
+          if (acc && a.id === acc.id) cls += " active";
+          if (isTimerFinished(a)) cls += " done";
+          else if (isNeedsAttn(a)) cls += " attn";
+          b.className = cls;
+          const timeSuffix = (a.initialized && a.has_lesson_timer) ? ` (${formatMmSs(a)})` : "";
+          b.innerHTML = `<span class="dot ${a.status || 'idle'}"></span>#${a.index} ${escapeHtml(a.name)}${timeSuffix}`;
+          b.onclick = () => selectAccount(a.id);
+          elPills.appendChild(b);
+        }
+        document.querySelectorAll("[data-rem]").forEach(btn => {
+          btn.classList.toggle("active", Number(btn.getAttribute("data-rem")) === Number(state.reminder_minutes));
+        });
+        const elAutoSort = document.getElementById("btnAutoSort");
+        if (elAutoSort) {
+          const on = state.auto_sort_by_timer !== false;
+          elAutoSort.classList.toggle("active", on);
+          elAutoSort.textContent = on
+            ? "↕ Đang xếp: 00:00 lên đầu • Ít → Nhiều"
+            : "↕ Tự xếp theo giờ: Đang tắt (bấm để bật)";
+        }
+        renderHealth();
+        if (viewMode === "grid") renderGridShell();
+        if (viewMode === "timer") renderTimerList();
+        if (viewMode === "accounts") renderAccountsList();
+      }
+
+      function renderGridShell() {
+        const existing = new Set([...elGrid.children].map(c => c.dataset.id));
+        const wanted = new Set(state.accounts.map(a => a.id));
+        for (const id of existing) {
+          if (!wanted.has(id)) {
+            const node = elGrid.querySelector(`[data-id="${id}"]`);
+            if (node) node.remove();
+          }
+        }
+        for (let idx = 0; idx < state.accounts.length; idx++) {
+          const a = state.accounts[idx];
+          let card = elGrid.querySelector(`[data-id="${a.id}"]`);
+          if (!card) {
+            card = document.createElement("div");
+            card.className = "grid-card";
+            card.dataset.id = a.id;
+            card.innerHTML = `<div class="grid-thumb-wrap"><img class="grid-thumb" alt="" /><div class="grid-idle-badge">Đang ngủ — chạm để mở</div></div><div class="grid-meta"><span class="dot"></span><span class="name"></span><span class="elapsed"></span></div>`;
+            card.onclick = () => {
+              selectAccount(a.id);
+              setViewMode("single");
+            };
+            elGrid.appendChild(card);
+          }
+          if (elGrid.children[idx] !== card) {
+            elGrid.insertBefore(card, elGrid.children[idx] || null);
+          }
+          card.classList.toggle("active", a.id === state.active_account_id);
+          card.classList.toggle("attn", isNeedsAttn(a));
+          card.querySelector(".dot").className = "dot " + (a.status || "idle");
+          card.querySelector(".name").textContent = "#" + a.index + " " + a.name;
+          card.querySelector(".elapsed").textContent = (a.initialized && a.has_lesson_timer) ? formatMmSs(a) : "--:--";
+          card.querySelector(".grid-idle-badge").style.display = a.initialized ? "none" : "flex";
+        }
+      }
+
+      function renderTimerList() {
+        elTimerList.innerHTML = "";
+        for (const a of state.accounts) {
+          const card = document.createElement("div");
+          const fin = isTimerFinished(a);
+          const paused = !!a.timer_paused && !fin;
+          const attn = !fin && !paused && isNeedsAttn(a);
+          let cls = "timer-card";
+          if (a.id === state.active_account_id) cls += " active";
+          if (fin) cls += " done";
+          else if (paused) cls += " paused";
+          else if (attn) cls += " attn";
+          if (!a.initialized || !a.has_lesson_timer) cls += " idle";
+          card.className = cls;
+          card.dataset.tid = a.id;
+          const pct = progressPct(a);
+          const subText = !a.initialized ? "Đang ngủ" : (a.timer_note || a.page_title || "Chưa vào bài học");
+          card.innerHTML = `
+            <div class="timer-top">
+              <span class="dot ${a.status || 'idle'}"></span>
+              <span class="timer-name">#${a.index} ${escapeHtml(a.name)}</span>
+              <span class="timer-mmss">${formatMmSs(a)}</span>
+            </div>
+            <div class="timer-sub">
+              <span class="timer-page">${escapeHtml(subText)}</span>
+              <button class="timer-reset-btn" type="button">↻ Đồng bộ</button>
+            </div>
+            <div class="prog-track"><div class="prog-fill" style="width:${pct}%"></div></div>
+          `;
+          card.onclick = () => {
+            selectAccount(a.id);
+            setViewMode("single");
+          };
+          card.querySelector(".timer-reset-btn").onclick = async (ev) => {
+            ev.stopPropagation();
+            await apiPost("/api/reset_timer", { account_id: a.id });
+            await loadState();
+          };
+          elTimerList.appendChild(card);
+        }
+      }
+
+      function loginBadge(a) {
+        if (a.login_status === "captcha") return `<span class="badge err">Cần CAPTCHA</span>`;
+        if (a.login_status === "logging_in") return `<span class="badge warn">Đang ĐN...</span>`;
+        if (a.login_status === "logged_in") return `<span class="badge ok">Đã ĐN</span>`;
+        if (a.login_status === "error") return `<span class="badge err">Lỗi ĐN</span>`;
+        if (a.initialized) return `<span class="badge info">Đang mở</span>`;
+        if (a.has_saved_session) return `<span class="badge">Ngủ (đã lưu phiên)</span>`;
+        return `<span class="badge">Chưa mở</span>`;
+      }
+
+      function renderAccountsList() {
+        elAccountsList.innerHTML = "";
+        for (const a of state.accounts) {
+          const card = document.createElement("div");
+          card.className = "acc-card" + (a.id === state.active_account_id ? " active" : "");
+          const sub = a.cccd || a.note || "Chưa có CCCD/ghi chú";
+          const isPendingDel = pendingDeleteId === a.id;
+          card.innerHTML = `
+            <div class="row" style="justify-content:space-between;">
+              <div class="title-wrap">
+                <span class="dot ${a.status || 'idle'}"></span>
+                <span style="font-size:13.5px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">#${a.index} ${escapeHtml(a.name)}</span>
+              </div>
+              ${loginBadge(a)}
+            </div>
+            <div style="font-size:12px;color:var(--muted);">CCCD / Ghi chú: <b style="color:#CBD5E1;">${escapeHtml(sub)}</b> ${a.has_lesson_timer ? " • ⏱ " + formatMmSs(a) : ""}</div>
+            <div class="acc-actions">
+              <button data-act="open" type="button" style="background:var(--primary);color:#fff;">▶ Mở học</button>
+              <button data-act="login" type="button">🔑 Tự ĐN</button>
+              <button data-act="sleep" type="button">💤 Ngủ</button>
+              <button data-act="edit" type="button">✏ Sửa</button>
+              <button data-act="up" type="button">↑</button>
+              <button data-act="down" type="button">↓</button>
+              <button data-act="logout" type="button">🚪 ĐX</button>
+              <button data-act="del" type="button" style="background:${isPendingDel ? '#DC2626' : '#3F1D24'};color:#FECACA;">
+                ${isPendingDel ? 'Xác nhận xóa?' : '🗑 Xóa'}
+              </button>
+            </div>
+          `;
+          card.querySelector('[data-act="open"]').onclick = async () => {
+            await selectAccount(a.id);
+            setViewMode("single");
+          };
+          card.querySelector('[data-act="login"]').onclick = async () => {
+            if (!a.cccd) {
+              openEditModal(a);
+              showToast("Nhập đủ CCCD 12 số rồi bấm Lưu trước khi tự ĐN");
+              return;
+            }
+            showToast("Đang tự đăng nhập " + a.name + "...");
+            await apiPost(`/api/accounts/${encodeURIComponent(a.id)}/login`, { cccd: a.cccd });
+            await loadState();
+          };
+          card.querySelector('[data-act="sleep"]').onclick = async () => {
+            await apiPost(`/api/accounts/${encodeURIComponent(a.id)}/sleep`, {});
+            showToast("Đã cho tab ngủ (giữ cookie)");
+            await loadState();
+          };
+          card.querySelector('[data-act="edit"]').onclick = () => openEditModal(a);
+          card.querySelector('[data-act="up"]').onclick = async () => {
+            await apiPost(`/api/accounts/${encodeURIComponent(a.id)}/move`, { delta: -1 });
+            await loadState();
+          };
+          card.querySelector('[data-act="down"]').onclick = async () => {
+            await apiPost(`/api/accounts/${encodeURIComponent(a.id)}/move`, { delta: 1 });
+            await loadState();
+          };
+          card.querySelector('[data-act="logout"]').onclick = async () => {
+            await apiPost(`/api/accounts/${encodeURIComponent(a.id)}/logout`, {});
+            showToast("Đã xóa phiên đăng nhập của " + a.name);
+            await loadState();
+          };
+          card.querySelector('[data-act="del"]').onclick = async () => {
+            if (pendingDeleteId !== a.id) {
+              pendingDeleteId = a.id;
+              renderAccountsList();
+              setTimeout(() => {
+                if (pendingDeleteId === a.id) {
+                  pendingDeleteId = "";
+                  if (viewMode === "accounts") renderAccountsList();
+                }
+              }, 3500);
+              return;
+            }
+            pendingDeleteId = "";
+            await apiReq("DELETE", `/api/accounts/${encodeURIComponent(a.id)}`);
+            showToast("Đã xóa tài khoản " + a.name);
+            await loadState();
+          };
+          elAccountsList.appendChild(card);
+        }
+      }
+
+      function openEditModal(a) {
+        document.getElementById("editAccId").value = a.id;
+        document.getElementById("editAccName").value = a.name || "";
+        document.getElementById("editAccNote").value = a.note || a.cccd || "";
+        elEditModal.style.display = "flex";
+      }
+
+      async function selectAccount(accId) {
+        state.active_account_id = accId;
+        renderUI();
+        await apiPost("/api/activate", { account_id: accId });
+        await loadState();
+        if (viewMode === "single") refreshSingleNow();
+      }
+
+      function cycleAccount(delta) {
+        if (!state.accounts.length) return;
+        const idx = Math.max(0, state.accounts.findIndex(a => a.id === state.active_account_id));
+        const next = (idx + delta + state.accounts.length) % state.accounts.length;
+        selectAccount(state.accounts[next].id);
+      }
+
+      function jumpToLongest() {
+        const withTimer = state.accounts.filter(a => a.initialized && a.has_lesson_timer);
+        if (!withTimer.length) {
+          cycleAccount(1);
+          return;
+        }
+        const others = withTimer.filter(a => a.id !== state.active_account_id);
+        const pool = others.length ? others : withTimer;
+        const prio = (a) => {
+          if (isTimerFinished(a)) return [0, 0];
+          const r = liveRemainingSec(a);
+          return [a.timer_paused ? 1 : 2, r === null ? 999999 : r];
+        };
+        pool.sort((a, b) => {
+          const pa = prio(a), pb = prio(b);
+          return pa[0] !== pb[0] ? pa[0] - pb[0] : pa[1] - pb[1];
+        });
+        selectAccount(pool[0].id);
+        showToast("Đã chuyển tới " + pool[0].name);
+      }
+
+      function setViewMode(mode) {
+        viewMode = mode;
+        document.getElementById("modeSingle").classList.toggle("active", mode === "single");
+        document.getElementById("modeGrid").classList.toggle("active", mode === "grid");
+        document.getElementById("modeTimer").classList.toggle("active", mode === "timer");
+        document.getElementById("modeAccounts").classList.toggle("active", mode === "accounts");
+        elSingle.style.display = mode === "single" ? "flex" : "none";
+        elGrid.style.display = mode === "grid" ? "grid" : "none";
+        elTimerView.style.display = mode === "timer" ? "flex" : "none";
+        elAccountsView.style.display = mode === "accounts" ? "flex" : "none";
+        if (mode === "grid") renderGridShell();
+        if (mode === "timer") renderTimerList();
+        if (mode === "accounts") renderAccountsList();
+        scheduleNextFrame(10);
+      }
+
+      async function fetchFrame(accId, w, q) {
+        const res = await fetch(`/api/frame/${encodeURIComponent(accId)}?w=${w}&q=${q}&t=${Date.now()}`, {
+          credentials: "same-origin",
+          headers: authHeaders(),
+          cache: "no-store"
+        });
+        if (!res.ok) return null;
+        return await res.blob();
+      }
+
+      async function refreshSingleNow() {
+        if (document.hidden || fetchingFrame || viewMode !== "single") return;
+        const acc = activeAccount();
+        if (!acc || !acc.initialized) return;
+        fetchingFrame = true;
+        try {
+          const blob = await fetchFrame(acc.id, 960, 68);
+          if (blob && blob.size > 0) {
+            const url = URL.createObjectURL(blob);
+            elImg.onload = () => {
+              if (lastBlobUrl && lastBlobUrl !== url) URL.revokeObjectURL(lastBlobUrl);
+              lastBlobUrl = url;
+              elPh.style.display = "none";
+            };
+            elImg.src = url;
+          }
+        } catch (e) {
+        } finally {
+          fetchingFrame = false;
+        }
+      }
+
+      async function refreshGridNow() {
+        if (document.hidden || fetchingFrame || viewMode !== "grid") return;
+        fetchingFrame = true;
+        try {
+          for (const a of state.accounts) {
+            if (viewMode !== "grid" || document.hidden) break;
+            if (!a.initialized) continue;
+            try {
+              const blob = await fetchFrame(a.id, 380, 52);
+              if (blob && blob.size > 0) {
+                const card = elGrid.querySelector(`[data-id="${a.id}"]`);
+                if (card) {
+                  const img = card.querySelector("img");
+                  const url = URL.createObjectURL(blob);
+                  const old = gridBlobUrls[a.id];
+                  img.onload = () => { if (old && old !== url) URL.revokeObjectURL(old); };
+                  gridBlobUrls[a.id] = url;
+                  img.src = url;
+                  card.querySelector(".grid-idle-badge").style.display = "none";
+                }
+              }
+            } catch (e) {}
+          }
+        } finally {
+          fetchingFrame = false;
+        }
+      }
+
+      function scheduleNextFrame(delayMs) {
+        clearTimeout(loopTimer);
+        if (document.hidden || viewMode === "timer" || viewMode === "accounts") return;
+        loopTimer = setTimeout(async () => {
+          if (viewMode === "single") {
+            await refreshSingleNow();
+            scheduleNextFrame(220);
+          } else if (viewMode === "grid") {
+            await refreshGridNow();
+            scheduleNextFrame(700);
+          }
+        }, delayMs);
+      }
+
+      function getImageNormCoords(clientX, clientY) {
+        const rect = elImg.getBoundingClientRect();
+        const nw = elImg.naturalWidth;
+        const nh = elImg.naturalHeight;
+        if (!nw || !nh || !rect.width || !rect.height) return null;
+        const imgAspect = nw / nh;
+        const boxAspect = rect.width / rect.height;
+        let renderW = rect.width, renderH = rect.height, offsetX = 0, offsetY = 0;
+        if (fitMode === "contain") {
+          if (imgAspect > boxAspect) {
+            renderH = rect.width / imgAspect;
+            offsetY = (rect.height - renderH) / 2;
+          } else {
+            renderW = rect.height * imgAspect;
+            offsetX = (rect.width - renderW) / 2;
+          }
+        }
+        const rx = clientX - rect.left - offsetX;
+        const ry = clientY - rect.top - offsetY;
+        if (rx < 0 || ry < 0 || rx > renderW || ry > renderH) return null;
+        const svRect = elSingle.getBoundingClientRect();
+        return {
+          nx: rx / renderW,
+          ny: ry / renderH,
+          localX: clientX - svRect.left,
+          localY: clientY - svRect.top + elSingle.scrollTop
+        };
+      }
+
+      function spawnRipple(x, y) {
+        const r = document.createElement("div");
+        r.className = "ripple";
+        r.style.left = x + "px";
+        r.style.top = y + "px";
+        elSingle.appendChild(r);
+        setTimeout(() => r.remove(), 460);
+      }
+
+      elImg.addEventListener("pointerdown", e => {
+        if (e.button !== undefined && e.button !== 0) return;
+        touchInfo = { x: e.clientX, y: e.clientY, moved: false };
+      });
+      elImg.addEventListener("pointermove", e => {
+        if (!touchInfo) return;
+        if (Math.hypot(e.clientX - touchInfo.x, e.clientY - touchInfo.y) > 12) touchInfo.moved = true;
+      });
+      elImg.addEventListener("pointerup", e => {
+        if (!touchInfo) return;
+        const acc = activeAccount();
+        const dx = e.clientX - touchInfo.x;
+        const dy = e.clientY - touchInfo.y;
+        const wasMoved = touchInfo.moved;
+        const startX = touchInfo.x;
+        const startY = touchInfo.y;
+        touchInfo = null;
+        if (!acc) return;
+        if (!wasMoved) {
+          const c = getImageNormCoords(e.clientX, e.clientY);
+          if (!c) return;
+          spawnRipple(c.localX, c.localY);
+          apiPost("/api/tap", { account_id: acc.id, nx: c.nx, ny: c.ny });
+        } else if (fitMode === "contain" && Math.abs(dy) > 28 && Math.abs(dy) > Math.abs(dx)) {
+          const c = getImageNormCoords(startX, startY) || { nx: 0.5, ny: 0.5 };
+          apiPost("/api/scroll", { account_id: acc.id, nx: c.nx, ny: c.ny, delta_y: -dy * 2.2 });
+        }
+      });
+      elImg.addEventListener("pointercancel", () => { touchInfo = null; });
+
+      // CCCD photo upload & downscale helper
+      function readAndResizeImageB64(file, maxWidth = 2400) {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onerror = () => reject(new Error("read_failed"));
+          reader.onload = () => {
+            const img = new Image();
+            img.onerror = () => reject(new Error("img_decode_failed"));
+            img.onload = () => {
+              let w = img.naturalWidth || img.width;
+              let h = img.naturalHeight || img.height;
+              if (w > maxWidth && w > 0) {
+                h = Math.max(1, Math.round(h * (maxWidth / w)));
+                w = maxWidth;
+              }
+              const canvas = document.createElement("canvas");
+              canvas.width = w;
+              canvas.height = h;
+              const ctx = canvas.getContext("2d");
+              ctx.drawImage(img, 0, 0, w, h);
+              const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
+              const b64 = dataUrl.split(",", 2)[1] || "";
+              resolve({ name: file.name || "cccd.jpg", data_b64: b64 });
+            };
+            img.src = reader.result;
+          };
+          reader.readAsDataURL(file);
+        });
+      }
+
+      function renderCccdPreview() {
+        const box = document.getElementById("cccdPreviewBox");
+        const list = document.getElementById("cccdPreviewList");
+        const badge = document.getElementById("cccdCountBadge");
+        badge.textContent = `${scannedCccdRows.length} CCCD`;
+        if (!scannedCccdRows.length) {
+          box.style.display = "none";
+          list.innerHTML = "";
+          return;
+        }
+        box.style.display = "flex";
+        list.innerHTML = "";
+        scannedCccdRows.forEach((row, idx) => {
+          const div = document.createElement("div");
+          div.className = "cccd-row";
+          const stClass = row.status === "verified" ? "ok" : (row.status === "high" ? "info" : "warn");
+          const stLabel = row.status === "verified" ? "✓ Khớp chuẩn" : (row.status === "high" ? "✓ Tin cậy" : "⚠ Kiểm tra");
+          const cropHtml = row.crop_b64
+            ? `<img class="cccd-crop" src="data:image/png;base64,${row.crop_b64}" alt="CCCD" />`
+            : "";
+          div.innerHTML = `
+            <div class="row" style="justify-content:space-between;">
+              <label class="row" style="font-size:12.5px;font-weight:700;cursor:pointer;">
+                <input type="checkbox" data-cidx="${idx}" ${row.selected !== false ? "checked" : ""} style="width:16px;height:16px;padding:0;" />
+                #${idx + 1}
+              </label>
+              <span class="badge ${stClass}">${stLabel}</span>
+            </div>
+            ${cropHtml}
+            <div class="row">
+              <input type="text" data-nidx="${idx}" value="${escapeHtml(row.name || "")}" placeholder="Tên học viên..." style="flex:1;min-width:0;" />
+              <input type="text" data-didx="${idx}" value="${escapeHtml(row.cccd || "")}" placeholder="12 số CCCD" style="flex:1;min-width:0;font-family:ui-monospace,monospace;" />
+            </div>
+          `;
+          div.querySelector(`[data-cidx="${idx}"]`).onchange = e => { scannedCccdRows[idx].selected = e.target.checked; };
+          div.querySelector(`[data-nidx="${idx}"]`).oninput = e => { scannedCccdRows[idx].name = e.target.value; };
+          div.querySelector(`[data-didx="${idx}"]`).oninput = e => { scannedCccdRows[idx].cccd = e.target.value; };
+          list.appendChild(div);
+        });
+      }
+
+      document.getElementById("cccdFileInput").addEventListener("change", async (e) => {
+        const files = Array.from(e.target.files || []);
+        if (!files.length) return;
+        const stEl = document.getElementById("cccdScanStatus");
+        stEl.style.display = "block";
+        stEl.textContent = `⏳ Đang xử lý & quét OCR ${files.length} ảnh...`;
+        try {
+          const images = [];
+          for (const f of files.slice(0, 8)) {
+            images.push(await readAndResizeImageB64(f));
+          }
+          const resp = await apiPost("/api/cccd/scan", { images });
+          if (resp && resp.ok) {
+            scannedCccdRows = (resp.entries || []).map(it => Object.assign({ selected: true }, it));
+            renderCccdPreview();
+            stEl.textContent = scannedCccdRows.length
+              ? `✅ Tìm thấy ${scannedCccdRows.length} số CCCD (đã lọc trùng ${resp.duplicates_removed || 0}).`
+              : "⚠ Không tìm thấy số CCCD 12 chữ số trong ảnh.";
+          } else {
+            stEl.textContent = "❌ Quét ảnh thất bại.";
+          }
+        } catch (err) {
+          stEl.textContent = "❌ Không đọc được ảnh chọn.";
+        } finally {
+          e.target.value = "";
+        }
+      });
+
+      document.getElementById("btnClearCccdScan").onclick = () => {
+        scannedCccdRows = [];
+        document.getElementById("cccdScanStatus").style.display = "none";
+        renderCccdPreview();
+      };
+
+      document.getElementById("btnApplyCccdLogin").onclick = async () => {
+        const chosen = scannedCccdRows
+          .filter(r => r.selected !== false)
+          .map(r => ({ name: (r.name || "").trim(), cccd: (r.cccd || "").replace(/\\D+/g, "") }))
+          .filter(r => r.cccd.length === 12);
+        if (!chosen.length) {
+          showToast("Chưa có số CCCD 12 chữ số hợp lệ nào được chọn");
+          return;
+        }
+        const removeEmpty = document.getElementById("chkRemovePlaceholders").checked;
+        const resp = await apiPost("/api/cccd/apply_login", {
+          entries: chosen,
+          remove_empty_placeholders: removeEmpty,
+          move_to_front: true,
+          auto_login: true
+        });
+        if (resp && resp.ok) {
+          showToast(`🚀 Đã tạo/cập nhật ${resp.applied_count} tab & đang tự đăng nhập`);
+          scannedCccdRows = [];
+          document.getElementById("cccdScanStatus").style.display = "none";
+          renderCccdPreview();
+          await loadState();
+        }
+      };
+
+      // Account CRUD buttons
+      document.getElementById("btnToggleBatch").onclick = () => {
+        const sForm = document.getElementById("singleAddForm");
+        const bForm = document.getElementById("batchAddForm");
+        const showBatch = bForm.style.display === "none";
+        bForm.style.display = showBatch ? "flex" : "none";
+        sForm.style.display = showBatch ? "none" : "flex";
+        document.getElementById("btnToggleBatch").textContent = showBatch ? "Thêm 1 dòng" : "Dán nhiều dòng";
+      };
+
+      document.getElementById("btnAddAcc").onclick = async () => {
+        const nameEl = document.getElementById("newAccName");
+        const noteEl = document.getElementById("newAccNote");
+        const name = nameEl.value.trim();
+        const note = noteEl.value.trim();
+        if (!name && !note) {
+          showToast("Nhập tên học viên hoặc CCCD");
+          return;
+        }
+        const res = await apiPost("/api/accounts", { name: name || "Học viên mới", note });
+        if (res && res.ok) {
+          nameEl.value = "";
+          noteEl.value = "";
+          showToast("Đã thêm tài khoản");
+          await loadState();
+        }
+      };
+
+      document.getElementById("btnAddAccBatch").onclick = async () => {
+        const ta = document.getElementById("batchAccLines");
+        const lines = ta.value.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);
+        if (!lines.length) {
+          showToast("Chưa nhập dòng nào");
+          return;
+        }
+        const res = await apiPost("/api/accounts/batch", { lines });
+        if (res && res.ok) {
+          ta.value = "";
+          showToast(`Đã thêm ${res.added_count} tài khoản`);
+          await loadState();
+        }
+      };
+
+      document.getElementById("btnAccSleepIdle").onclick = async () => {
+        const res = await apiPost("/api/accounts/sleep_idle", {});
+        if (res && res.ok) {
+          showToast(`Đã ngủ ${res.slept_count || 0} tab khác`);
+          await loadState();
+        }
+      };
+
+      // Edit Modal
+      document.getElementById("btnCloseEdit").onclick = () => { elEditModal.style.display = "none"; };
+      elEditModal.addEventListener("click", e => { if (e.target === elEditModal) elEditModal.style.display = "none"; });
+      document.getElementById("btnSaveEdit").onclick = async () => {
+        const id = document.getElementById("editAccId").value;
+        const name = document.getElementById("editAccName").value.trim();
+        const note = document.getElementById("editAccNote").value.trim();
+        const res = await apiReq("PUT", `/api/accounts/${encodeURIComponent(id)}`, { name, note });
+        if (res && res.ok) {
+          elEditModal.style.display = "none";
+          showToast("Đã lưu thông tin");
+          await loadState();
+        }
+      };
+
+      // Main Buttons
+      document.getElementById("modeSingle").onclick = () => setViewMode("single");
+      document.getElementById("modeGrid").onclick = () => setViewMode("grid");
+      document.getElementById("modeTimer").onclick = () => setViewMode("timer");
+      document.getElementById("modeAccounts").onclick = () => setViewMode("accounts");
+      document.getElementById("btnPrev").onclick = () => cycleAccount(-1);
+      document.getElementById("btnNext").onclick = () => cycleAccount(1);
+      document.getElementById("btnLongest").onclick = () => jumpToLongest();
+      elWakeActive.onclick = async () => {
+        const a = activeAccount();
+        if (!a) return;
+        showToast("Đang mở phiên học...");
+        await apiPost("/api/activate", { account_id: a.id });
+        await loadState();
+        refreshSingleNow();
+      };
+      document.getElementById("btnBack").onclick = () => { const a = activeAccount(); if (a) apiPost("/api/navigate", { account_id: a.id, action: "back" }); };
+      document.getElementById("btnFwd").onclick = () => { const a = activeAccount(); if (a) apiPost("/api/navigate", { account_id: a.id, action: "forward" }); };
+      document.getElementById("btnReload").onclick = () => { const a = activeAccount(); if (a) apiPost("/api/navigate", { account_id: a.id, action: "reload" }); };
+      document.getElementById("btnHome").onclick = () => { const a = activeAccount(); if (a) apiPost("/api/navigate", { account_id: a.id, action: "home" }); };
+      document.getElementById("btnMute").onclick = async () => {
+        const a = activeAccount();
+        if (!a) return;
+        await apiPost("/api/mute", { account_id: a.id, mode: "toggle" });
+        loadState();
+      };
+      elFit.onclick = () => {
+        fitMode = fitMode === "contain" ? "width" : "contain";
+        elSingle.classList.toggle("fit-width", fitMode === "width");
+        elFit.classList.toggle("active", fitMode === "width");
+        showToast(fitMode === "width" ? "Phóng ngang: cuộn xem rõ, dùng ▲/▼ cuộn trang" : "Vừa khung màn hình");
+      };
+      document.getElementById("btnScrollUp").onclick = () => {
+        const a = activeAccount();
+        if (a) apiPost("/api/scroll", { account_id: a.id, nx: 0.5, ny: 0.5, delta_y: -360 });
+      };
+      document.getElementById("btnScrollDown").onclick = () => {
+        const a = activeAccount();
+        if (a) apiPost("/api/scroll", { account_id: a.id, nx: 0.5, ny: 0.5, delta_y: 360 });
+      };
+
+      // Timer controls
+      document.querySelectorAll("[data-rem]").forEach(btn => {
+        btn.onclick = async () => {
+          const m = Number(btn.getAttribute("data-rem"));
+          await apiPost("/api/reminder", { minutes: m });
+          await loadState();
+          showToast(m === 0 ? "Đã tắt nhắc giờ" : `Đặt mốc nhắc: ${m} phút`);
+        };
+      });
+      document.getElementById("btnResetAllTimers").onclick = async () => {
+        await apiPost("/api/reset_all_timers", {});
+        await loadState();
+        showToast("Đã đồng bộ lại giờ tất cả bài học");
+      };
+      document.getElementById("btnTimerPreload").onclick = async () => {
+        const r = await apiPost("/api/preload_all", {});
+        if (r) {
+          showToast(r.stopped_at_limit ? `Đã mở tối đa ${r.max_open_tabs} tab theo giới hạn RAM` : "Đã mở sẵn tất cả tài khoản");
+          await loadState();
+        }
+      };
+      document.getElementById("btnAutoSort").onclick = async () => {
+        const nextVal = state.auto_sort_by_timer === false;
+        await apiPost("/api/auto_sort", { enabled: nextVal });
+        await loadState();
+        showToast(nextVal ? "Đã bật: 00:00 lên đầu • Ít → Nhiều" : "Đã tắt tự xếp theo giờ");
+      };
+
+      // Keyboard bar
+      document.getElementById("btnKbd").onclick = () => {
+        kbdOpen = !kbdOpen;
+        elKbdBar.style.display = kbdOpen ? "flex" : "none";
+        if (kbdOpen) elKbdInput.focus();
+      };
+      document.getElementById("kbdSend").onclick = () => {
+        const a = activeAccount();
+        const text = elKbdInput.value;
+        if (!a || !text) return;
+        apiPost("/api/text", { account_id: a.id, text });
+        elKbdInput.value = "";
+      };
+      elKbdInput.addEventListener("keydown", e => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          const a = activeAccount();
+          if (!a) return;
+          if (elKbdInput.value) {
+            apiPost("/api/text", { account_id: a.id, text: elKbdInput.value }).then(() => {
+              apiPost("/api/key", { account_id: a.id, key: "Enter" });
+            });
+            elKbdInput.value = "";
+          } else {
+            apiPost("/api/key", { account_id: a.id, key: "Enter" });
+          }
+        }
+      });
+      document.getElementById("kbdEnter").onclick = () => {
+        const a = activeAccount();
+        if (a) apiPost("/api/key", { account_id: a.id, key: "Enter" });
+      };
+      document.getElementById("kbdBksp").onclick = () => {
+        const a = activeAccount();
+        if (a) apiPost("/api/key", { account_id: a.id, key: "Backspace" });
+      };
+
+      function syncUpdateNotice(serverVer) {
+        const srv = String(serverVer || "").trim();
+        const hasNew = !!(srv && CLIENT_VERSION && srv !== CLIENT_VERSION);
+        elBtnMenu.classList.toggle("has-update", hasNew);
+        if (hasNew) {
+          if (!updatingApp) {
+            elBtnUpdateApp.textContent = `✨ Cập nhật bản mới (${srv})`;
+            elBtnUpdateApp.style.background = "#059669";
+          }
+          elAppVersionMeta.innerHTML = `Hiện tại: <code>${escapeHtml(CLIENT_VERSION)}</code> → Mới: <code>${escapeHtml(srv)}</code>`;
+          if (bannerDismissedFor !== srv) elUpdateBanner.style.display = "flex";
+        } else {
+          elUpdateBanner.style.display = "none";
+          if (!updatingApp) {
+            elBtnUpdateApp.textContent = "🔄 Cập nhật Cloud App";
+            elBtnUpdateApp.style.background = "";
+          }
+          elAppVersionMeta.innerHTML = `Phiên bản Cloud PWA: <code>${escapeHtml(CLIENT_VERSION)}</code> (mới nhất)`;
+        }
+      }
+
+      async function applyAppUpdate() {
+        if (updatingApp) return;
+        updatingApp = true;
+        elBtnUpdateApp.disabled = true;
+        elBtnBannerUpdate.disabled = true;
+        try {
+          const data = await apiPost("/api/update_app", {});
+          const targetVer = String((data && data.ui_version) || state.ui_version || CLIENT_VERSION);
+          try {
+            sessionStorage.setItem("ecotek_just_updated", "1");
+            sessionStorage.setItem("ecotek_saved_view", viewMode);
+          } catch (_e) {}
+          window.location.replace(
+            "/?token=" + encodeURIComponent(TOKEN)
+            + "&v=" + encodeURIComponent(targetVer)
+            + "&_t=" + Date.now()
+          );
+        } catch (e) {
+          updatingApp = false;
+          elBtnUpdateApp.disabled = false;
+          elBtnBannerUpdate.disabled = false;
+        }
+      }
+
+      // Menu controls
+      elBtnMenu.onclick = () => { renderHealth(); elMenu.style.display = "flex"; };
+      elBtnUpdateApp.onclick = () => applyAppUpdate();
+      elBtnBannerUpdate.onclick = () => applyAppUpdate();
+      elBtnBannerDismiss.onclick = () => {
+        bannerDismissedFor = String(state.ui_version || "");
+        elUpdateBanner.style.display = "none";
+      };
+      document.getElementById("btnCloseMenu").onclick = () => { elMenu.style.display = "none"; };
+      elMenu.addEventListener("click", e => { if (e.target === elMenu) elMenu.style.display = "none"; });
+      document.getElementById("btnZoomOut").onclick = async () => {
+        const a = activeAccount();
+        if (a) await apiPost("/api/zoom", { account_id: a.id, delta: -0.1 });
+        showToast("Đã thu nhỏ nội dung");
+      };
+      document.getElementById("btnZoomIn").onclick = async () => {
+        const a = activeAccount();
+        if (a) await apiPost("/api/zoom", { account_id: a.id, delta: 0.1 });
+        showToast("Đã phóng to nội dung");
+      };
+      document.getElementById("btnResetTimer").onclick = async () => {
+        const a = activeAccount();
+        if (a) await apiPost("/api/reset_timer", { account_id: a.id });
+        loadState();
+        elMenu.style.display = "none";
+      };
+      document.getElementById("btnPreloadAll").onclick = async () => {
+        const r = await apiPost("/api/preload_all", {});
+        if (r) showToast(r.stopped_at_limit ? `Mở tối đa ${r.max_open_tabs} tab theo giới hạn RAM` : "Đã mở tất cả tài khoản");
+        await loadState();
+        elMenu.style.display = "none";
+      };
+      document.getElementById("btnSleepIdle").onclick = async () => {
+        const r = await apiPost("/api/accounts/sleep_idle", {});
+        if (r) showToast(`Đã ngủ ${r.slept_count || 0} tab khác`);
+        await loadState();
+        elMenu.style.display = "none";
+      };
+      document.getElementById("btnMuteAll").onclick = async () => {
+        await apiPost("/api/mute", { mode: "mute_all" });
+        loadState();
+        elMenu.style.display = "none";
+      };
+      document.getElementById("btnSolo").onclick = async () => {
+        const a = activeAccount();
+        if (a) await apiPost("/api/mute", { account_id: a.id, mode: "solo" });
+        loadState();
+        elMenu.style.display = "none";
+      };
+      document.getElementById("btnCopyShareUrl").onclick = async () => {
+        const url = window.location.origin + "/?token=" + encodeURIComponent(TOKEN);
+        try {
+          await navigator.clipboard.writeText(url);
+          showToast("Đã copy link truy cập!");
+        } catch (_e) {
+          showToast(url);
+        }
+      };
+      document.getElementById("btnCloudLogout").onclick = async () => {
+        await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin", headers: authHeaders() });
+        window.location.href = "/";
+      };
+
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) {
+          loadState();
+          scheduleNextFrame(40);
+        } else {
+          clearTimeout(loopTimer);
+        }
+      });
+
+      // Boot
+      try {
+        const savedView = sessionStorage.getItem("ecotek_saved_view");
+        if (savedView && ["single", "grid", "timer", "accounts"].includes(savedView)) {
+          sessionStorage.removeItem("ecotek_saved_view");
+          setViewMode(savedView);
+        }
+        if (sessionStorage.getItem("ecotek_just_updated")) {
+          sessionStorage.removeItem("ecotek_just_updated");
+          showToast("✅ Đã cập nhật Cloud App (" + CLIENT_VERSION + ")");
+        }
+      } catch (_e) {}
+      syncUpdateNotice(CLIENT_VERSION);
+      loadState().then(() => scheduleNextFrame(40));
+      setInterval(() => { if (!document.hidden) updateLiveClocksOnly(); }, 1000);
+      setInterval(() => { if (!document.hidden) loadState(); }, 2500);
+    })();
+  </script>
+</body>
+</html>
+"""
+
+
+def render_cloud_html(token: str, app_version: str = "cloud") -> str:
+    """Return the self-contained standalone Cloud Mobile PWA HTML page."""
+    q_token = urllib.parse.quote(str(token or ""), safe="")
+    js_token = json.dumps(str(token or ""))
+    ver = str(app_version or "cloud")
+    js_ver = json.dumps(ver)
+    html_ver = html.escape(ver, quote=True)
+    return (
+        _CLOUD_HTML_TEMPLATE.replace("__ECOTEK_TOKEN_URL__", q_token)
+        .replace("__ECOTEK_TOKEN_JSON__", js_token)
+        .replace("__ECOTEK_VERSION_JSON__", js_ver)
+        .replace("__ECOTEK_VERSION_HTML__", html_ver)
+    )
