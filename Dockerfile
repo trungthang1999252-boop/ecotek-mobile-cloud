@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.12-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -9,7 +9,9 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 COPY requirements-cloud.txt .
-RUN pip install --no-cache-dir -r requirements-cloud.txt \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates fonts-dejavu-core \
+    && pip install --no-cache-dir -r requirements-cloud.txt \
     && playwright install --with-deps chromium \
     && chmod -R a+rX /ms-playwright \
     && rm -rf /var/lib/apt/lists/*
