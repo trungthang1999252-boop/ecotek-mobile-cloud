@@ -40,7 +40,7 @@ from src.scroll_pin import (
 
 logger = logging.getLogger(__name__)
 
-FRAME_CACHE_TTL = 0.15  # seconds
+FRAME_CACHE_TTL = 0.08  # seconds
 VIEWPORT_WIDTH = 1024
 VIEWPORT_HEIGHT = 720
 _AUTO_LOGIN_JS_TMPL = r"""((cccd) => {
@@ -231,8 +231,10 @@ class CloudBrowserPane:
         self.scroll_pin = ScrollPinState()
         self.lock = asyncio.Lock()
 
-        self._raw_cache: Optional[tuple[float, bytes]] = None
+        self._raw_cache_by_q: dict[int, tuple[float, bytes]] = {}
         self._resized_cache: dict[tuple[int, int], tuple[float, bytes]] = {}
+        self._post_refresh_task: Optional[asyncio.Task] = None
+        self._scroll_pin_task: Optional[asyncio.Task] = None
 
     @property
     def state_file(self) -> Path:
@@ -246,8 +248,49 @@ class CloudBrowserPane:
         self.zoom = clamp_zoom(account.zoom)
 
     def invalidate_frame_cache(self) -> None:
-        self._raw_cache = None
+        self._raw_cache_by_q.clear()
         self._resized_cache.clear()
+
+    def _schedule_post_action_refresh(self, delay: float = 0.12) -> None:
+        if self._post_refresh_task is not None and not self._post_refresh_task.done():
+            self._post_refresh_task.cancel()
+
+        async def _run() -> None:
+            try:
+                await asyncio.sleep(delay)
+                await self._refresh_meta_and_timer()
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        self._post_refresh_task = asyncio.create_task(_run())
+
+    def _schedule_scroll_pin_capture(self, delay: float = 0.45) -> None:
+        if self._scroll_pin_task is not None and not self._scroll_pin_task.done():
+            self._scroll_pin_task.cancel()
+
+        async def _run() -> None:
+            try:
+                await asyncio.sleep(delay)
+                async with self.lock:
+                    if (
+                        not self.initialized
+                        or self.page is None
+                        or self.page.is_closed()
+                        or not self._manager.store.pin_scroll_enabled
+                        or not is_lesson_url(self.current_url)
+                    ):
+                        return
+                    raw = await self.page.evaluate(SCROLL_PIN_CAPTURE_JS)
+                    if isinstance(raw, dict):
+                        self.scroll_pin.update_from_capture(raw)
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        self._scroll_pin_task = asyncio.create_task(_run())
 
     def _safe_storage_state_arg(self) -> Optional[str]:
         sf = self.state_file
@@ -390,6 +433,11 @@ class CloudBrowserPane:
                 return (False, str(exc))
 
     async def _close_context_unlocked(self) -> None:
+        for t in (self._post_refresh_task, self._scroll_pin_task):
+            if t is not None and not t.done():
+                t.cancel()
+        self._post_refresh_task = None
+        self._scroll_pin_task = None
         ctx = self.context
         self.context = None
         self.page = None
@@ -494,41 +542,56 @@ class CloudBrowserPane:
     ) -> tuple[Optional[bytes], Optional[str]]:
         w = max(200, min(1920, int(max_w))) if max_w and int(max_w) > 0 else 0
         q = max(30, min(90, int(quality or 75)))
-        want_transform = w > 0 or q != 75
+        need_resize = bool(w > 0 and w < VIEWPORT_WIDTH)
         now = time.monotonic()
 
-        if want_transform:
+        if need_resize:
             rc = self._resized_cache.get((w, q))
             if rc is not None and (now - rc[0]) < FRAME_CACHE_TTL:
                 return (rc[1], None)
-        elif self._raw_cache is not None and (now - self._raw_cache[0]) < FRAME_CACHE_TTL:
-            return (self._raw_cache[1], None)
+        else:
+            cached = self._raw_cache_by_q.get(q)
+            if cached is not None and (now - cached[0]) < FRAME_CACHE_TTL:
+                return (cached[1], None)
 
         async with self.lock:
             now = time.monotonic()
-            raw_data: Optional[bytes] = None
-            if want_transform:
+            if need_resize:
                 rc = self._resized_cache.get((w, q))
                 if rc is not None and (now - rc[0]) < FRAME_CACHE_TTL:
                     return (rc[1], None)
-            if self._raw_cache is not None and (now - self._raw_cache[0]) < FRAME_CACHE_TTL:
-                raw_data = self._raw_cache[1]
+                raw_data: Optional[bytes] = None
+                c75 = self._raw_cache_by_q.get(75)
+                if c75 is not None and (now - c75[0]) < FRAME_CACHE_TTL:
+                    raw_data = c75[1]
+                else:
+                    for ts, buf in self._raw_cache_by_q.values():
+                        if (now - ts) < FRAME_CACHE_TTL:
+                            raw_data = buf
+                            break
+                if raw_data is None:
+                    if not self.initialized or self.page is None or self.page.is_closed():
+                        return (None, "not_initialized")
+                    try:
+                        raw_data = await self.page.screenshot(type="jpeg", quality=75)
+                        self._raw_cache_by_q[75] = (time.monotonic(), raw_data)
+                    except Exception as exc:
+                        return (None, str(exc))
+                transformed = await asyncio.to_thread(_resize_jpeg_bytes, raw_data, w, q)
+                self._resized_cache[(w, q)] = (time.monotonic(), transformed)
+                return (transformed, None)
 
-            if raw_data is None:
-                if not self.initialized or self.page is None or self.page.is_closed():
-                    return (None, "not_initialized")
-                try:
-                    raw_data = await self.page.screenshot(type="jpeg", quality=75)
-                    self._raw_cache = (time.monotonic(), raw_data)
-                except Exception as exc:
-                    return (None, str(exc))
-
-            if not want_transform:
+            cached = self._raw_cache_by_q.get(q)
+            if cached is not None and (now - cached[0]) < FRAME_CACHE_TTL:
+                return (cached[1], None)
+            if not self.initialized or self.page is None or self.page.is_closed():
+                return (None, "not_initialized")
+            try:
+                raw_data = await self.page.screenshot(type="jpeg", quality=q)
+                self._raw_cache_by_q[q] = (time.monotonic(), raw_data)
                 return (raw_data, None)
-
-            transformed = await asyncio.to_thread(_resize_jpeg_bytes, raw_data, w, q)
-            self._resized_cache[(w, q)] = (time.monotonic(), transformed)
-            return (transformed, None)
+            except Exception as exc:
+                return (None, str(exc))
 
     async def dispatch_tap(self, nx: float, ny: float) -> bool:
         async with self.lock:
@@ -540,8 +603,7 @@ class CloudBrowserPane:
             self.last_activity_mono = time.monotonic()
             await self.page.mouse.click(round(cx, 1), round(cy, 1))
             self.invalidate_frame_cache()
-        await asyncio.sleep(0.08)
-        await self._refresh_meta_and_timer()
+        self._schedule_post_action_refresh(0.12)
         return True
 
     async def dispatch_scroll(self, nx: float, ny: float, delta_y: float) -> bool:
@@ -556,13 +618,8 @@ class CloudBrowserPane:
             await self.page.mouse.move(round(cx, 1), round(cy, 1))
             await self.page.mouse.wheel(0, dy)
             self.invalidate_frame_cache()
-            if self._manager.store.pin_scroll_enabled and is_lesson_url(self.current_url):
-                try:
-                    raw = await self.page.evaluate(SCROLL_PIN_CAPTURE_JS)
-                    if isinstance(raw, dict):
-                        self.scroll_pin.update_from_capture(raw)
-                except Exception:
-                    pass
+        if self._manager.store.pin_scroll_enabled and is_lesson_url(self.current_url):
+            self._schedule_scroll_pin_capture(0.45)
         return True
 
     async def dispatch_text(self, text: str) -> bool:
@@ -912,7 +969,7 @@ class CloudSessionManager:
         tick = 0
         while not self._stop_event.is_set():
             try:
-                await asyncio.sleep(2.5)
+                await asyncio.sleep(3.5 if self.low_mem else 2.5)
                 if self._stop_event.is_set():
                     break
                 tick += 1

@@ -635,6 +635,13 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       let fitMode = "contain"; // contain | width
       let loopTimer = null;
       let fetchingFrame = false;
+      let activeUntil = 0;
+      let refreshPending = false;
+      let scrollInFlight = false;
+      let pendingScrollDy = 0;
+      let pendingScrollCoord = { nx: 0.5, ny: 0.5 };
+      let scrollFlushTimer = null;
+      let lastScrollSentAt = 0;
       let lastBlobUrl = null;
       let gridBlobUrls = {};
       let kbdOpen = false;
@@ -733,6 +740,18 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         return Math.min(100, Math.max(0, Math.round((1 - rem / tot) * 100)));
       }
 
+      function markActive(ms = 1400) {
+        activeUntil = Math.max(activeUntil, Date.now() + ms);
+      }
+
+      function requestImmediateRefresh() {
+        markActive(1500);
+        if (viewMode === "single" && !document.hidden) {
+          if (fetchingFrame) refreshPending = true;
+          else refreshSingleNow();
+        }
+      }
+
       async function apiReq(method, path, body) {
         try {
           const opts = {
@@ -749,8 +768,14 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             showToast(msg === "max_tabs_reached" ? "Đạt giới hạn tab RAM — hãy ngủ bớt tab khác" : "Lỗi: " + msg);
             return null;
           }
-          if (viewMode === "single" && method === "POST" && !path.startsWith("/api/accounts") && !path.startsWith("/api/cccd")) {
-            setTimeout(refreshSingleNow, 120);
+          if (
+            viewMode === "single"
+            && method === "POST"
+            && path !== "/api/scroll"
+            && !path.startsWith("/api/accounts")
+            && !path.startsWith("/api/cccd")
+          ) {
+            setTimeout(requestImmediateRefresh, 60);
           }
           return data;
         } catch (e) {
@@ -855,19 +880,34 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             elPhText.textContent = "Tài khoản này đang ở trạng thái ngủ (giữ sẵn cookie).";
           }
         }
-        elPills.innerHTML = "";
-        for (const a of state.accounts) {
-          const b = document.createElement("button");
-          b.type = "button";
+        const wantedPids = new Set(state.accounts.map(a => a.id));
+        for (const node of [...elPills.children]) {
+          if (!wantedPids.has(node.dataset.pid)) node.remove();
+        }
+        for (let idx = 0; idx < state.accounts.length; idx++) {
+          const a = state.accounts[idx];
+          let b = elPills.querySelector(`[data-pid="${a.id}"]`);
+          if (!b) {
+            b = document.createElement("button");
+            b.type = "button";
+            b.dataset.pid = a.id;
+            b.onclick = () => selectAccount(b.dataset.pid);
+            elPills.appendChild(b);
+          }
+          if (elPills.children[idx] !== b) {
+            elPills.insertBefore(b, elPills.children[idx] || null);
+          }
           let cls = "acc-pill";
           if (acc && a.id === acc.id) cls += " active";
           if (isTimerFinished(a)) cls += " done";
           else if (isNeedsAttn(a)) cls += " attn";
-          b.className = cls;
+          if (b.className !== cls) b.className = cls;
           const timeSuffix = (a.initialized && a.has_lesson_timer) ? ` (${formatMmSs(a)})` : "";
-          b.innerHTML = `<span class="dot ${a.status || 'idle'}"></span>#${a.index} ${escapeHtml(a.name)}${timeSuffix}`;
-          b.onclick = () => selectAccount(a.id);
-          elPills.appendChild(b);
+          const nextHtml = `<span class="dot ${a.status || 'idle'}"></span>#${a.index} ${escapeHtml(a.name)}${timeSuffix}`;
+          if (b._lastHtml !== nextHtml) {
+            b.innerHTML = nextHtml;
+            b._lastHtml = nextHtml;
+          }
         }
         document.querySelectorAll("[data-rem]").forEach(btn => {
           btn.classList.toggle("active", Number(btn.getAttribute("data-rem")) === Number(state.reminder_minutes));
@@ -1115,23 +1155,37 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         scheduleNextFrame(10);
       }
 
-      async function fetchFrame(accId, w, q) {
-        const res = await fetch(`/api/frame/${encodeURIComponent(accId)}?w=${w}&q=${q}&t=${Date.now()}`, {
-          credentials: "same-origin",
-          headers: authHeaders(),
-          cache: "no-store"
-        });
-        if (!res.ok) return null;
-        return await res.blob();
+      async function fetchFrame(accId, w, q, timeoutMs = 7000) {
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), timeoutMs);
+        try {
+          const res = await fetch(`/api/frame/${encodeURIComponent(accId)}?w=${w}&q=${q}&t=${Date.now()}`, {
+            signal: ctrl.signal,
+            credentials: "same-origin",
+            headers: authHeaders(),
+            cache: "no-store"
+          });
+          if (!res.ok) return null;
+          return await res.blob();
+        } finally {
+          clearTimeout(tid);
+        }
       }
 
       async function refreshSingleNow() {
-        if (document.hidden || fetchingFrame || viewMode !== "single") return;
+        if (document.hidden || viewMode !== "single") return;
+        if (fetchingFrame) {
+          refreshPending = true;
+          return;
+        }
         const acc = activeAccount();
         if (!acc || !acc.initialized) return;
         fetchingFrame = true;
+        refreshPending = false;
         try {
-          const blob = await fetchFrame(acc.id, 960, 68);
+          const isBurst = Date.now() < activeUntil;
+          const q = isBurst ? 48 : 65;
+          const blob = await fetchFrame(acc.id, 0, q, 7000);
           if (blob && blob.size > 0) {
             const url = URL.createObjectURL(blob);
             elImg.onload = () => {
@@ -1144,6 +1198,10 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         } catch (e) {
         } finally {
           fetchingFrame = false;
+          if (refreshPending && !document.hidden && viewMode === "single") {
+            refreshPending = false;
+            setTimeout(refreshSingleNow, 20);
+          }
         }
       }
 
@@ -1181,7 +1239,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         loopTimer = setTimeout(async () => {
           if (viewMode === "single") {
             await refreshSingleNow();
-            scheduleNextFrame(220);
+            const gap = Date.now() < activeUntil ? 110 : 520;
+            scheduleNextFrame(gap);
           } else if (viewMode === "grid") {
             await refreshGridNow();
             scheduleNextFrame(700);
@@ -1227,32 +1286,82 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         setTimeout(() => r.remove(), 460);
       }
 
+      async function flushRemoteScroll() {
+        clearTimeout(scrollFlushTimer);
+        scrollFlushTimer = null;
+        if (scrollInFlight || Math.abs(pendingScrollDy) < 1) return;
+        const acc = activeAccount();
+        if (!acc) {
+          pendingScrollDy = 0;
+          return;
+        }
+        const dy = Math.max(-1400, Math.min(1400, Math.round(pendingScrollDy)));
+        pendingScrollDy = 0;
+        const coord = pendingScrollCoord;
+        scrollInFlight = true;
+        lastScrollSentAt = Date.now();
+        markActive(1500);
+        try {
+          await apiPost("/api/scroll", { account_id: acc.id, nx: coord.nx, ny: coord.ny, delta_y: dy });
+          requestImmediateRefresh();
+        } finally {
+          scrollInFlight = false;
+          if (Math.abs(pendingScrollDy) >= 1) {
+            scrollFlushTimer = setTimeout(flushRemoteScroll, 15);
+          }
+        }
+      }
+
+      function queueRemoteScroll(nx, ny, dy) {
+        pendingScrollDy += dy;
+        pendingScrollCoord = { nx, ny };
+        markActive(1500);
+        if (scrollInFlight || scrollFlushTimer) return;
+        const wait = Math.max(0, 95 - (Date.now() - lastScrollSentAt));
+        scrollFlushTimer = setTimeout(flushRemoteScroll, wait);
+      }
+
       elImg.addEventListener("pointerdown", e => {
         if (e.button !== undefined && e.button !== 0) return;
-        touchInfo = { x: e.clientX, y: e.clientY, moved: false };
+        touchInfo = {
+          x: e.clientX,
+          y: e.clientY,
+          lastY: e.clientY,
+          moved: false
+        };
       });
       elImg.addEventListener("pointermove", e => {
         if (!touchInfo) return;
-        if (Math.hypot(e.clientX - touchInfo.x, e.clientY - touchInfo.y) > 12) touchInfo.moved = true;
+        if (Math.hypot(e.clientX - touchInfo.x, e.clientY - touchInfo.y) > 10) touchInfo.moved = true;
+        const stepY = e.clientY - touchInfo.lastY;
+        touchInfo.lastY = e.clientY;
+        if (!touchInfo.moved || Math.abs(stepY) < 2) return;
+        if (fitMode === "contain") {
+          const c = getImageNormCoords(e.clientX, e.clientY) || { nx: 0.5, ny: 0.5 };
+          queueRemoteScroll(c.nx, c.ny, -stepY * 2.4);
+        } else {
+          const canPan = (stepY > 0 && elSingle.scrollTop > 1)
+            || (stepY < 0 && elSingle.scrollTop + elSingle.clientHeight < elSingle.scrollHeight - 1);
+          if (!canPan) {
+            const c = getImageNormCoords(e.clientX, e.clientY) || { nx: 0.5, ny: 0.5 };
+            queueRemoteScroll(c.nx, c.ny, -stepY * 2.4);
+          }
+        }
       });
       elImg.addEventListener("pointerup", e => {
         if (!touchInfo) return;
         const acc = activeAccount();
-        const dx = e.clientX - touchInfo.x;
-        const dy = e.clientY - touchInfo.y;
         const wasMoved = touchInfo.moved;
-        const startX = touchInfo.x;
-        const startY = touchInfo.y;
         touchInfo = null;
         if (!acc) return;
         if (!wasMoved) {
           const c = getImageNormCoords(e.clientX, e.clientY);
           if (!c) return;
           spawnRipple(c.localX, c.localY);
-          apiPost("/api/tap", { account_id: acc.id, nx: c.nx, ny: c.ny });
-        } else if (fitMode === "contain" && Math.abs(dy) > 28 && Math.abs(dy) > Math.abs(dx)) {
-          const c = getImageNormCoords(startX, startY) || { nx: 0.5, ny: 0.5 };
-          apiPost("/api/scroll", { account_id: acc.id, nx: c.nx, ny: c.ny, delta_y: -dy * 2.2 });
+          markActive(1500);
+          apiPost("/api/tap", { account_id: acc.id, nx: c.nx, ny: c.ny }).then(() => requestImmediateRefresh());
+        } else if (Math.abs(pendingScrollDy) >= 1) {
+          flushRemoteScroll();
         }
       });
       elImg.addEventListener("pointercancel", () => { touchInfo = null; });
@@ -1487,11 +1596,17 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       };
       document.getElementById("btnScrollUp").onclick = () => {
         const a = activeAccount();
-        if (a) apiPost("/api/scroll", { account_id: a.id, nx: 0.5, ny: 0.5, delta_y: -360 });
+        if (a) {
+          markActive(1400);
+          apiPost("/api/scroll", { account_id: a.id, nx: 0.5, ny: 0.5, delta_y: -460 }).then(() => requestImmediateRefresh());
+        }
       };
       document.getElementById("btnScrollDown").onclick = () => {
         const a = activeAccount();
-        if (a) apiPost("/api/scroll", { account_id: a.id, nx: 0.5, ny: 0.5, delta_y: 360 });
+        if (a) {
+          markActive(1400);
+          apiPost("/api/scroll", { account_id: a.id, nx: 0.5, ny: 0.5, delta_y: 460 }).then(() => requestImmediateRefresh());
+        }
       };
 
       // Timer controls
@@ -1691,7 +1806,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       syncUpdateNotice(CLIENT_VERSION);
       loadState().then(() => scheduleNextFrame(40));
       setInterval(() => { if (!document.hidden) updateLiveClocksOnly(); }, 1000);
-      setInterval(() => { if (!document.hidden) loadState(); }, 2500);
+      setInterval(() => { if (!document.hidden) loadState(); }, 4000);
     })();
   </script>
 </body>

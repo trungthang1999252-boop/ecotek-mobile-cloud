@@ -24,7 +24,7 @@ import src.mobile_ui as mobile_ui_mod
 logger = logging.getLogger(__name__)
 
 COOKIE_NAME = "ecotek_token"
-FRAME_CACHE_TTL = 0.12  # seconds (120ms)
+FRAME_CACHE_TTL = 0.06  # seconds (60ms)
 
 
 def detect_lan_ip() -> str:
@@ -350,6 +350,13 @@ class MobileCompanionServer:
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
+            def setup(self) -> None:
+                super().setup()
+                try:
+                    self.request.settimeout(12.0)
+                except OSError:
+                    pass
+
             def log_message(self, format, *args) -> None:
                 return
 
@@ -389,7 +396,15 @@ class MobileCompanionServer:
                     self.send_header("Pragma", "no-cache")
                 else:
                     self.send_header("Cache-Control", cache_control)
-                self.send_header("Connection", "close")
+                conn_hdr = (self.headers.get("Connection") or "").lower()
+                keep_alive = self.request_version == "HTTP/1.1" and "close" not in conn_hdr
+                if keep_alive:
+                    self.send_header("Connection", "keep-alive")
+                    self.send_header("Keep-Alive", "timeout=12, max=200")
+                    self.close_connection = False
+                else:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
                 if set_cookie_token is not None:
                     q_tok = urllib.parse.quote(set_cookie_token, safe="")
                     self.send_header(
