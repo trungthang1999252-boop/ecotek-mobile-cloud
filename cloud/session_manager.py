@@ -217,6 +217,29 @@ def detect_memory_limits() -> tuple[int, int]:
         except OSError:
             pass
 
+    # Prefer container cgroup working set (accurate, never double-counts shared Chromium pages).
+    for cur_path, stat_path, stat_key in (
+        (Path("/sys/fs/cgroup/memory.current"), Path("/sys/fs/cgroup/memory.stat"), "inactive_file"),
+        (
+            Path("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+            Path("/sys/fs/cgroup/memory/memory.stat"),
+            "total_inactive_file",
+        ),
+    ):
+        cur_bytes = _read_int_file(cur_path)
+        if cur_bytes is not None:
+            inactive_bytes = 0
+            try:
+                stat_txt = stat_path.read_text(encoding="utf-8", errors="ignore")
+                m_inact = re.search(rf"^{stat_key}\s+(\d+)", stat_txt, re.M)
+                if m_inact:
+                    inactive_bytes = int(m_inact.group(1))
+            except OSError:
+                pass
+            cgroup_used_mb = max(0, (cur_bytes - inactive_bytes) // (1024 * 1024))
+            return (cgroup_used_mb, limit_mb)
+
+    # Fallback when cgroup usage files are unavailable: prefer Pss (proportional) over VmRSS.
     used_kb = 0
     my_pid = os.getpid()
     proc_root = Path("/proc")
@@ -241,34 +264,21 @@ def detect_memory_limits() -> tuple[int, int]:
                 or ppid == my_pid
                 or any(tok in proc_name for tok in ("chrom", "headless_shell", "msedge"))
             ):
-                used_kb += int(rss_m.group(1))
+                pss_kb: Optional[int] = None
+                try:
+                    rollup_txt = (entry / "smaps_rollup").read_text(
+                        encoding="utf-8", errors="ignore"
+                    )
+                    pss_m = re.search(r"^Pss:\s+(\d+)\s+kB", rollup_txt, re.M)
+                    if pss_m:
+                        pss_kb = int(pss_m.group(1))
+                except OSError:
+                    pass
+                used_kb += pss_kb if pss_kb is not None else int(rss_m.group(1))
     except OSError:
         pass
 
-    proc_used_mb = used_kb // 1024
-    cgroup_used_mb = 0
-    for cur_path, stat_path, stat_key in (
-        (Path("/sys/fs/cgroup/memory.current"), Path("/sys/fs/cgroup/memory.stat"), "inactive_file"),
-        (
-            Path("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
-            Path("/sys/fs/cgroup/memory/memory.stat"),
-            "total_inactive_file",
-        ),
-    ):
-        cur_bytes = _read_int_file(cur_path)
-        if cur_bytes is not None:
-            inactive_bytes = 0
-            try:
-                stat_txt = stat_path.read_text(encoding="utf-8", errors="ignore")
-                m_inact = re.search(rf"^{stat_key}\s+(\d+)", stat_txt, re.M)
-                if m_inact:
-                    inactive_bytes = int(m_inact.group(1))
-            except OSError:
-                pass
-            cgroup_used_mb = max(0, (cur_bytes - inactive_bytes) // (1024 * 1024))
-            break
-
-    return (max(cgroup_used_mb, proc_used_mb), limit_mb)
+    return (used_kb // 1024, limit_mb)
 
 
 def _resize_jpeg_bytes(raw_data: bytes, max_w: int, quality: int) -> bytes:

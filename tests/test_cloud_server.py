@@ -2944,6 +2944,27 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(limit_mb, 512)
         self.assertEqual(used_mb, 350)
 
+        # 1b. Even if /proc summed VmRSS across Chromium processes looks > 650 MB, cgroup working set (350 MB) wins
+        fake_proc_entries = [Path("/proc/1"), Path("/proc/2"), Path("/proc/3")]
+
+        def _fake_read_text_with_proc(self_path: Path, *args, **kwargs) -> str:
+            s = str(self_path).replace("\\", "/")
+            if s.endswith("/memory.stat"):
+                return "anon 300000000\ninactive_file 52428800\n"
+            if s.endswith("/status"):
+                return "Name:\tchrome\nPPid:\t1\nVmRSS:\t250000 kB\n"
+            raise OSError("not present")
+
+        with (
+            mock.patch("cloud.session_manager.os.name", "posix"),
+            mock.patch("cloud.session_manager._read_int_file", side_effect=_fake_read_int),
+            mock.patch.object(Path, "read_text", _fake_read_text_with_proc),
+            mock.patch.object(Path, "iterdir", return_value=fake_proc_entries),
+        ):
+            used_mb2, limit_mb2 = detect_memory_limits()
+        self.assertEqual(limit_mb2, 512)
+        self.assertEqual(used_mb2, 350)
+
         # 2. low_mem=True skips per-course sub-lesson HTML fetch storm in _sync_courses_unlocked
         self.mgr.low_mem = True
         acc = self.mgr.store.accounts[0]
