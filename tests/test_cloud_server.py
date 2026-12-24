@@ -266,9 +266,16 @@ class _FakeCloudManager:
         return {"ok": True, "refreshed": 1}
 
     async def select_course(
-        self, acc_id: str, url: str, title: str = "", apply_all: bool = False
+        self,
+        acc_id: str,
+        url: str,
+        title: str = "",
+        apply_all: bool = False,
+        enter_first_lesson: bool = True,
     ) -> dict:
-        self.calls.append(("select_course", acc_id, url, title, bool(apply_all)))
+        self.calls.append(
+            ("select_course", acc_id, url, title, bool(apply_all), bool(enter_first_lesson))
+        )
         if not apply_all and self.store.get_account(acc_id) is None:
             return {"ok": False, "error": "account_not_found"}
         return {
@@ -276,7 +283,25 @@ class _FakeCloudManager:
             "applied_count": len(self.open_ids) if apply_all else 1,
             "open_count": len(self.open_ids) if apply_all else 1,
             "apply_all": bool(apply_all),
+            "enter_first_lesson": bool(enter_first_lesson),
             "url": url,
+        }
+
+    async def fetch_course_lessons(self, acc_id: str, course_url: str) -> dict:
+        self.calls.append(("fetch_course_lessons", acc_id, course_url))
+        if acc_id != "all" and self.store.get_account(acc_id) is None:
+            return {"ok": False, "error": "account_not_found", "lessons": []}
+        return {
+            "ok": True,
+            "course_url": course_url,
+            "first_lesson_url": "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-101",
+            "lessons": [
+                {
+                    "title": "Bài 1",
+                    "url": "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-101",
+                    "completed": False,
+                }
+            ],
         }
 
     async def zoom_account(self, acc_id: str, delta: float) -> bool:
@@ -734,6 +759,9 @@ class TestCloudServer(unittest.TestCase):
                 "collectUniqueCourses",
                 "/api/courses/select",
                 "/api/courses/refresh",
+                "/api/courses/lessons",
+                "lesson-sublist",
+                "course-expand-btn",
             ):
                 self.assertIn(marker, html_text)
 
@@ -774,6 +802,36 @@ class TestCloudServer(unittest.TestCase):
                 if target_id == "all" or apply_all:
                     self.assertTrue(resp.get("apply_all"))
                     self.assertIn("open_count", resp)
+
+        ls_req = urllib.request.Request(
+            f"{self.base}/api/courses/lessons",
+            data=json.dumps({"account_id": acc_id, "course_url": "/slides/phap-luat-1"}).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(ls_req, timeout=3) as r:
+            resp = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(r.status, 200)
+            self.assertTrue(resp["ok"])
+            self.assertEqual(len(resp["lessons"]), 1)
+
+        ov_req = urllib.request.Request(
+            f"{self.base}/api/courses/select",
+            data=json.dumps(
+                {
+                    "account_id": acc_id,
+                    "url": "/slides/phap-luat-1",
+                    "title": "Pháp luật GTĐB",
+                    "enter_first_lesson": False,
+                }
+            ).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(ov_req, timeout=3) as r:
+            resp = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(r.status, 200)
+            self.assertFalse(resp["enter_first_lesson"])
 
         for bad_url in ("javascript:alert(1)", "https://evil.example.com/slides/phish"):
             bad_req = urllib.request.Request(
@@ -1752,6 +1810,113 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
         state_after_ref = self.mgr.build_state()
         self.assertTrue(any(len(a.get("courses") or []) > 0 for a in state_after_ref["accounts"]))
 
+    async def test_select_course_defaults_to_first_lesson_and_sub_lessons(self) -> None:
+        from cloud.cloud_ui import render_cloud_html
+
+        html_out = render_cloud_html("tok_test")
+        self.assertIn("lesson-sublist", html_out)
+        self.assertIn("course-expand-btn", html_out)
+        self.assertIn("Mặc định", html_out)
+
+        course_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/phap-luat-gtdb-1"
+        lesson1_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-101"
+        lesson2_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-2-102"
+
+        acc1 = self.mgr.store.accounts[0]
+        p1 = self.mgr._panes[acc1.id]
+        self._attach_fake_session(
+            p1,
+            url="https://hoclythuyetlaixe.eco-tek.com.vn/slides/all?my=1",
+            tag="L1",
+            remaining_sec=None,
+            logged_in=True,
+        )
+
+        nav_urls: list[str] = []
+
+        async def _fake_nav(action: str, url: str = "") -> bool:
+            nav_urls.append(url)
+            p1.current_url = url
+            p1.last_url = url
+            if p1.page is not None:
+                p1.page._url = url
+            return True
+
+        p1.navigate = _fake_nav  # type: ignore[method-assign]
+
+        # Case 1: Cached lessons -> selecting course enters lesson 1 directly in 1 navigation
+        p1.course_list.update_from_payload(
+            {
+                "status": "ready",
+                "logged_in": True,
+                "courses": [
+                    {
+                        "title": "Pháp luật GTĐB",
+                        "url": course_url,
+                        "lessons": [
+                            {"title": "Bài 1: Khái niệm", "url": lesson1_url, "completed": False},
+                            {"title": "Bài 2: Quy tắc", "url": lesson2_url, "completed": False},
+                        ],
+                    }
+                ],
+            }
+        )
+        res1 = await self.mgr.select_course(acc1.id, course_url, "Pháp luật GTĐB", apply_all=False)
+        self.assertTrue(res1["ok"])
+        self.assertEqual(nav_urls[-1], lesson1_url)
+        self.assertEqual(p1.course_list.current_course_url, course_url)
+        self.assertEqual(p1.course_list.current_lesson_url, lesson1_url)
+
+        # Case 2: Selecting a specific sub-lesson enters that exact sub-lesson
+        res2 = await self.mgr.select_course(acc1.id, lesson2_url, "Bài 2: Quy tắc", apply_all=False)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(nav_urls[-1], lesson2_url)
+        self.assertEqual(p1.course_list.current_lesson_url, lesson2_url)
+
+        # Case 3: enter_first_lesson=False opens course overview page
+        res3 = await self.mgr.select_course(
+            acc1.id, course_url, "Pháp luật GTĐB", apply_all=False, enter_first_lesson=False
+        )
+        self.assertTrue(res3["ok"])
+        self.assertEqual(nav_urls[-1], course_url)
+
+        # Case 4: Course without cached lessons probes page and auto-navigates to first lesson
+        self._attach_fake_session(
+            p1,
+            url="https://hoclythuyetlaixe.eco-tek.com.vn/slides/all?my=1",
+            tag="L1B",
+            remaining_sec=None,
+            logged_in=True,
+        )
+        p1.navigate = _fake_nav  # type: ignore[method-assign]
+        p1.course_list.update_from_payload(
+            {
+                "status": "ready",
+                "logged_in": True,
+                "courses": [{"title": "Đạo đức", "url": "https://hoclythuyetlaixe.eco-tek.com.vn/slides/dao-duc-2"}],
+            }
+        )
+        dao_duc_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/dao-duc-2"
+        dao_duc_ls1 = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/dao-duc-bai-1-201"
+
+        async def _fake_eval(script: str, *args):
+            if "extractLessonsFromDoc" in str(script):
+                return {
+                    "ok": True,
+                    "course_url": dao_duc_url,
+                    "first_lesson_url": dao_duc_ls1,
+                    "first_lesson_title": "Bài 1 Đạo đức",
+                    "lessons": [{"title": "Bài 1 Đạo đức", "url": dao_duc_ls1, "completed": False}],
+                }
+            return {}
+
+        p1.page.evaluate = _fake_eval  # type: ignore[method-assign]
+        res4 = await self.mgr.select_course(acc1.id, dao_duc_url, "Đạo đức", apply_all=False)
+        self.assertTrue(res4["ok"])
+        self.assertEqual(nav_urls[-2:], [dao_duc_url, dao_duc_ls1])
+        self.assertEqual(p1.course_list.current_lesson_url, dao_duc_ls1)
+        self.assertEqual(p1.course_list.current_course_url, dao_duc_url)
+
     async def test_switch_lesson_all_auto_deep_sleeps_tabs_and_cycles_saved_sessions(self) -> None:
         from cloud.cloud_ui import render_cloud_html
 
@@ -1876,6 +2041,33 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
                 low_mgr = CloudSessionManager(tmp_low)
                 self.assertTrue(low_mgr.low_mem)
                 self.assertEqual(low_mgr.max_open_tabs, 2)
+
+            with (
+                mock.patch.dict("os.environ", {"ECOTEK_MAX_OPEN_TABS": "4"}, clear=False),
+                mock.patch("cloud.session_manager.detect_memory_limits", return_value=(200, 512)),
+            ):
+                os.environ.pop("ECOTEK_FORCE_MAX_TABS", None)
+                low_mgr_cap = CloudSessionManager(tmp_low)
+                self.assertEqual(low_mgr_cap.max_open_tabs, 2)
+
+            with (
+                mock.patch.dict(
+                    "os.environ",
+                    {"ECOTEK_MAX_OPEN_TABS": "4", "ECOTEK_FORCE_MAX_TABS": "1"},
+                    clear=False,
+                ),
+                mock.patch("cloud.session_manager.detect_memory_limits", return_value=(200, 512)),
+            ):
+                low_mgr_force = CloudSessionManager(tmp_low)
+                self.assertEqual(low_mgr_force.max_open_tabs, 4)
+
+            with (
+                mock.patch.dict("os.environ", {"ECOTEK_MAX_OPEN_TABS": "4"}, clear=False),
+                mock.patch("cloud.session_manager.detect_memory_limits", return_value=(200, 2048)),
+            ):
+                os.environ.pop("ECOTEK_FORCE_MAX_TABS", None)
+                high_mgr = CloudSessionManager(tmp_low)
+                self.assertEqual(high_mgr.max_open_tabs, 4)
 
             acc1, acc2, acc3 = (
                 low_mgr.store.accounts[0],

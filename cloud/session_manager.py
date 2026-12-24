@@ -28,9 +28,15 @@ from src.config_store import (
 )
 from src.course_links import (
     COURSES_URL,
+    EXTRACT_COURSE_LESSONS_JS,
     CourseListState,
     build_course_sync_async_js,
+    build_fetch_course_lessons_async_js,
+    canonical_course_path,
+    is_course_channel_url,
+    is_lesson_slide_url,
     normalize_course_url,
+    parse_course_lessons_payload,
     parse_courses_payload,
 )
 from src.lesson_nav import (
@@ -754,39 +760,153 @@ class CloudBrowserPane:
         async with self.lock:
             return await self._sync_courses_unlocked(force=True)
 
-    async def select_course(self, url: str, title: str = "") -> bool:
+    async def fetch_course_lessons(self, course_url: str) -> dict[str, Any]:
+        clean = normalize_course_url(course_url)
+        if not clean:
+            return {"ok": False, "error": "invalid_course_url", "lessons": []}
+        if not self.initialized:
+            ok, err = await self.ensure_initialized()
+            if not ok:
+                return {"ok": False, "error": err or "not_initialized", "lessons": []}
+        async with self.lock:
+            page = self.page
+            if not self.initialized or page is None or page.is_closed():
+                return {"ok": False, "error": "not_initialized", "lessons": []}
+            try:
+                raw = await page.evaluate(build_fetch_course_lessons_async_js(clean))
+                parsed = parse_course_lessons_payload(raw)
+            except Exception as exc:
+                return {"ok": False, "error": str(exc), "lessons": []}
+        lessons_raw = parsed.get("lessons") if isinstance(parsed.get("lessons"), list) else []
+        first_url = normalize_course_url(parsed.get("first_lesson_url") or "")
+        self.course_list.update_course_lessons(
+            clean,
+            lessons_raw,
+            first_lesson_url=first_url,
+        )
+        match = self.course_list.find_matching_course(clean)
+        lessons_out = [ls.to_dict() for ls in match.lessons] if match is not None else lessons_raw
+        resolved_first = (
+            match.first_lesson_url
+            if match is not None and match.first_lesson_url
+            else first_url
+        )
+        return {
+            "ok": bool(parsed.get("ok", True)) or bool(lessons_out),
+            "logged_in": bool(parsed.get("logged_in", True)),
+            "course_url": clean,
+            "first_lesson_url": resolved_first,
+            "lessons": lessons_out,
+        }
+
+    async def select_course(
+        self, url: str, title: str = "", enter_first_lesson: bool = True
+    ) -> bool:
         clean = normalize_course_url(url)
         if not clean:
             return False
-        ok = await self.navigate("goto", clean)
+        if _is_courses_index_url(clean):
+            ok = await self.navigate("goto", clean)
+            if not ok:
+                return False
+            cur_low = (self.current_url or "").strip().lower()
+            return "/web/login" not in cur_low
+
+        resolved = self.course_list.resolve_navigation_target(
+            clean, title, enter_first_lesson=enter_first_lesson
+        )
+        nav_target = resolved["url"] or clean
+        ok = await self.navigate("goto", nav_target)
         if not ok:
             return False
         cur_low = (self.current_url or "").strip().lower()
         if "/web/login" in cur_low:
             return False
-        if not _is_courses_index_url(clean):
-            if (
-                not cur_low
-                or cur_low == "about:blank"
-                or cur_low.rstrip("/") == DEFAULT_URL.rstrip("/").lower()
-                or _is_courses_index_url(self.current_url)
-            ):
-                self.current_url = clean
-                self.last_url = clean
-            match = self.course_list.find_matching_course(clean, title)
+
+        if (
+            enter_first_lesson
+            and resolved["needs_first_lesson_probe"]
+            and is_course_channel_url(self.current_url or nav_target)
+        ):
+            probe_data: dict[str, Any] = {}
+            async with self.lock:
+                if self.initialized and self.page is not None and not self.page.is_closed():
+                    try:
+                        raw = await self.page.evaluate(EXTRACT_COURSE_LESSONS_JS)
+                        parsed = parse_course_lessons_payload(raw)
+                        if isinstance(parsed, dict):
+                            probe_data = parsed
+                    except Exception:
+                        probe_data = {}
+            if probe_data:
+                lessons_raw = (
+                    probe_data.get("lessons")
+                    if isinstance(probe_data.get("lessons"), list)
+                    else []
+                )
+                first_url = normalize_course_url(probe_data.get("first_lesson_url") or "")
+                first_title = str(probe_data.get("first_lesson_title") or "").strip()
+                self.course_list.update_course_lessons(
+                    clean,
+                    lessons_raw,
+                    course_title=resolved["course_title"] or title,
+                    first_lesson_url=first_url,
+                )
+                if not first_url and lessons_raw and isinstance(lessons_raw[0], dict):
+                    first_url = normalize_course_url(lessons_raw[0].get("url") or "")
+                    if not first_title:
+                        first_title = str(lessons_raw[0].get("title") or "").strip()
+                if (
+                    first_url
+                    and is_lesson_slide_url(first_url)
+                    and canonical_course_path(first_url) != canonical_course_path(self.current_url)
+                ):
+                    ok_ls = await self.navigate("goto", first_url)
+                    cur_after = (self.current_url or "").strip().lower()
+                    if ok_ls and "/web/login" not in cur_after:
+                        resolved["url"] = first_url
+                        resolved["lesson_url"] = first_url
+                        if first_title:
+                            resolved["lesson_title"] = first_title
+
+        cur_low = (self.current_url or "").strip().lower()
+        final_target = resolved["url"] or nav_target
+        if (
+            not cur_low
+            or cur_low == "about:blank"
+            or cur_low.rstrip("/") == DEFAULT_URL.rstrip("/").lower()
+            or _is_courses_index_url(self.current_url)
+        ):
+            self.current_url = final_target
+            self.last_url = final_target
+
+        eff_course_url = resolved["course_url"]
+        eff_course_title = resolved["course_title"]
+        if eff_course_url:
+            match = self.course_list.find_matching_course(eff_course_url, eff_course_title)
             cur_course_path = (
-                (urlparse(self.course_list.current_course_url).path or "").rstrip("/").lower()
+                canonical_course_path(self.course_list.current_course_url)
                 if self.course_list.current_course_url
                 else ""
             )
-            clean_path = (urlparse(clean).path or "").rstrip("/").lower()
-            if cur_course_path != clean_path:
-                self.course_list.current_course_url = clean
-            resolved_title = str(title or "").strip() or (
+            eff_course_path = canonical_course_path(eff_course_url)
+            if cur_course_path != eff_course_path:
+                self.course_list.current_course_url = eff_course_url
+            resolved_title = str(eff_course_title or "").strip() or (
                 match.title if match is not None else self.course_list.current_course_title
             )
             if resolved_title:
                 self.course_list.current_course_title = resolved_title
+
+        if resolved["lesson_url"]:
+            self.course_list.current_lesson_url = resolved["lesson_url"]
+            if resolved["lesson_title"]:
+                self.course_list.current_lesson_title = resolved["lesson_title"]
+        elif is_lesson_slide_url(self.current_url):
+            self.course_list.current_lesson_url = self.current_url
+        else:
+            self.course_list.current_lesson_url = ""
+            self.course_list.current_lesson_title = ""
         return True
 
     async def capture_jpeg(
@@ -1250,6 +1370,14 @@ class CloudSessionManager:
             self.max_open_tabs = max(1, min(20, int(raw_max_tabs)))
         else:
             self.max_open_tabs = 2 if self.low_mem else 12
+        force_tabs = os.environ.get("ECOTEK_FORCE_MAX_TABS", "").strip() == "1"
+        if not force_tabs and 0 < ram_limit_mb <= 640 and self.max_open_tabs > 2:
+            logger.warning(
+                "Capping max_open_tabs from %d to 2 on %dMB container to prevent OOM (set ECOTEK_FORCE_MAX_TABS=1 to override).",
+                self.max_open_tabs,
+                ram_limit_mb,
+            )
+            self.max_open_tabs = 2
 
         self._started_mono = time.monotonic()
         self._playwright: Optional[Playwright] = None
@@ -1981,10 +2109,25 @@ class CloudSessionManager:
         )
 
     async def _deep_sleep_after_course(
-        self, pane: CloudBrowserPane, close_browser_if_idle: bool = True
+        self,
+        pane: CloudBrowserPane,
+        close_browser_if_idle: bool = True,
+        force_yield: bool = False,
     ) -> bool:
-        if not pane.initialized or pane.lesson_timer.has_lesson:
+        if not pane.initialized:
             return False
+        if pane.lesson_timer.has_lesson and not force_yield:
+            return False
+        if (
+            force_yield
+            and pane.page is not None
+            and not pane.page.is_closed()
+            and hasattr(pane.page, "wait_for_load_state")
+        ):
+            try:
+                await pane.page.wait_for_load_state("networkidle", timeout=2000)
+            except Exception:
+                pass
         ok_sleep, mode = await pane.sleep_tab(
             mode="deep", close_browser_if_idle=close_browser_if_idle
         )
@@ -2049,8 +2192,71 @@ class CloudSessionManager:
         res.setdefault("open_count", 1 if pane.initialized else 0)
         return res
 
+    async def fetch_course_lessons(
+        self, acc_id: str, course_url: str
+    ) -> dict[str, Any]:
+        clean = normalize_course_url(course_url)
+        if not clean:
+            return {"ok": False, "error": "invalid_course_url", "lessons": []}
+        target_id = str(acc_id or "").strip()
+        cand: Optional[CloudBrowserPane] = None
+        if not target_id or target_id.lower() == "all":
+            clean_p = canonical_course_path(clean)
+            for p in self._panes.values():
+                m = p.course_list.find_matching_course(clean)
+                if m is not None and m.lessons:
+                    return {
+                        "ok": True,
+                        "logged_in": True,
+                        "course_url": clean,
+                        "first_lesson_url": m.first_lesson_url,
+                        "lessons": [ls.to_dict() for ls in m.lessons],
+                    }
+            for acc in self.store.accounts:
+                p = self._panes.get(acc.id)
+                if p is not None and p.initialized:
+                    cand = p
+                    break
+            if cand is None:
+                active_p = self._panes.get(self.store.active_account_id)
+                if active_p is not None and self._is_course_eligible_pane(active_p):
+                    cand = active_p
+                else:
+                    for acc in self.store.accounts:
+                        p = self._panes.get(acc.id)
+                        if p is not None and self._is_course_eligible_pane(p):
+                            cand = p
+                            break
+            if cand is None:
+                return {"ok": False, "error": "no_eligible_account", "lessons": []}
+        else:
+            cand = self._panes.get(target_id)
+            if cand is None:
+                return {"ok": False, "error": "account_not_found", "lessons": []}
+
+        was_init = cand.initialized
+        res = await cand.fetch_course_lessons(clean)
+        if res.get("ok") and res.get("lessons"):
+            for p in self._panes.values():
+                if p is not cand:
+                    p.course_list.update_course_lessons(
+                        clean,
+                        res["lessons"],
+                        first_lesson_url=str(res.get("first_lesson_url") or ""),
+                    )
+        if not was_init:
+            await self._deep_sleep_after_course(
+                cand, close_browser_if_idle=not bool(self._batch_login_queue)
+            )
+        return res
+
     async def select_course(
-        self, acc_id: str, url: str, title: str = "", apply_all: bool = False
+        self,
+        acc_id: str,
+        url: str,
+        title: str = "",
+        apply_all: bool = False,
+        enter_first_lesson: bool = True,
     ) -> dict[str, Any]:
         clean = normalize_course_url(url)
         if not clean:
@@ -2087,34 +2293,85 @@ class CloudSessionManager:
                         "open_count": 0,
                         "total_count": 0,
                         "deep_slept_count": 0,
+                        "entered_lesson_count": 0,
+                        "entered_lesson_title": "",
+                        "enter_first_lesson": bool(enter_first_lesson),
                         "apply_all": True,
                         "url": clean,
                     }
 
+                shared_lessons: list[dict] = []
+                shared_first_url = ""
+                if enter_first_lesson and is_course_channel_url(clean):
+                    for p in ordered_panes:
+                        m = p.course_list.find_matching_course(clean, title)
+                        if m is not None and m.first_lesson_url:
+                            shared_first_url = m.first_lesson_url
+                            shared_lessons = [ls.to_dict() for ls in m.lessons]
+                            break
+
+                need_yield = bool(saved_panes) or len(ordered_panes) > self.max_open_tabs
                 applied_count = 0
                 deep_slept_count = 0
+                entered_lesson_count = 0
+                entered_lesson_title = ""
                 is_index = _is_courses_index_url(clean)
                 for idx, pane in enumerate(ordered_panes):
                     has_more = idx < (len(ordered_panes) - 1)
                     match = pane.course_list.find_matching_course(clean, title)
                     target = match.url if match is not None else clean
                     eff_title = match.title if match is not None else title
+                    if (
+                        enter_first_lesson
+                        and shared_lessons
+                        and (match is None or canonical_course_path(match.url) == canonical_course_path(clean))
+                    ):
+                        pane.course_list.update_course_lessons(
+                            target,
+                            shared_lessons,
+                            course_title=eff_title,
+                            first_lesson_url=shared_first_url,
+                        )
                     try:
-                        ok = bool(await pane.select_course(target, title=eff_title))
+                        ok = bool(
+                            await pane.select_course(
+                                target,
+                                title=eff_title,
+                                enter_first_lesson=bool(enter_first_lesson),
+                            )
+                        )
                     except Exception:
                         ok = False
                     if ok:
                         applied_count += 1
+                        if (
+                            pane.course_list.current_lesson_url
+                            or is_lesson_slide_url(pane.current_url)
+                            or is_lesson_slide_url(pane.last_url)
+                        ):
+                            entered_lesson_count += 1
+                            if not entered_lesson_title and pane.course_list.current_lesson_title:
+                                entered_lesson_title = pane.course_list.current_lesson_title
+                        if (
+                            enter_first_lesson
+                            and not shared_first_url
+                            and is_course_channel_url(target)
+                        ):
+                            m_after = pane.course_list.find_matching_course(target, eff_title)
+                            if m_after is not None and m_after.first_lesson_url:
+                                shared_first_url = m_after.first_lesson_url
+                                shared_lessons = [ls.to_dict() for ls in m_after.lessons]
                         if not is_index and await self._deep_sleep_after_course(
                             pane,
                             close_browser_if_idle=(
                                 not has_more and not bool(self._batch_login_queue)
                             ),
+                            force_yield=need_yield,
                         ):
                             deep_slept_count += 1
                     elif has_more:
                         await self._deep_sleep_after_course(
-                            pane, close_browser_if_idle=False
+                            pane, close_browser_if_idle=False, force_yield=need_yield
                         )
 
                 return {
@@ -2123,6 +2380,9 @@ class CloudSessionManager:
                     "open_count": len(ordered_panes),
                     "total_count": len(ordered_panes),
                     "deep_slept_count": deep_slept_count,
+                    "entered_lesson_count": entered_lesson_count,
+                    "entered_lesson_title": entered_lesson_title,
+                    "enter_first_lesson": bool(enter_first_lesson),
                     "apply_all": True,
                     "url": clean,
                 }
@@ -2133,17 +2393,24 @@ class CloudSessionManager:
             match = pane.course_list.find_matching_course(clean, title)
             target = match.url if match is not None else clean
             eff_title = match.title if match is not None else title
-            ok = await pane.select_course(target, title=eff_title)
+            ok = await pane.select_course(
+                target, title=eff_title, enter_first_lesson=bool(enter_first_lesson)
+            )
             deep_slept = False
             if ok and not _is_courses_index_url(target):
                 deep_slept = await self._deep_sleep_after_course(
-                    pane, close_browser_if_idle=not bool(self._batch_login_queue)
+                    pane,
+                    close_browser_if_idle=not bool(self._batch_login_queue),
+                    force_yield=False,
                 )
             resp: dict[str, Any] = {
                 "ok": ok,
                 "applied_count": 1 if ok else 0,
                 "open_count": 1 if pane.initialized else 0,
                 "deep_slept": deep_slept,
+                "entered_lesson_url": pane.course_list.current_lesson_url,
+                "entered_lesson_title": pane.course_list.current_lesson_title,
+                "enter_first_lesson": bool(enter_first_lesson),
                 "apply_all": False,
                 "url": clean,
             }
