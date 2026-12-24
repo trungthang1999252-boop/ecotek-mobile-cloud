@@ -188,6 +188,49 @@ LESSON_TIMER_PROBE_JS = r"""(() => {
             slide_key: slideKey
           };
         }
+        if (delta <= 0 && delta >= -86400 * 30) {
+          return {
+            found: true,
+            source: "ect_dom",
+            remaining_sec: 0,
+            total_sec: 0,
+            paused: false,
+            finished: true,
+            slide_key: slideKey
+          };
+        }
+      }
+    }
+  } catch (e) {}
+
+  // Tier 2.5: EcoTek / Odoo already-completed slide detector.
+  try {
+    const skLow = slideKey.toLowerCase();
+    if (skLow.includes("/slides/slide/") || skLow.startsWith("/slide/")) {
+      const activeSlide = document.querySelector(
+        ".o_wslides_fs_sidebar_list_item.active, .o_wslides_slides_list_slide.active"
+      );
+      const sidebarDone = Boolean(
+        activeSlide && (
+          activeSlide.querySelector(".fa-check-circle, .fa-check, .text-success")
+          || ["true", "1"].includes(String(activeSlide.getAttribute("data-completed") || "").toLowerCase())
+        )
+      );
+      const badgeDone = Boolean(
+        document.querySelector(
+          ".o_wslides_js_slide_toggle_is_done .fa-check-circle, .o_wslides_done_button.active, .o_wslides_slide_completed"
+        )
+      );
+      if (sidebarDone || badgeDone) {
+        return {
+          found: true,
+          source: "ect_completed",
+          remaining_sec: 0,
+          total_sec: 0,
+          paused: false,
+          finished: true,
+          slide_key: slideKey
+        };
       }
     }
   } catch (e) {}

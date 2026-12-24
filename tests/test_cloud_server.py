@@ -3575,6 +3575,103 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    async def test_auto_marks_completed_on_ecotek_already_done_and_without_active_rotation(self) -> None:
+        from src.lesson_timer import LESSON_TIMER_PROBE_JS
+
+        self.assertIn("ect_completed", LESSON_TIMER_PROBE_JS)
+        self.assertIn("o_wslides_fs_sidebar_list_item", LESSON_TIMER_PROBE_JS)
+
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_autocomp_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            mgr.low_mem = False
+            mgr.max_open_tabs = 2
+            mgr.auto_rotate_enabled = True
+            mgr.auto_rotate_finish_grace_sec = 5.0
+            entries = [
+                ("HV 1", "052205000301"),
+                ("HV 2", "052205000302"),
+            ]
+            await mgr.apply_cccd_batch(entries, remove_empty_placeholders=True, auto_login=False)
+            panes = [mgr._panes[acc.id] for acc in mgr.store.accounts]
+            ls1_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-301"
+
+            for idx, p in enumerate(panes):
+                p.state_file.parent.mkdir(parents=True, exist_ok=True)
+                p.state_file.write_text(
+                    json.dumps({"cookies": [{"name": "session_id", "value": f"AC{idx}"}]}),
+                    encoding="utf-8",
+                )
+                p.login_status = "logged_in"
+
+                async def _fake_sleep(mode: str = "auto", close_browser_if_idle: bool = True, _p=p) -> tuple[bool, str]:
+                    _p.initialized = False
+                    _p.background_sleep = False
+                    _p.status = "sleeping"
+                    return (True, "deep")
+
+                async def _fake_ensure(initial_url: str | None = None, auto_sleep_idle: bool = True, _p=p) -> tuple[bool, str]:
+                    _p.initialized = True
+                    _p.status = "ready"
+                    _p.current_url = initial_url or ls1_url
+                    _p.last_url = _p.current_url
+                    return (True, "")
+
+                p.sleep_tab = _fake_sleep  # type: ignore[method-assign]
+                p.ensure_initialized = _fake_ensure  # type: ignore[method-assign]
+
+            # Case 1: ect_completed rotates out with 0s grace even when grace=5.0s
+            now1 = time.monotonic()
+            panes[0].initialized = True
+            panes[0].current_url = ls1_url
+            panes[0].last_url = ls1_url
+            panes[0].lesson_timer.update_from_probe(
+                {
+                    "found": True,
+                    "source": "ect_completed",
+                    "remaining_sec": 0,
+                    "total_sec": 0,
+                    "paused": False,
+                    "finished": True,
+                    "slide_key": "/slides/slide/bai-1-301",
+                },
+                now_mono=now1,
+            )
+            mgr._rotation_active = True
+            mgr._rotation_participants = [p.account_id for p in panes]
+            mgr._rotation_queue = [panes[1].account_id]
+
+            st1 = await mgr.run_auto_rotation_step(now_mono=now1 + 0.1)
+            self.assertEqual(st1["rotated_out"], 1)
+            self.assertEqual(st1["rotated_in"], 1)
+            self.assertFalse(panes[0].initialized)
+            self.assertIn(panes[0].account_id, mgr._rotation_completed_ids)
+            self.assertIn("/slides/slide/bai-1-301", panes[0].completed_lesson_paths)
+            self.assertTrue(panes[1].initialized)
+
+            # Case 2: even if _rotation_active=False and _rotation_queue=[], a finished open pane is auto-marked & slept
+            mgr._rotation_active = False
+            mgr._rotation_queue = []
+            now2 = now1 + 20.0
+            panes[1].lesson_timer.update_from_probe(
+                {
+                    "found": True,
+                    "source": "ect_countdown",
+                    "remaining_sec": 0,
+                    "total_sec": 300,
+                    "paused": False,
+                    "finished": True,
+                    "slide_key": "/slides/slide/bai-1-301",
+                },
+                now_mono=now2,
+            )
+            st2 = await mgr.run_auto_rotation_step(now_mono=now2 + 6.0)
+            self.assertEqual(st2["rotated_out"], 1)
+            self.assertFalse(panes[1].initialized)
+            self.assertIn(panes[1].account_id, mgr._rotation_completed_ids)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

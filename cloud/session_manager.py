@@ -2847,8 +2847,16 @@ class CloudSessionManager:
     async def run_auto_rotation_step(
         self, now_mono: Optional[float] = None
     ) -> dict[str, Any]:
+        now_pre = time.monotonic() if now_mono is None else float(now_mono)
+        has_finished_open = any(
+            p.initialized
+            and p.lesson_timer.has_lesson
+            and not p.lesson_timer.paused
+            and p.lesson_timer.is_finished(now_mono=now_pre)
+            for p in self._panes.values()
+        )
         if not self.auto_rotate_enabled or (
-            not self._rotation_active and not self._rotation_queue
+            not self._rotation_active and not self._rotation_queue and not has_finished_open
         ):
             return {
                 "rotated_out": 0,
@@ -2883,12 +2891,12 @@ class CloudSessionManager:
                 if not pane.initialized:
                     continue
                 t = pane.lesson_timer
+                req_grace = 0.0 if t.source == "ect_completed" else self.auto_rotate_finish_grace_sec
                 if (
                     t.has_lesson
                     and not t.paused
                     and t.is_finished(now_mono=now)
-                    and (now - t.finished_timestamp(now_mono=now))
-                    >= self.auto_rotate_finish_grace_sec
+                    and (now - t.finished_timestamp(now_mono=now)) >= req_grace
                 ):
                     ok_s, mode_s = await pane.sleep_tab(
                         mode="deep", close_browser_if_idle=False
@@ -3580,13 +3588,36 @@ class CloudSessionManager:
                             shared_lessons = [ls.to_dict() for ls in m.lessons]
                             break
 
-                run_panes = ordered_panes[: self.max_open_tabs]
-                waiting_panes = ordered_panes[self.max_open_tabs :]
+                is_index = _is_courses_index_url(clean)
+                target_cp = canonical_course_path(clean) if is_course_channel_url(clean) else ""
+                target_lp = canonical_course_path(clean) if is_lesson_slide_url(clean) else ""
+                first_lp = (
+                    canonical_course_path(shared_first_url)
+                    if enter_first_lesson and shared_first_url
+                    else ""
+                )
+                already_done_panes: list[CloudBrowserPane] = []
+                todo_panes: list[CloudBrowserPane] = []
+                if not is_index:
+                    for p in ordered_panes:
+                        is_done = bool(
+                            (target_cp and target_cp in p.completed_course_paths)
+                            or (target_lp and target_lp in p.completed_lesson_paths)
+                            or (first_lp and first_lp in p.completed_lesson_paths)
+                        )
+                        if is_done:
+                            already_done_panes.append(p)
+                        else:
+                            todo_panes.append(p)
+                else:
+                    todo_panes = list(ordered_panes)
+
+                run_panes = todo_panes[: self.max_open_tabs]
+                waiting_panes = todo_panes[self.max_open_tabs :]
                 applied_count = 0
                 background_slept_count = 0
                 entered_lesson_count = 0
                 entered_lesson_title = ""
-                is_index = _is_courses_index_url(clean)
                 for idx, pane in enumerate(run_panes):
                     match = pane.course_list.find_matching_course(clean, title)
                     target = match.url if match is not None else clean
@@ -3653,7 +3684,7 @@ class CloudSessionManager:
                     self._rotation_shared_first_url = shared_first_url
                     self._rotation_participants = [p.account_id for p in ordered_panes]
                     self._rotation_queue = [p.account_id for p in waiting_panes]
-                    self._rotation_completed_ids = set()
+                    self._rotation_completed_ids = {p.account_id for p in already_done_panes}
                     self._rotation_total = len(ordered_panes)
                     self._rotation_round = 1
                     self._rotation_round_progressed = True
