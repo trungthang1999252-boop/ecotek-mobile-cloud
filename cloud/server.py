@@ -10,6 +10,7 @@ import hmac
 import importlib
 import json
 import os
+import time
 import urllib.parse
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -163,14 +164,26 @@ def create_app(
     async def healthz(request: Request) -> Response:
         if request.method == "HEAD":
             return Response(status_code=200, headers=_NO_STORE_HEADERS)
-        st = mgr.build_state() if hasattr(mgr, "build_state") else {}
-        si = st.get("server_info") or {}
+        if (
+            hasattr(mgr, "open_tab_count")
+            and hasattr(mgr, "max_open_tabs")
+            and hasattr(mgr, "_started_mono")
+        ):
+            open_tabs = int(mgr.open_tab_count())
+            max_open_tabs = int(mgr.max_open_tabs)
+            uptime_sec = max(0, int(time.monotonic() - float(mgr._started_mono)))
+        else:
+            st = mgr.build_state() if hasattr(mgr, "build_state") else {}
+            si = st.get("server_info") or {}
+            open_tabs = int(si.get("open_tabs", 0))
+            max_open_tabs = int(si.get("max_open_tabs", 4))
+            uptime_sec = int(si.get("uptime_sec", 0))
         return JSONResponse(
             {
                 "ok": True,
-                "open_tabs": si.get("open_tabs", 0),
-                "max_open_tabs": si.get("max_open_tabs", 4),
-                "uptime_sec": si.get("uptime_sec", 0),
+                "open_tabs": open_tabs,
+                "max_open_tabs": max_open_tabs,
+                "uptime_sec": uptime_sec,
             },
             headers=_NO_STORE_HEADERS,
         )

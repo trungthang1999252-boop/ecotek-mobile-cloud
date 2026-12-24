@@ -1149,7 +1149,7 @@ _SHARED_COURSE_PARSER_JS = r"""
       } catch (e) {}
     };
 
-    const concurrency = 3;
+    const concurrency = 2;
     let idx = 0;
     const workers = [];
     for (let w = 0; w < Math.min(concurrency, needFetch.length); w++) {
@@ -1359,13 +1359,14 @@ COURSE_POLL_JS = (
 )
 
 
-def build_course_sync_async_js(force: bool = False) -> str:
+def build_course_sync_async_js(force: bool = False, include_lessons: bool = True) -> str:
     """Build Playwright-compatible async JS expression that fetches and parses EcoTek courses + lessons."""
     force_js = "true" if force else "false"
+    include_lessons_js = "true" if include_lessons else "false"
     return (
         "async () => {\n"
         + _SHARED_COURSE_PARSER_JS
-        + f"\n  const force = {force_js};\n"
+        + f"\n  const force = {force_js};\n  const includeLessons = {include_lessons_js};\n"
         + r"""
   const cur = detectCurrentCourse(document, location);
   const curLesson = detectCurrentLesson(document, location);
@@ -1397,7 +1398,9 @@ def build_course_sync_async_js(force: bool = False) -> str:
 
   const pageCourses = extractCoursesFromDoc(document, location.origin);
   if (pageCourses.length > 0) {
-    const enrichedPage = await enrichCoursesWithLessons(pageCourses, location.origin, force);
+    const enrichedPage = includeLessons
+      ? await enrichCoursesWithLessons(pageCourses, location.origin, force)
+      : attachCachedLessons(pageCourses);
     window.__ecotekCoursesCache = {
       status: "ready",
       logged_in: true,
@@ -1448,7 +1451,9 @@ def build_course_sync_async_js(force: bool = False) -> str:
       if (fb.ok && fb.courses.length) res = fb;
     }
     const enriched = res.ok
-      ? await enrichCoursesWithLessons(res.courses || [], location.origin, force)
+      ? (includeLessons
+        ? await enrichCoursesWithLessons(res.courses || [], location.origin, force)
+        : attachCachedLessons(res.courses || []))
       : [];
     const payload = {
       status: res.ok ? "ready" : "error",

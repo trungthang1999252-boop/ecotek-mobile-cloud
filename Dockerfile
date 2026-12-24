@@ -3,6 +3,7 @@ FROM python:3.12-slim-bookworm
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     DEBIAN_FRONTEND=noninteractive \
+    MALLOC_ARENA_MAX=2 \
     HOME=/home/user \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     ECOTEK_DATA_DIR=/app/cloud_data \

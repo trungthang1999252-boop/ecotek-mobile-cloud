@@ -1118,8 +1118,10 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           renderUI();
           if (!autoWokeOnce) {
             autoWokeOnce = true;
+            const isLowMemHost = Boolean(state.server_info && state.server_info.low_mem);
+            const skipPlaceholderWake = isDefaultPlaceholderAccounts(state.accounts) && (Boolean(loadLocalBackup()) || isLowMemHost);
             const act = activeAccount();
-            if (act && !act.initialized) {
+            if (act && !act.initialized && !skipPlaceholderWake) {
               apiPost("/api/activate", { account_id: act.id, wake: true }).then(() => loadState());
             }
           }

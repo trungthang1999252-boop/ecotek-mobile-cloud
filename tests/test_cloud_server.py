@@ -2185,6 +2185,100 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp_low, ignore_errors=True)
 
+    async def test_low_mem_cgroup_working_set_lightweight_healthz_and_ui_guard(self) -> None:
+        from cloud.cloud_ui import render_cloud_html
+        from cloud.session_manager import detect_memory_limits
+
+        html_out = render_cloud_html("tok_test")
+        self.assertIn("skipPlaceholderWake", html_out)
+
+        # 1. detect_memory_limits() reads cgroup v2 working set (memory.current - inactive_file)
+        def _fake_read_int(p: Path):
+            s = str(p).replace("\\", "/")
+            if s.endswith("/memory.max"):
+                return 512 * 1024 * 1024
+            if s.endswith("/memory.current"):
+                return 400 * 1024 * 1024
+            return None
+
+        def _fake_read_text(self_path: Path, *args, **kwargs) -> str:
+            s = str(self_path).replace("\\", "/")
+            if s.endswith("/memory.stat"):
+                return "anon 300000000\ninactive_file 52428800\n"
+            raise OSError("not present")
+
+        with (
+            mock.patch("cloud.session_manager.os.name", "posix"),
+            mock.patch("cloud.session_manager._read_int_file", side_effect=_fake_read_int),
+            mock.patch.object(Path, "read_text", _fake_read_text),
+            mock.patch.object(Path, "iterdir", return_value=[]),
+        ):
+            used_mb, limit_mb = detect_memory_limits()
+        self.assertEqual(limit_mb, 512)
+        self.assertEqual(used_mb, 350)
+
+        # 2. low_mem=True skips per-course sub-lesson HTML fetch storm in _sync_courses_unlocked
+        self.mgr.low_mem = True
+        acc = self.mgr.store.accounts[0]
+        pane = self.mgr._panes[acc.id]
+        self._attach_fake_session(
+            pane,
+            url="https://hoclythuyetlaixe.eco-tek.com.vn/slides/all?my=1",
+            tag="LOWSYNC",
+            remaining_sec=None,
+            logged_in=True,
+        )
+        seen_scripts: list[str] = []
+
+        async def _fake_eval(script: str, *args):
+            seen_scripts.append(str(script))
+            return {"status": "ready", "logged_in": True, "courses": []}
+
+        pane.page.evaluate = _fake_eval  # type: ignore[method-assign]
+        res_sync = await pane._sync_courses_unlocked(force=False)
+        self.assertTrue(res_sync["ok"])
+        self.assertTrue(any("const includeLessons = false;" in s for s in seen_scripts))
+
+        # 3. GET /healthz does not invoke build_state() when lightweight attrs exist
+        tmp_hz = Path(tempfile.mkdtemp(prefix="ecotek_hz_"))
+        try:
+            mgr_hz = _FakeCloudManager(tmp_hz)
+            mgr_hz._started_mono = time.monotonic() - 15.0  # type: ignore[attr-defined]
+            mgr_hz.open_tab_count = lambda: 1  # type: ignore[attr-defined]
+            mgr_hz.max_open_tabs = 2  # type: ignore[attr-defined]
+
+            def _boom_build_state():
+                raise AssertionError("build_state should not be called by /healthz")
+
+            mgr_hz.build_state = _boom_build_state  # type: ignore[method-assign]
+            app_hz = create_app(data_dir=tmp_hz, access_token="tok_hz", manager=mgr_hz)
+            port_hz = _free_port()
+            cfg_hz = uvicorn.Config(app_hz, host="127.0.0.1", port=port_hz, log_level="warning")
+            srv_hz = uvicorn.Server(cfg_hz)
+            th_hz = threading.Thread(target=srv_hz.run, daemon=True)
+            th_hz.start()
+            try:
+                base_hz = f"http://127.0.0.1:{port_hz}"
+                data_hz = None
+                for _ in range(40):
+                    try:
+                        with urllib.request.urlopen(f"{base_hz}/healthz", timeout=2) as r:
+                            if r.status == 200:
+                                data_hz = json.loads(r.read().decode("utf-8"))
+                                break
+                    except Exception:
+                        time.sleep(0.1)
+                self.assertIsNotNone(data_hz)
+                self.assertTrue(data_hz["ok"])
+                self.assertEqual(data_hz["open_tabs"], 1)
+                self.assertEqual(data_hz["max_open_tabs"], 2)
+                self.assertGreaterEqual(data_hz["uptime_sec"], 15)
+            finally:
+                srv_hz.should_exit = True
+                th_hz.join(timeout=5.0)
+        finally:
+            shutil.rmtree(tmp_hz, ignore_errors=True)
+
 
 class TestRemoteStateSync(unittest.IsolatedAsyncioTestCase):
     """Tests encrypted GitHub Gist state sync and bundle safety guards."""

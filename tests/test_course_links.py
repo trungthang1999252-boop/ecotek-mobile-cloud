@@ -203,6 +203,9 @@ class TestCourseLinks(unittest.TestCase):
         self.assertIn(".o_wslides_course_card", kickoff)
         self.assertIn("const force = true;", kickoff)
         self.assertTrue(async_js.startswith("async () =>"))
+        async_js_no_lessons = build_course_sync_async_js(force=False, include_lessons=False)
+        self.assertIn("const includeLessons = true;", async_js)
+        self.assertIn("const includeLessons = false;", async_js_no_lessons)
 
     def test_sub_lessons_model_resolution_and_preservation(self) -> None:
         self.assertTrue(is_course_channel_url("/slides/phap-luat-1"))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import json
 import logging
@@ -209,7 +210,30 @@ def detect_memory_limits() -> tuple[int, int]:
     except OSError:
         pass
 
-    return (used_kb // 1024, limit_mb)
+    proc_used_mb = used_kb // 1024
+    cgroup_used_mb = 0
+    for cur_path, stat_path, stat_key in (
+        (Path("/sys/fs/cgroup/memory.current"), Path("/sys/fs/cgroup/memory.stat"), "inactive_file"),
+        (
+            Path("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+            Path("/sys/fs/cgroup/memory/memory.stat"),
+            "total_inactive_file",
+        ),
+    ):
+        cur_bytes = _read_int_file(cur_path)
+        if cur_bytes is not None:
+            inactive_bytes = 0
+            try:
+                stat_txt = stat_path.read_text(encoding="utf-8", errors="ignore")
+                m_inact = re.search(rf"^{stat_key}\s+(\d+)", stat_txt, re.M)
+                if m_inact:
+                    inactive_bytes = int(m_inact.group(1))
+            except OSError:
+                pass
+            cgroup_used_mb = max(0, (cur_bytes - inactive_bytes) // (1024 * 1024))
+            break
+
+    return (max(cgroup_used_mb, proc_used_mb), limit_mb)
 
 
 def _resize_jpeg_bytes(raw_data: bytes, max_w: int, quality: int) -> bytes:
@@ -482,8 +506,13 @@ class CloudBrowserPane:
             self.status = "loading"
             self.init_error = ""
             try:
+                vp = (
+                    {"width": 800, "height": 600}
+                    if self._manager.low_mem
+                    else {"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT}
+                )
                 ctx_kwargs: dict[str, Any] = {
-                    "viewport": {"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
+                    "viewport": vp,
                     "locale": "vi-VN",
                     "timezone_id": "Asia/Ho_Chi_Minh",
                     "ignore_https_errors": False,
@@ -748,7 +777,11 @@ class CloudBrowserPane:
         if not self.initialized or page is None or page.is_closed():
             return {"ok": False, "error": "not_initialized"}
         try:
-            raw = await page.evaluate(build_course_sync_async_js(force=force))
+            raw = await page.evaluate(
+                build_course_sync_async_js(
+                    force=force, include_lessons=not self._manager.low_mem
+                )
+            )
             parsed = parse_courses_payload(raw)
             self.course_list.update_from_payload(parsed)
             return {
@@ -1510,12 +1543,14 @@ class CloudSessionManager:
             if self.low_mem:
                 args.extend(
                     [
-                        "--renderer-process-limit=2",
-                        "--js-flags=--max-old-space-size=192",
+                        "--renderer-process-limit=1",
+                        "--js-flags=--max-old-space-size=128",
                         "--disable-breakpad",
                         "--disable-component-update",
                         "--disable-features=BackForwardCache,Translate,MediaRouter",
-                        "--disk-cache-size=16777216",
+                        "--disk-cache-size=4194304",
+                        "--media-cache-size=2097152",
+                        "--disable-gpu-compositing",
                     ]
                 )
 
@@ -1558,6 +1593,7 @@ class CloudSessionManager:
                 logger.info("Closed idle Playwright Chromium process to free RAM")
             except Exception as exc:
                 logger.debug("close_idle_browser warning: %s", exc)
+            gc.collect()
             return True
 
     async def prepare_for_ocr(self) -> dict[str, Any]:
@@ -1578,6 +1614,7 @@ class CloudSessionManager:
         browser_closed = had_browser and (self._browser is None)
 
         if slept_tabs > 0 or browser_closed:
+            gc.collect()
             await asyncio.sleep(0.2)
 
         ram_used_mb, ram_limit_mb = detect_memory_limits()
@@ -1614,8 +1651,8 @@ class CloudSessionManager:
         if not self.low_mem or ram_limit_mb <= 0:
             return False
         if hard:
-            return ram_used_mb >= int(ram_limit_mb * 0.88) or (ram_limit_mb - ram_used_mb) < 65
-        return ram_used_mb >= int(ram_limit_mb * 0.78) or (ram_limit_mb - ram_used_mb) < 100
+            return ram_used_mb >= int(ram_limit_mb * 0.85) or (ram_limit_mb - ram_used_mb) < 70
+        return ram_used_mb >= int(ram_limit_mb * 0.74) or (ram_limit_mb - ram_used_mb) < 120
 
     async def reclaim_ram_if_critical(self) -> int:
         if not self.low_mem:
@@ -1648,7 +1685,10 @@ class CloudSessionManager:
             victim.account_id,
         )
         ok, mode = await victim.sleep_tab(mode="deep")
-        return 1 if (ok and mode == "deep") else 0
+        if ok and mode == "deep":
+            gc.collect()
+            return 1
+        return 0
 
     async def ensure_tab_capacity(
         self, exclude_id: str, auto_sleep_idle: bool = True
