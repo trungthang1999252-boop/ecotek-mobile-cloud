@@ -328,7 +328,12 @@ def create_app(
             return _json({"error": "unauthorized"}, status_code=401)
         body = await _read_json_body(request)
         acc_id = str(body.get("account_id") or "")
-        success, err = await mgr.activate_account(acc_id)
+        raw_wake = body.get("wake")
+        wake = True if raw_wake is None else bool(raw_wake)
+        try:
+            success, err = await mgr.activate_account(acc_id, wake=wake)
+        except TypeError:
+            success, err = await mgr.activate_account(acc_id)
         if not success:
             code = 404 if err == "account_not_found" else (429 if err == "max_tabs_reached" else 500)
             return _json({"ok": False, "error": err}, status_code=code, cookie_tok=cookie_tok)
@@ -568,7 +573,9 @@ def create_app(
                 cookie_tok=cookie_tok,
             )
         title = str(body.get("title") or "")
-        apply_all = bool(body.get("apply_all", False))
+        apply_all = bool(body.get("apply_all", False)) or (
+            acc_id.strip().lower() == "all"
+        )
         res = await mgr.select_course(acc_id, clean_url, title, apply_all)
         if isinstance(res, dict):
             ok_flag = bool(res.get("ok", False))
@@ -644,8 +651,31 @@ def create_app(
         ok, cookie_tok = _check_auth(request)
         if not ok:
             return _json({"error": "unauthorized"}, status_code=401)
-        slept = await mgr.sleep_idle_accounts()
-        return _json({"ok": True, "slept_count": int(slept)}, cookie_tok=cookie_tok)
+        body = await _read_json_body(request)
+        mode = str(body.get("mode") or "auto").strip().lower()
+        if mode not in ("auto", "background", "deep"):
+            return _json({"error": "invalid_sleep_mode"}, status_code=400, cookie_tok=cookie_tok)
+        try:
+            res = await mgr.sleep_idle_accounts(mode=mode)
+        except TypeError:
+            res = await mgr.sleep_idle_accounts()
+        if isinstance(res, dict):
+            slept_count = int(res.get("slept_count", 0))
+            bg_count = int(res.get("background_count", 0))
+            deep_count = int(res.get("deep_count", 0))
+        else:
+            slept_count = int(res or 0)
+            bg_count = 0
+            deep_count = slept_count
+        return _json(
+            {
+                "ok": True,
+                "slept_count": slept_count,
+                "background_count": bg_count,
+                "deep_count": deep_count,
+            },
+            cookie_tok=cookie_tok,
+        )
 
     @app.put("/api/accounts/{acc_id}")
     async def api_update_account(request: Request, acc_id: str) -> JSONResponse:
@@ -702,8 +732,36 @@ def create_app(
         ok, cookie_tok = _check_auth(request)
         if not ok:
             return _json({"error": "unauthorized"}, status_code=401)
-        success = await mgr.sleep_account(acc_id)
-        return _json({"ok": bool(success)}, status_code=200 if success else 404, cookie_tok=cookie_tok)
+        body = await _read_json_body(request)
+        mode = str(body.get("mode") or "auto").strip().lower()
+        if mode not in ("auto", "background", "deep"):
+            return _json({"error": "invalid_sleep_mode"}, status_code=400, cookie_tok=cookie_tok)
+        try:
+            res = await mgr.sleep_account(acc_id, mode=mode)
+        except TypeError:
+            res = await mgr.sleep_account(acc_id)
+        if isinstance(res, tuple):
+            success = bool(res[0])
+            sleep_mode = str(res[1] or "")
+        else:
+            success = bool(res)
+            sleep_mode = "deep" if success else ""
+        return _json(
+            {"ok": success, "sleep_mode": sleep_mode},
+            status_code=200 if success else 404,
+            cookie_tok=cookie_tok,
+        )
+
+    @app.post("/api/accounts/{acc_id}/wake")
+    async def api_wake_account(request: Request, acc_id: str) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        success, err = await mgr.wake_account(acc_id)
+        if not success:
+            code = 404 if err == "account_not_found" else (429 if err == "max_tabs_reached" else 500)
+            return _json({"ok": False, "error": err}, status_code=code, cookie_tok=cookie_tok)
+        return _json({"ok": True}, cookie_tok=cookie_tok)
 
     @app.post("/api/accounts/{acc_id}/logout")
     async def api_logout_account(request: Request, acc_id: str) -> JSONResponse:

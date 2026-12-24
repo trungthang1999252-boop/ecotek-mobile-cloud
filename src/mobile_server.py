@@ -845,7 +845,9 @@ class MobileCompanionServer:
                         )
                         return
                     title = str(body.get("title") or "")
-                    apply_all = bool(body.get("apply_all", False))
+                    apply_all = bool(body.get("apply_all", False)) or (
+                        acc_id.strip().lower() == "all"
+                    )
                     res = parent._adapter.select_course(
                         acc_id, clean_url, title, apply_all
                     )

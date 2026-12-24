@@ -208,11 +208,11 @@ def _run_smoke_test() -> int:
                 json.loads(r.read().decode("utf-8")).get("ok")
             )
 
-        def _req(method: str, path: str, body: dict | None = None) -> dict:
+        def _req(method: str, path: str, body: dict | None = None, timeout: int = 30) -> dict:
             data = json.dumps(body).encode("utf-8") if body is not None else None
             hdrs = {"Content-Type": "application/json"} if body is not None else {}
             r = urllib.request.Request(f"{base}{path}", data=data, headers=hdrs, method=method)
-            with opener.open(r, timeout=30) as resp:
+            with opener.open(r, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
 
         # 3. Get initial state -> 4 default accounts
@@ -271,6 +271,7 @@ def _run_smoke_test() -> int:
             "POST",
             "/api/cccd/scan",
             {"images": [{"name": "test_cccd.png", "data_b64": base64.b64encode(png_bytes).decode("ascii")}]},
+            timeout=90,
         )
         codes = [e.get("cccd") for e in (scan_r.get("entries") or [])]
         result["ocr_scan_ok"] = bool(scan_r.get("ok") and "038095001234" in codes)

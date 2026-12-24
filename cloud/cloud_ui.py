@@ -165,6 +165,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
     }
     .dot.ready { background: var(--ok); }
     .dot.loading { background: var(--warn); }
+    .dot.sleeping { background: #38BDF8; box-shadow: 0 0 6px rgba(56, 189, 248, 0.7); }
     .dot.error { background: var(--err); }
     .acc-title {
       font-size: 13px; font-weight: 700; white-space: nowrap;
@@ -217,7 +218,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
 
     /* Main stage */
     .stage {
-      position: relative; flex: 1; overflow: hidden; background: #020617;
+      position: relative; flex: 1; min-height: 0; overflow: hidden; background: #020617;
       display: flex; align-items: center; justify-content: center;
     }
     #singleView {
@@ -236,9 +237,20 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       align-items: center; justify-content: center; padding: 24px;
       text-align: center; color: var(--muted); gap: 10px; background: rgba(2, 6, 23, 0.85);
     }
+    .ph-clock {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 32px; font-weight: 800; color: #38BDF8; letter-spacing: 0.04em;
+    }
+    .ph-actions {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px;
+    }
     #btnWakeActive {
       height: 38px; padding: 0 16px; background: var(--primary); color: #fff;
       border-radius: 10px; font-size: 13.5px; display: none;
+    }
+    #btnDeepSleepActive {
+      height: 38px; padding: 0 14px; background: var(--surface-2); color: #CBD5E1;
+      border: 1px solid var(--border); border-radius: 10px; font-size: 13px; display: none;
     }
     .ripple {
       position: absolute; width: 36px; height: 36px; margin-left: -18px; margin-top: -18px;
@@ -259,25 +271,62 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       background: rgba(15, 23, 42, 0.85); border: 1px solid #475569;
       font-size: 16px; box-shadow: 0 2px 8px rgba(0,0,0,0.45);
     }
-    .lesson-fab {
-      position: absolute; left: 10px; bottom: 14px; display: flex; align-items: center; gap: 6px;
-      z-index: 15;
+
+    /* Persistent Thumb-Zone Batch Action Dock */
+    .batch-dock {
+      background: #0F172A; border-top: 1px solid #1E293B;
+      padding: 6px 8px; display: flex; align-items: stretch; gap: 6px;
+      flex-shrink: 0; z-index: 18;
     }
-    .lesson-fab button {
-      height: 38px; padding: 0 12px; border-radius: 19px;
-      background: rgba(15, 23, 42, 0.88); border: 1px solid #475569;
-      color: var(--text); font-size: 13px; font-weight: 700;
-      box-shadow: 0 2px 8px rgba(0,0,0,0.45);
+    .batch-btn {
+      min-height: 46px; padding: 5px 8px; border-radius: 12px;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px;
+      border: 1px solid #334155; background: #1E293B; color: var(--text);
+      line-height: 1.15; text-align: center;
     }
-    .lesson-fab button.ready {
-      background: rgba(2, 132, 199, 0.94); border-color: #38BDF8; color: #fff;
+    .batch-btn .batch-main {
+      font-size: 13px; font-weight: 700; white-space: nowrap;
+      overflow: hidden; text-overflow: ellipsis; max-width: 100%;
     }
-    .lesson-fab button.done {
-      background: rgba(22, 163, 74, 0.96); border-color: #4ADE80; color: #fff;
+    .batch-btn .batch-sub {
+      font-size: 10.5px; font-weight: 600; opacity: 0.88; white-space: nowrap;
+      overflow: hidden; text-overflow: ellipsis; max-width: 100%;
     }
-    .lesson-fab button:disabled {
-      opacity: 0.48; cursor: not-allowed; background: rgba(15, 23, 42, 0.65);
-      border-color: #334155; color: var(--muted);
+    .batch-btn.batch-courses {
+      flex: 1; background: linear-gradient(135deg, #1E3A8A, #312E81);
+      border-color: #6366F1; color: #fff;
+    }
+    .batch-btn.batch-courses.is-empty {
+      background: #1E293B; border-color: #334155; color: #CBD5E1;
+    }
+    .batch-btn.batch-prev {
+      flex: 0 0 48px; min-width: 44px; padding: 5px 4px;
+    }
+    .batch-btn.batch-next {
+      flex: 1.25;
+    }
+    .batch-btn.is-locked {
+      background: #1E293B; border-color: #334155; color: #94A3B8;
+    }
+    .batch-btn.ready {
+      background: linear-gradient(135deg, #0284C7, #2563EB);
+      border-color: #38BDF8; color: #fff;
+    }
+    .batch-btn.done {
+      background: linear-gradient(135deg, #15803D, #16A34A);
+      border-color: #4ADE80; color: #fff;
+      animation: pulseReady 1.8s ease-in-out infinite;
+    }
+    @keyframes pulseReady {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.35); }
+      50% { box-shadow: 0 0 0 5px rgba(74, 222, 128, 0); }
+    }
+    @media (max-width: 360px) {
+      .batch-dock { padding: 5px 6px; gap: 4px; }
+      .batch-btn { padding: 4px 6px; }
+      .batch-btn .batch-main { font-size: 11px; }
+      .batch-btn .batch-sub { font-size: 9.5px; }
+      .batch-btn.batch-prev { flex: 0 0 40px; min-width: 40px; }
     }
 
     /* Grid View */
@@ -290,13 +339,18 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       overflow: hidden; display: flex; flex-direction: column; cursor: pointer;
     }
     .grid-card.active { border-color: var(--primary-light); }
+    .grid-card.sleeping { border-color: #0284C7; }
     .grid-card.attn { border-color: var(--warn); }
     .grid-thumb-wrap { position: relative; width: 100%; aspect-ratio: 16 / 10; background: #020617; }
     .grid-thumb { width: 100%; height: 100%; object-fit: cover; display: block; }
     .grid-idle-badge {
-      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
       padding: 8px; text-align: center; font-size: 11.5px; color: var(--muted);
       background: rgba(2, 6, 23, 0.72);
+    }
+    .grid-sleep-clock {
+      margin-top: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 14px; font-weight: 800; color: #7DD3FC;
     }
     .grid-meta {
       padding: 6px 8px; display: flex; align-items: center; gap: 5px;
@@ -352,6 +406,9 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
     .timer-next-btn.done {
       background: #16A34A; color: #fff; border-color: #4ADE80;
     }
+    .timer-next-btn.is-locked {
+      background: #1E293B; color: #94A3B8; border-color: #334155;
+    }
     .timer-next-btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .timer-courses-btn {
       height: 28px; padding: 0 8px; font-size: 13px; border-radius: 8px; flex-shrink: 0;
@@ -371,6 +428,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
     .badge.warn { background: rgba(180, 83, 9, 0.35); color: #FDE047; }
     .badge.err { background: rgba(185, 28, 28, 0.35); color: #FCA5A5; }
     .badge.info { background: rgba(37, 99, 235, 0.3); color: #93C5FD; }
+    .badge.sleep { background: rgba(14, 165, 233, 0.25); color: #7DD3FC; }
     .cccd-row {
       background: #020617; border: 1px solid #1E293B; border-radius: 10px;
       padding: 8px; display: flex; flex-direction: column; gap: 6px;
@@ -432,19 +490,36 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
     }
     .sheet h3 { margin: 0; font-size: 15px; }
     .course-list {
-      display: flex; flex-direction: column; gap: 6px; max-height: 46vh; overflow-y: auto;
+      display: flex; flex-direction: column; gap: 6px; max-height: 44vh; overflow-y: auto;
+    }
+    .course-scope-seg {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+      background: #020617; padding: 3px; border-radius: 12px; border: 1px solid #1E293B;
+    }
+    .course-scope-seg button {
+      height: 36px; font-size: 12.5px; border-radius: 9px; background: transparent; color: var(--muted);
+      padding: 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .course-scope-seg button.active {
+      background: var(--primary); color: #fff;
     }
     .course-item {
-      width: 100%; justify-content: space-between; text-align: left; padding: 9px 12px;
+      width: 100%; min-height: 48px; justify-content: space-between; text-align: left; padding: 10px 12px;
       border-radius: 10px; background: #020617; border: 1px solid #1E293B;
       color: var(--text); font-size: 13px; gap: 8px;
     }
     .course-item.current {
       border-color: var(--ok); background: rgba(21, 128, 61, 0.28); color: #DCFCE7;
     }
+    .course-main {
+      flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; text-align: left;
+    }
     .course-title {
-      flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-      text-align: left;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+      overflow: hidden; line-height: 1.3; text-align: left;
+    }
+    .course-sub {
+      font-size: 11px; color: var(--muted); font-weight: 500;
     }
     .course-pct {
       flex-shrink: 0; font-size: 11.5px; color: #93C5FD; font-family: ui-monospace, monospace;
@@ -508,12 +583,12 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       <img id="liveImg" alt="Màn hình tài khoản" draggable="false" />
       <div id="placeholder" class="placeholder">
         <div id="phText">Đang kết nối phiên học trên Cloud...</div>
-        <button id="btnWakeActive" type="button">▶ Mở phiên học này</button>
-        <div style="font-size:12px;">Chạm trực tiếp vào màn hình để bấm. Vuốt dọc hoặc dùng nút ▲/▼ để cuộn.</div>
-      </div>
-      <div class="lesson-fab">
-        <button id="btnLessonPrev" type="button" title="Bài trước trên web" disabled>⏮</button>
-        <button id="btnLessonNext" type="button" title="Bài tiếp theo trên web" disabled>Bài tiếp ⏭</button>
+        <div id="phClock" class="ph-clock" style="display:none;">--:--</div>
+        <div class="ph-actions">
+          <button id="btnWakeActive" type="button">▶ Mở phiên học này</button>
+          <button id="btnDeepSleepActive" type="button" style="display:none;">⏹ Ngủ sâu (đóng tab)</button>
+        </div>
+        <div id="phSubNote" style="font-size:12px;">Chạm trực tiếp vào màn hình để bấm. Vuốt dọc hoặc dùng nút ▲/▼ để cuộn.</div>
       </div>
       <div class="scroll-fab">
         <button id="btnScrollUp" type="button" aria-label="Cuộn lên">▲</button>
@@ -544,7 +619,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           <button id="btnAutoSort" type="button" style="flex:1;height:34px;font-size:12.5px;">↕ Đang xếp: 00:00 lên đầu • Ít → Nhiều</button>
         </div>
         <div class="row">
-          <button id="btnTimerSwitchAll" type="button" class="timer-next-btn" style="flex:1;height:36px;font-size:13px;" disabled>⏭ Chuyển bài tất cả</button>
+          <button id="btnTimerCoursesAll" type="button" style="flex:1;height:38px;font-size:13px;background:linear-gradient(135deg,#1E3A8A,#312E81);border:1px solid #6366F1;color:#fff;">📚 Môn tất cả</button>
+          <button id="btnTimerSwitchAll" type="button" class="timer-next-btn is-locked" style="flex:1.25;height:38px;font-size:13px;">⏭ Chuyển bài tất cả</button>
         </div>
       </div>
       <div id="timerList" class="timer-list"></div>
@@ -606,6 +682,21 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
     </div>
   </div>
 
+  <div id="batchActionBar" class="batch-dock">
+    <button id="btnCoursesAll" class="batch-btn batch-courses is-empty" type="button" title="Mở môn học cho tất cả các tab">
+      <span class="batch-main">📚 Mở môn tất cả</span>
+      <span id="coursesAllSub" class="batch-sub">Đang tải...</span>
+    </button>
+    <button id="btnLessonPrev" class="batch-btn batch-prev is-locked" type="button" title="Chuyển bài trước cho tất cả các tab">
+      <span class="batch-main">⏮</span>
+      <span id="lessonPrevSub" class="batch-sub">Trước</span>
+    </button>
+    <button id="btnLessonNext" class="batch-btn batch-next is-locked" type="button" title="Chuyển bài tiếp theo cho tất cả các tab">
+      <span id="lessonNextMain" class="batch-main">⏭ Chuyển bài tất cả</span>
+      <span id="lessonNextSub" class="batch-sub">Chưa mở tab nào</span>
+    </button>
+  </div>
+
   <div id="kbdBar">
     <input id="kbdInput" type="text" placeholder="Nhập CCCD, mật khẩu, nội dung..." autocomplete="off" />
     <button id="kbdSend" type="button">Gửi</button>
@@ -653,7 +744,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         <b>Dùng như app độc lập trên điện thoại:</b><br/>
         • <b>iPhone (Safari):</b> Bấm <b>Chia sẻ</b> → <b>Thêm vào Màn hình chính</b>.<br/>
         • <b>Android (Chrome):</b> Bấm <b>⋮</b> → <b>Thêm vào màn hình chính</b> / <b>Cài đặt ứng dụng</b>.<br/>
-        • Các phiên học chạy trên Cloud nên <b>tắt máy tính hoặc khóa màn hình ĐT vẫn đếm giờ bình thường</b>. Dùng <b>💤 Ngủ tab</b> để giữ đăng nhập mà không tốn RAM cho các tab tạm nghỉ.
+        • Các phiên học chạy trên Cloud nên <b>tắt máy tính hoặc khóa màn hình ĐT vẫn đếm giờ bình thường</b>. Bấm <b>💤 Ngủ</b> với tab đã đăng nhập để <b>ngủ chạy ngầm (vẫn đếm ngược, không tốn truyền ảnh)</b>; dùng <b>⏹ Ngủ sâu</b> để đóng hẳn tab giữ cookie tiết kiệm RAM tối đa.
       </div>
     </div>
   </div>
@@ -682,14 +773,19 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         <h3 id="coursesModalTitle">📚 Chọn môn học</h3>
         <button id="btnCloseCourses" type="button" style="width:32px;height:32px;">✕</button>
       </div>
+      <div class="course-scope-seg">
+        <button id="btnCourseScopeAll" type="button" class="active">🌐 Tất cả tab</button>
+        <button id="btnCourseScopeSingle" type="button">👤 Chỉ tab này</button>
+      </div>
+      <input id="chkCoursesApplyAll" type="checkbox" style="display:none;" />
+      <div id="coursesScopeHint" style="font-size:11.5px;color:var(--muted);"></div>
+      <div id="coursesQuickOpenWrap" style="display:none;">
+        <button id="btnCoursesPreloadAll" type="button" style="width:100%;height:40px;background:#059669;color:#fff;">⚡ Mở sẵn tất cả tài khoản ngay</button>
+      </div>
       <div id="courseListBox" class="course-list"></div>
-      <label class="row" style="font-size:12.5px;color:#CBD5E1;cursor:pointer;">
-        <input id="chkCoursesApplyAll" type="checkbox" style="width:16px;height:16px;padding:0;" />
-        Áp dụng cho tất cả tài khoản đang mở
-      </label>
       <div class="row">
-        <button id="btnCoursesOpenPage" type="button" style="flex:1;height:36px;">📋 Trang danh sách môn</button>
-        <button id="btnCoursesRefresh" type="button" style="flex:1;height:36px;background:var(--primary);color:#fff;">↻ Tải lại danh sách</button>
+        <button id="btnCoursesOpenPage" type="button" style="flex:1;height:38px;">📋 Trang danh sách môn</button>
+        <button id="btnCoursesRefresh" type="button" style="flex:1;height:38px;background:var(--primary);color:#fff;">↻ Tải lại môn</button>
       </div>
     </div>
   </div>
@@ -702,6 +798,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       const CLIENT_VERSION = __ECOTEK_VERSION_JSON__;
       const COURSES_URL = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/all?my=1";
       let courseTargetAccId = "";
+      let coursesApplyAll = false;
+      let lessonSwitchBusy = false;
       let state = {
         accounts: [],
         active_account_id: "",
@@ -732,15 +830,24 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       let scannedCccdRows = [];
       let autoWokeOnce = false;
       let pendingDeleteId = "";
+      let loadedFrameAccId = "";
+      const DEFAULT_PH_SUB = "Chạm trực tiếp vào màn hình để bấm. Vuốt dọc hoặc dùng nút ▲/▼ để cuộn.";
 
       const elTitle = document.getElementById("activeTitle");
       const elClock = document.getElementById("activeClock");
       const elDot = document.getElementById("activeDot");
       const elMute = document.getElementById("btnMute");
       const elFit = document.getElementById("btnFit");
+      const elBtnCoursesAll = document.getElementById("btnCoursesAll");
+      const elCoursesAllSub = document.getElementById("coursesAllSub");
       const elBtnLessonPrev = document.getElementById("btnLessonPrev");
+      const elLessonPrevSub = document.getElementById("lessonPrevSub");
       const elBtnLessonNext = document.getElementById("btnLessonNext");
+      const elLessonNextMain = document.getElementById("lessonNextMain");
+      const elLessonNextSub = document.getElementById("lessonNextSub");
+      const elBtnTimerCoursesAll = document.getElementById("btnTimerCoursesAll");
       const elBtnTimerSwitchAll = document.getElementById("btnTimerSwitchAll");
+      const elBatchActionBar = document.getElementById("batchActionBar");
       const elSingle = document.getElementById("singleView");
       const elGrid = document.getElementById("gridView");
       const elTimerView = document.getElementById("timerView");
@@ -750,7 +857,10 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       const elImg = document.getElementById("liveImg");
       const elPh = document.getElementById("placeholder");
       const elPhText = document.getElementById("phText");
+      const elPhClock = document.getElementById("phClock");
+      const elPhSubNote = document.getElementById("phSubNote");
       const elWakeActive = document.getElementById("btnWakeActive");
+      const elDeepSleepActive = document.getElementById("btnDeepSleepActive");
       const elPills = document.getElementById("pillList");
       const elKbdBar = document.getElementById("kbdBar");
       const elKbdInput = document.getElementById("kbdInput");
@@ -758,6 +868,10 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       const elEditModal = document.getElementById("editAccModal");
       const elCoursesModal = document.getElementById("coursesModal");
       const elCoursesModalTitle = document.getElementById("coursesModalTitle");
+      const elBtnCourseScopeAll = document.getElementById("btnCourseScopeAll");
+      const elBtnCourseScopeSingle = document.getElementById("btnCourseScopeSingle");
+      const elCoursesScopeHint = document.getElementById("coursesScopeHint");
+      const elCoursesQuickOpenWrap = document.getElementById("coursesQuickOpenWrap");
       const elCourseListBox = document.getElementById("courseListBox");
       const elChkCoursesAll = document.getElementById("chkCoursesApplyAll");
       const elBtnMenu = document.getElementById("btnMenu");
@@ -899,7 +1013,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             autoWokeOnce = true;
             const act = activeAccount();
             if (act && !act.initialized) {
-              apiPost("/api/activate", { account_id: act.id }).then(() => loadState());
+              apiPost("/api/activate", { account_id: act.id, wake: true }).then(() => loadState());
             }
           }
         } catch (e) {
@@ -919,63 +1033,108 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         const canNext = readyNext > 0;
         const fin = doneReadyNext > 0;
 
-        elBtnLessonPrev.disabled = !canPrev;
+        if (elBtnCoursesAll && elCoursesAllSub) {
+          elBtnCoursesAll.classList.toggle("is-empty", openCount === 0);
+          const uniqueCrs = collectUniqueCourses(acc);
+          if (openCount === 0) {
+            elCoursesAllSub.textContent = "Chưa mở tab nào";
+          } else if (uniqueCrs.length > 0) {
+            elCoursesAllSub.textContent = openCount + " tab • " + uniqueCrs.length + " môn";
+          } else {
+            elCoursesAllSub.textContent = openCount + " tab đang mở";
+          }
+        }
+
         elBtnLessonPrev.classList.toggle("ready", canPrev);
+        elBtnLessonPrev.classList.toggle("is-locked", !canPrev);
+        elBtnLessonPrev.setAttribute("aria-disabled", canPrev ? "false" : "true");
+        if (elLessonPrevSub) {
+          elLessonPrevSub.textContent = canPrev ? (readyPrev + "/" + openCount) : "Trước";
+        }
         elBtnLessonPrev.title = canPrev
           ? ("Chuyển bài trước cho TẤT CẢ TK đang mở (" + readyPrev + "/" + openCount + " sẵn sàng)")
-          : "Bài trước trên web (không khả dụng)";
+          : "Chuyển bài trước cho tất cả các tab";
 
-        elBtnLessonNext.disabled = !canNext;
         elBtnLessonNext.classList.toggle("done", canNext && fin);
         elBtnLessonNext.classList.toggle("ready", canNext && !fin);
-        elBtnLessonNext.textContent = (openCount > 1 && canNext)
-          ? ("Bài tiếp (" + readyNext + ") ⏭")
-          : "Bài tiếp ⏭";
+        elBtnLessonNext.classList.toggle("is-locked", !canNext);
+        elBtnLessonNext.setAttribute("aria-disabled", canNext ? "false" : "true");
+        if (elLessonNextMain) {
+          elLessonNextMain.textContent = lessonSwitchBusy ? "⏳ Đang chuyển..." : "⏭ Chuyển bài tất cả";
+        }
+        if (elLessonNextSub) {
+          if (openCount === 0) {
+            elLessonNextSub.textContent = "Chưa mở tab nào";
+          } else if (canNext && fin) {
+            elLessonNextSub.textContent = readyNext + "/" + openCount + " sẵn sàng ✓";
+          } else if (canNext) {
+            elLessonNextSub.textContent = readyNext + "/" + openCount + " tab sẵn sàng";
+          } else if (hasAnyNext) {
+            elLessonNextSub.textContent = "0/" + openCount + " • Đang đếm giờ";
+          } else {
+            elLessonNextSub.textContent = openCount + " tab • Chưa vào bài";
+          }
+        }
         elBtnLessonNext.title = canNext
           ? ("Chuyển bài tiếp cho TẤT CẢ TK đang mở (" + readyNext + "/" + openCount + " sẵn sàng)")
-          : (hasAnyNext ? "Nút chuyển bài trên các TK đang khóa (chờ hết giờ)" : "Chưa phát hiện nút chuyển bài");
+          : (hasAnyNext ? "Các tab đang đếm giờ (bấm để kiểm tra lại)" : "Chuyển bài tiếp cho tất cả các tab");
 
         if (elBtnTimerSwitchAll) {
-          elBtnTimerSwitchAll.disabled = !canNext;
           elBtnTimerSwitchAll.classList.toggle("done", canNext && fin);
           elBtnTimerSwitchAll.classList.toggle("ready", canNext && !fin);
+          elBtnTimerSwitchAll.classList.toggle("is-locked", !canNext);
+          elBtnTimerSwitchAll.setAttribute("aria-disabled", canNext ? "false" : "true");
           elBtnTimerSwitchAll.textContent = canNext
-            ? ("⏭ Chuyển hết (" + readyNext + "/" + openCount + ")")
-            : "⏭ Chuyển bài tất cả";
+            ? ("⏭ Chuyển bài tất cả (" + readyNext + "/" + openCount + ")")
+            : ("⏭ Chuyển bài tất cả" + (openCount > 0 ? " (0/" + openCount + ")" : ""));
         }
       }
 
       async function triggerLessonSwitch(accId, direction, applyAll = true) {
         const sendAll = !!applyAll || !accId || accId === "all";
         if (!sendAll && !accId) return;
+        const openCount = Array.isArray(state.accounts) ? state.accounts.filter(a => a.initialized).length : 0;
+        if (sendAll && openCount === 0) {
+          showToast("Chưa có tab nào đang mở — bấm ⚡ Mở tất cả");
+          return;
+        }
+        if (lessonSwitchBusy) return;
+        lessonSwitchBusy = true;
+        syncLessonNavButtons(activeAccount());
         markActive(1500);
-        const res = await apiPost("/api/lesson_switch", {
-          account_id: sendAll ? "all" : accId,
-          direction,
-          apply_all: sendAll
-        });
-        if (!res) return;
-        if (res.clicked) {
-          if (res.apply_all) {
-            const cnt = Number(res.switched_count || 0);
-            const tot = Number(res.open_count || cnt);
-            showToast((direction === "prev" ? "Đã chuyển bài trước cho " : "Đã chuyển bài tiếp cho ") + cnt + "/" + tot + " TK đang mở");
+        try {
+          const res = await apiPost("/api/lesson_switch", {
+            account_id: sendAll ? "all" : accId,
+            direction,
+            apply_all: sendAll
+          });
+          if (!res) return;
+          if (res.clicked) {
+            if (res.apply_all) {
+              const cnt = Number(res.switched_count || 0);
+              const tot = Number(res.open_count || cnt);
+              showToast((direction === "prev" ? "✅ Đã chuyển bài trước cho " : "✅ Đã chuyển bài tiếp cho ") + cnt + "/" + tot + " tab đang mở");
+            } else {
+              showToast(direction === "prev" ? "✅ Đã chuyển về bài trước" : "✅ Đã chuyển bài tiếp theo");
+            }
+            requestImmediateRefresh();
+            setTimeout(loadState, 350);
           } else {
-            showToast(direction === "prev" ? "Đã bấm chuyển về bài trước" : "Đã bấm chuyển bài tiếp theo");
+            const tot = Number(res.open_count || openCount);
+            const reasonMap = {
+              no_open_accounts: "Chưa có tab nào đang mở — bấm ⚡ Mở tất cả",
+              disabled: res.apply_all ? ("⏳ Chưa tab nào hết giờ (0/" + tot + " tab mở khóa nút chuyển bài)") : "Nút chuyển bài đang khóa (chờ hết giờ)",
+              not_found: res.apply_all ? "Chưa phát hiện nút chuyển bài trên các tab đang mở" : "Không tìm thấy nút chuyển bài trên trang",
+              hidden: "Nút chuyển bài đang ẩn trên trang",
+              not_initialized: "Tài khoản chưa mở trình duyệt",
+              busy: "Đang xử lý thao tác chuyển bài"
+            };
+            showToast(reasonMap[res.reason] || ("Chưa chuyển được bài (" + (res.reason || "lỗi") + ")"));
+            setTimeout(loadState, 250);
           }
-          requestImmediateRefresh();
-          setTimeout(loadState, 350);
-        } else {
-          const reasonMap = {
-            no_open_accounts: "Chưa có tài khoản nào đang mở",
-            disabled: res.apply_all ? "Tất cả tài khoản đang mở đều đang khóa nút chuyển bài (chờ hết giờ)" : "Nút chuyển bài đang khóa (chờ hết giờ)",
-            not_found: res.apply_all ? "Không tìm thấy nút chuyển bài trên các trang đang mở" : "Không tìm thấy nút chuyển bài trên trang",
-            hidden: "Nút chuyển bài đang ẩn trên trang",
-            not_initialized: "Tài khoản chưa mở trình duyệt",
-            busy: "Đang xử lý thao tác chuyển bài"
-          };
-          showToast(reasonMap[res.reason] || ("Chưa chuyển được bài (" + (res.reason || "lỗi") + ")"));
-          setTimeout(loadState, 250);
+        } finally {
+          lessonSwitchBusy = false;
+          syncLessonNavButtons(activeAccount());
         }
       }
 
@@ -991,10 +1150,102 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         }
       }
 
+      function collectUniqueCourses(preferAcc) {
+        const list = [];
+        const byPath = new Map();
+        const ordered = [];
+        if (preferAcc) ordered.push(preferAcc);
+        for (const a of (state.accounts || [])) {
+          if (!preferAcc || a.id !== preferAcc.id) ordered.push(a);
+        }
+        for (const a of ordered) {
+          for (const c of (Array.isArray(a.courses) ? a.courses : [])) {
+            const p = canonicalCoursePath(c.url);
+            if (!p || byPath.has(p)) continue;
+            const entry = Object.assign({}, c, { activeCount: 0 });
+            byPath.set(p, entry);
+            list.push(entry);
+          }
+        }
+        for (const a of (state.accounts || [])) {
+          if (!a.initialized) continue;
+          const curP = canonicalCoursePath(a.current_course_url);
+          if (curP && byPath.has(curP)) {
+            byPath.get(curP).activeCount += 1;
+          }
+        }
+        return list;
+      }
+
+      function setCoursesScope(applyAll) {
+        coursesApplyAll = !!applyAll;
+        if (elChkCoursesAll) elChkCoursesAll.checked = coursesApplyAll;
+        renderCoursesModal();
+      }
+
       function renderCoursesModal() {
         const acc = accountById(courseTargetAccId) || activeAccount();
-        elCoursesModalTitle.textContent = acc ? ("📚 Môn học — #" + acc.index + " " + acc.name) : "📚 Chọn môn học";
+        const openAccs = Array.isArray(state.accounts) ? state.accounts.filter(a => a.initialized) : [];
+        const openCount = openAccs.length;
+
+        if (elBtnCourseScopeAll && elBtnCourseScopeSingle) {
+          elBtnCourseScopeAll.classList.toggle("active", coursesApplyAll);
+          elBtnCourseScopeSingle.classList.toggle("active", !coursesApplyAll);
+          elBtnCourseScopeAll.textContent = "🌐 Tất cả tab (" + openCount + ")";
+          elBtnCourseScopeSingle.textContent = acc ? ("👤 Chỉ #" + acc.index + " " + acc.name) : "👤 Chỉ tab này";
+        }
+        elCoursesModalTitle.textContent = coursesApplyAll
+          ? ("📚 Mở môn cho TẤT CẢ (" + openCount + " tab)")
+          : (acc ? ("📚 Môn học — #" + acc.index + " " + acc.name) : "📚 Chọn môn học");
+        if (elCoursesScopeHint) {
+          elCoursesScopeHint.textContent = coursesApplyAll
+            ? (openCount > 0
+              ? ("Chạm 1 môn bên dưới để mở đồng loạt cho " + openCount + " tab đang mở.")
+              : "Chưa có tab nào đang mở — bấm nút xanh bên dưới để mở tất cả tab trước.")
+            : "Chỉ mở môn cho tài khoản đang chọn (chuyển sang tab «Tất cả tab» để mở đồng loạt).";
+        }
+        if (elCoursesQuickOpenWrap) {
+          elCoursesQuickOpenWrap.style.display = (coursesApplyAll && openCount === 0) ? "block" : "none";
+        }
+
         elCourseListBox.innerHTML = "";
+        if (coursesApplyAll) {
+          if (openCount === 0) {
+            elCourseListBox.innerHTML = `<div class="guide">Chưa có tab nào đang mở để nhận môn học. Hãy bấm <b>⚡ Mở sẵn tất cả tài khoản ngay</b> ở trên.</div>`;
+            return;
+          }
+          const courses = collectUniqueCourses(acc);
+          if (!courses.length) {
+            const anyLoading = openAccs.some(a => a.courses_loading);
+            const allLoggedOut = openAccs.every(a => a.courses_logged_in === false);
+            const msg = allLoggedOut
+              ? "🔒 Các tab đang mở chưa đăng nhập EcoTek."
+              : (anyLoading
+                ? "⏳ Đang tải danh sách môn học từ các tab..."
+                : "Chưa tải được danh sách môn — bấm «↻ Tải lại môn» hoặc «📋 Trang danh sách môn».");
+            elCourseListBox.innerHTML = `<div class="guide">${msg}</div>`;
+            return;
+          }
+          for (const c of courses) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "course-item" + (c.activeCount === openCount && openCount > 0 ? " current" : "");
+            const subTxt = c.activeCount > 0
+              ? ("Đang mở: " + c.activeCount + "/" + openCount + " tab")
+              : ("Áp dụng cho " + openCount + " tab đang mở");
+            btn.innerHTML = `
+              <div class="course-main">
+                <span class="course-title">${escapeHtml(c.title)}</span>
+                <span class="course-sub">${escapeHtml(subTxt)}</span>
+              </div>
+              <span class="course-pct">Mở hết →</span>
+            `;
+            btn.onclick = () => selectCourse("all", c.url, c.title, true);
+            elCourseListBox.appendChild(btn);
+          }
+          return;
+        }
+
         if (!acc) {
           elCourseListBox.innerHTML = `<div class="guide">Chưa có tài khoản nào.</div>`;
           return;
@@ -1007,7 +1258,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         if (!courses.length) {
           const msg = acc.courses_loading
             ? "⏳ Đang tải danh sách môn học từ EcoTek..."
-            : "Chưa tải được danh sách môn — bấm '↻ Tải lại danh sách' hoặc '📋 Trang danh sách môn'.";
+            : "Chưa tải được danh sách môn — bấm «↻ Tải lại môn» hoặc «📋 Trang danh sách môn».";
           elCourseListBox.innerHTML = `<div class="guide">${msg}</div>`;
           return;
         }
@@ -1021,35 +1272,62 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             ? (c.progress_pct != null ? `${c.progress_pct}% ✓` : "✓")
             : (c.progress_pct != null ? `${c.progress_pct}%` : "");
           btn.innerHTML = `
-            <span class="course-title">${isCur ? "✓ " : ""}${escapeHtml(c.title)}</span>
+            <div class="course-main">
+              <span class="course-title">${isCur ? "✓ " : ""}${escapeHtml(c.title)}</span>
+            </div>
             ${pctStr ? `<span class="course-pct">${pctStr}</span>` : ""}
           `;
-          btn.onclick = () => selectCourse(acc.id, c.url, c.title, !!elChkCoursesAll.checked);
+          btn.onclick = () => selectCourse(acc.id, c.url, c.title, false);
           elCourseListBox.appendChild(btn);
         }
       }
 
-      async function openCoursesModal(accId) {
+      async function openCoursesModal(accId, defaultAll = false) {
         const target = accId ? accountById(accId) : activeAccount();
         courseTargetAccId = target ? target.id : "";
+        coursesApplyAll = !!defaultAll;
+        if (elChkCoursesAll) elChkCoursesAll.checked = coursesApplyAll;
         renderCoursesModal();
         elCoursesModal.style.display = "flex";
-        if (target && (!Array.isArray(target.courses) || !target.courses.length)) {
+        if (coursesApplyAll) {
+          const openAccs = Array.isArray(state.accounts) ? state.accounts.filter(a => a.initialized) : [];
+          if (openAccs.length > 0 && !collectUniqueCourses(target).length) {
+            await apiPost("/api/courses/refresh", { account_id: "all" });
+            await loadState();
+          }
+        } else if (target && (!Array.isArray(target.courses) || !target.courses.length)) {
           await apiPost("/api/courses/refresh", { account_id: target.id });
           await loadState();
         }
       }
 
       async function selectCourse(accId, url, title, applyAll) {
+        const sendAll = !!applyAll || accId === "all";
+        const openCount = Array.isArray(state.accounts) ? state.accounts.filter(a => a.initialized).length : 0;
+        if (sendAll && openCount === 0) {
+          showToast("Chưa có tab nào đang mở — hãy bấm ⚡ Mở tất cả");
+          return;
+        }
         elCoursesModal.style.display = "none";
+        if (sendAll) {
+          showToast("⏳ Đang mở «" + (title || "môn học") + "» cho " + openCount + " tab...");
+        }
         const res = await apiPost("/api/courses/select", {
-          account_id: accId,
+          account_id: sendAll ? "all" : accId,
           url,
           title: title || "",
-          apply_all: !!applyAll
+          apply_all: sendAll
         });
         if (res && res.ok) {
-          showToast(applyAll ? "Đã mở môn cho các tài khoản đang mở" : ("Đang mở: " + (title || "môn học")));
+          if (sendAll) {
+            const cnt = Number(res.applied_count || 0);
+            const tot = Number(res.open_count || openCount || cnt);
+            showToast(cnt > 0
+              ? ("✅ Đã mở «" + (title || "môn học") + "» cho " + cnt + "/" + tot + " tab")
+              : "Chưa có tab nào mở được môn học này");
+          } else {
+            showToast("✅ Đang mở: " + (title || "môn học"));
+          }
           requestImmediateRefresh();
           setTimeout(loadState, 350);
         }
@@ -1066,8 +1344,37 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           const fin = isTimerFinished(acc);
           elClock.classList.toggle("attn", !fin && isNeedsAttn(acc));
           elClock.style.color = fin ? "#4ADE80" : (acc.timer_paused ? "#FB923C" : "");
+          if (acc.sleeping && acc.has_lesson_timer) {
+            elPhClock.textContent = formatMmSs(acc);
+            elPhClock.style.color = fin ? "#4ADE80" : (acc.timer_paused ? "#FB923C" : "#38BDF8");
+          }
         }
         syncLessonNavButtons(acc);
+        for (const a of state.accounts) {
+          const pill = elPills.querySelector(`[data-pid="${a.id}"]`);
+          if (!pill) continue;
+          const timeSuffix = (a.initialized && a.has_lesson_timer) ? ` (${formatMmSs(a)})` : "";
+          const sleepPrefix = a.sleeping ? "💤 " : "";
+          const nextHtml = `<span class="dot ${a.status || 'idle'}"></span>${sleepPrefix}#${a.index} ${escapeHtml(a.name)}${timeSuffix}`;
+          if (pill._lastHtml !== nextHtml) {
+            pill.innerHTML = nextHtml;
+            pill._lastHtml = nextHtml;
+          }
+        }
+        if (viewMode === "grid") {
+          for (const a of state.accounts) {
+            const card = elGrid.querySelector(`[data-id="${a.id}"]`);
+            if (!card) continue;
+            const elEl = card.querySelector(".elapsed");
+            if (elEl) elEl.textContent = (a.initialized && a.has_lesson_timer) ? formatMmSs(a) : "--:--";
+            const sleepClk = card.querySelector(".grid-sleep-clock");
+            if (sleepClk) {
+              sleepClk.textContent = a.has_lesson_timer ? formatMmSs(a) : "Đã đăng nhập";
+              const fin = isTimerFinished(a);
+              sleepClk.style.color = fin ? "#4ADE80" : (a.timer_paused ? "#FB923C" : "#7DD3FC");
+            }
+          }
+        }
         if (viewMode === "timer") {
           for (const a of state.accounts) {
             const card = elTimerList.querySelector(`[data-tid="${a.id}"]`);
@@ -1095,17 +1402,19 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       function renderHealth() {
         const si = state.server_info || {};
         const open = Number(si.open_tabs || 0);
+        const sleeping = Number(si.sleeping_tabs || 0);
         const maxT = Number(si.max_open_tabs || 4);
         const rUsed = Number(si.ram_used_mb || 0);
         const rLim = Number(si.ram_limit_mb || 0);
         const up = Number(si.uptime_sec || 0);
         const ramStr = rLim > 0 ? `${rUsed} / ${rLim} MB` : (rUsed > 0 ? `${rUsed} MB` : "Cloud Linux");
         const upM = Math.floor(up / 60);
+        const sleepStr = sleeping > 0 ? ` (<span style="color:#7DD3FC;">${sleeping} ngủ ngầm</span>)` : "";
         const tip = si.low_mem
-          ? `<div style="color:#FDE047;margin-top:4px;">⚡ Gói Free tiết kiệm RAM: mở tối đa ${maxT} tab cùng lúc; các tab ngủ vẫn giữ đăng nhập.</div>`
+          ? `<div style="color:#FDE047;margin-top:4px;">⚡ Gói Free tiết kiệm RAM: mở tối đa ${maxT} tab cùng lúc; các tab ngủ sâu vẫn giữ đăng nhập.</div>`
           : "";
         elServerHealth.innerHTML =
-          `<b>Trạng thái Cloud:</b> Đang mở <b>${open}/${maxT}</b> tab • RAM: <b>${ramStr}</b> • Uptime: <b>${upM} phút</b>${tip}`;
+          `<b>Trạng thái Cloud:</b> Đang mở <b>${open}/${maxT}</b> tab${sleepStr} • RAM: <b>${ramStr}</b> • Uptime: <b>${upM} phút</b>${tip}`;
       }
 
       function renderUI() {
@@ -1118,10 +1427,44 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           const fin = isTimerFinished(acc);
           elClock.classList.toggle("attn", !fin && isNeedsAttn(acc));
           elClock.style.color = fin ? "#4ADE80" : (acc.timer_paused ? "#FB923C" : "");
-          elWakeActive.style.display = acc.initialized ? "none" : "inline-flex";
-          if (!acc.initialized) {
+          if (acc.sleeping) {
+            if (loadedFrameAccId === acc.id) loadedFrameAccId = "";
             elPh.style.display = "flex";
-            elPhText.textContent = "Tài khoản này đang ở trạng thái ngủ (giữ sẵn cookie).";
+            elPhText.textContent = "💤 Đang ngủ chạy ngầm — Phiên đã đăng nhập vẫn đếm giờ";
+            elPhClock.style.display = "block";
+            if (acc.has_lesson_timer) {
+              elPhClock.textContent = formatMmSs(acc);
+              elPhClock.style.color = fin ? "#4ADE80" : (acc.timer_paused ? "#FB923C" : "#38BDF8");
+            } else {
+              elPhClock.textContent = "Đã đăng nhập • Chưa vào bài";
+              elPhClock.style.color = "#93C5FD";
+            }
+            elPhSubNote.textContent = "Không tốn lưu lượng truyền ảnh. Có thể bấm Bài tiếp ⏭ trực tiếp hoặc đánh thức 0ms.";
+            elWakeActive.style.display = "inline-flex";
+            elWakeActive.textContent = "▶ Đánh thức xem màn hình";
+            elDeepSleepActive.style.display = "inline-flex";
+          } else if (!acc.initialized) {
+            if (loadedFrameAccId === acc.id) loadedFrameAccId = "";
+            elPh.style.display = "flex";
+            elPhText.textContent = acc.has_saved_session
+              ? "⏹ Tài khoản đang ngủ sâu (đã lưu cookie)."
+              : "Tài khoản này chưa mở.";
+            elPhClock.style.display = "none";
+            elPhSubNote.textContent = DEFAULT_PH_SUB;
+            elWakeActive.style.display = "inline-flex";
+            elWakeActive.textContent = "▶ Mở phiên học này";
+            elDeepSleepActive.style.display = "none";
+          } else {
+            elPhClock.style.display = "none";
+            elWakeActive.style.display = "none";
+            elDeepSleepActive.style.display = "none";
+            elPhSubNote.textContent = DEFAULT_PH_SUB;
+            if (loadedFrameAccId === acc.id) {
+              elPh.style.display = "none";
+            } else {
+              elPh.style.display = "flex";
+              elPhText.textContent = "Đang tải màn hình phiên học...";
+            }
           }
         }
         syncLessonNavButtons(acc);
@@ -1148,7 +1491,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           else if (isNeedsAttn(a)) cls += " attn";
           if (b.className !== cls) b.className = cls;
           const timeSuffix = (a.initialized && a.has_lesson_timer) ? ` (${formatMmSs(a)})` : "";
-          const nextHtml = `<span class="dot ${a.status || 'idle'}"></span>#${a.index} ${escapeHtml(a.name)}${timeSuffix}`;
+          const sleepPrefix = a.sleeping ? "💤 " : "";
+          const nextHtml = `<span class="dot ${a.status || 'idle'}"></span>${sleepPrefix}#${a.index} ${escapeHtml(a.name)}${timeSuffix}`;
           if (b._lastHtml !== nextHtml) {
             b.innerHTML = nextHtml;
             b._lastHtml = nextHtml;
@@ -1190,7 +1534,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             card.dataset.id = a.id;
             card.innerHTML = `<div class="grid-thumb-wrap"><img class="grid-thumb" alt="" /><div class="grid-idle-badge">Đang ngủ — chạm để mở</div></div><div class="grid-meta"><span class="dot"></span><span class="name"></span><span class="elapsed"></span></div>`;
             card.onclick = () => {
-              selectAccount(a.id);
+              const cur = accountById(card.dataset.id);
+              selectAccount(card.dataset.id, cur && cur.sleeping ? false : true);
               setViewMode("single");
             };
             elGrid.appendChild(card);
@@ -1199,11 +1544,24 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             elGrid.insertBefore(card, elGrid.children[idx] || null);
           }
           card.classList.toggle("active", a.id === state.active_account_id);
+          card.classList.toggle("sleeping", !!a.sleeping);
           card.classList.toggle("attn", isNeedsAttn(a));
           card.querySelector(".dot").className = "dot " + (a.status || "idle");
           card.querySelector(".name").textContent = "#" + a.index + " " + a.name;
           card.querySelector(".elapsed").textContent = (a.initialized && a.has_lesson_timer) ? formatMmSs(a) : "--:--";
-          card.querySelector(".grid-idle-badge").style.display = a.initialized ? "none" : "flex";
+          const badge = card.querySelector(".grid-idle-badge");
+          if (a.sleeping) {
+            badge.style.display = "flex";
+            const clkTxt = a.has_lesson_timer ? formatMmSs(a) : "Đã đăng nhập";
+            const fin = isTimerFinished(a);
+            const clkColor = fin ? "#4ADE80" : (a.timer_paused ? "#FB923C" : "#7DD3FC");
+            badge.innerHTML = `<div>💤 Ngủ chạy ngầm</div><div class="grid-sleep-clock" style="color:${clkColor};">${escapeHtml(clkTxt)}</div>`;
+          } else if (!a.initialized) {
+            badge.style.display = "flex";
+            badge.textContent = a.has_saved_session ? "⏹ Ngủ sâu — chạm để mở" : "Chưa mở — chạm để mở";
+          } else {
+            badge.style.display = "none";
+          }
         }
       }
 
@@ -1225,7 +1583,11 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           const pct = progressPct(a);
           const canNext = !!(a.initialized && a.can_next_lesson);
           const nextCls = canNext ? (fin ? "timer-next-btn done" : "timer-next-btn ready") : "timer-next-btn";
-          const subText = !a.initialized ? "Đang ngủ" : (a.timer_note || a.page_title || "Chưa vào bài học");
+          const subText = a.sleeping
+            ? ("💤 Ngủ chạy ngầm • " + (a.timer_note || a.page_title || "Đã đăng nhập"))
+            : (!a.initialized
+              ? (a.has_saved_session ? "⏹ Ngủ sâu (đã lưu cookie)" : "Chưa mở")
+              : (a.timer_note || a.page_title || "Chưa vào bài học"));
           card.innerHTML = `
             <div class="timer-top">
               <span class="dot ${a.status || 'idle'}"></span>
@@ -1246,11 +1608,11 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           };
           card.querySelector(".timer-courses-btn").onclick = (ev) => {
             ev.stopPropagation();
-            openCoursesModal(a.id);
+            openCoursesModal(a.id, false);
           };
           card.querySelector(".timer-next-btn").onclick = async (ev) => {
             ev.stopPropagation();
-            await triggerLessonSwitch("all", "next", true);
+            await triggerLessonSwitch(a.id, "next", false);
           };
           card.querySelector(".timer-reset-btn").onclick = async (ev) => {
             ev.stopPropagation();
@@ -1264,10 +1626,11 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       function loginBadge(a) {
         if (a.login_status === "captcha") return `<span class="badge err">Cần CAPTCHA</span>`;
         if (a.login_status === "logging_in") return `<span class="badge warn">Đang ĐN...</span>`;
-        if (a.login_status === "logged_in") return `<span class="badge ok">Đã ĐN</span>`;
         if (a.login_status === "error") return `<span class="badge err">Lỗi ĐN</span>`;
+        if (a.sleeping) return `<span class="badge sleep">💤 Ngủ chạy ngầm</span>`;
+        if (a.login_status === "logged_in") return `<span class="badge ok">Đã ĐN</span>`;
         if (a.initialized) return `<span class="badge info">Đang mở</span>`;
-        if (a.has_saved_session) return `<span class="badge">Ngủ (đã lưu phiên)</span>`;
+        if (a.has_saved_session) return `<span class="badge">⏹ Ngủ sâu (đã lưu cookie)</span>`;
         return `<span class="badge">Chưa mở</span>`;
       }
 
@@ -1278,6 +1641,9 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           card.className = "acc-card" + (a.id === state.active_account_id ? " active" : "");
           const sub = a.cccd || a.note || "Chưa có CCCD/ghi chú";
           const isPendingDel = pendingDeleteId === a.id;
+          const sleepBtnHtml = a.sleeping
+            ? `<button data-act="deep_sleep" type="button">⏹ Ngủ sâu</button>`
+            : `<button data-act="sleep" type="button">💤 Ngủ</button>`;
           card.innerHTML = `
             <div class="row" style="justify-content:space-between;">
               <div class="title-wrap">
@@ -1290,7 +1656,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             <div class="acc-actions">
               <button data-act="open" type="button" style="background:var(--primary);color:#fff;">▶ Mở học</button>
               <button data-act="login" type="button">🔑 Tự ĐN</button>
-              <button data-act="sleep" type="button">💤 Ngủ</button>
+              ${sleepBtnHtml}
               <button data-act="edit" type="button">✏ Sửa</button>
               <button data-act="up" type="button">↑</button>
               <button data-act="down" type="button">↓</button>
@@ -1301,7 +1667,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             </div>
           `;
           card.querySelector('[data-act="open"]').onclick = async () => {
-            await selectAccount(a.id);
+            await selectAccount(a.id, true);
             setViewMode("single");
           };
           card.querySelector('[data-act="login"]').onclick = async () => {
@@ -1314,11 +1680,26 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             await apiPost(`/api/accounts/${encodeURIComponent(a.id)}/login`, { cccd: a.cccd });
             await loadState();
           };
-          card.querySelector('[data-act="sleep"]').onclick = async () => {
-            await apiPost(`/api/accounts/${encodeURIComponent(a.id)}/sleep`, {});
-            showToast("Đã cho tab ngủ (giữ cookie)");
-            await loadState();
-          };
+          const btnSleep = card.querySelector('[data-act="sleep"]');
+          if (btnSleep) {
+            btnSleep.onclick = async () => {
+              const res = await apiPost(`/api/accounts/${encodeURIComponent(a.id)}/sleep`, { mode: "auto" });
+              if (res && res.sleep_mode === "background") {
+                showToast("💤 Đã ngủ chạy ngầm — thời gian vẫn đếm ngược");
+              } else {
+                showToast("⏹ Đã ngủ sâu (đã lưu cookie)");
+              }
+              await loadState();
+            };
+          }
+          const btnDeepSleep = card.querySelector('[data-act="deep_sleep"]');
+          if (btnDeepSleep) {
+            btnDeepSleep.onclick = async () => {
+              await apiPost(`/api/accounts/${encodeURIComponent(a.id)}/sleep`, { mode: "deep" });
+              showToast("⏹ Đã đóng hẳn tab & lưu cookie");
+              await loadState();
+            };
+          }
           card.querySelector('[data-act="edit"]').onclick = () => openEditModal(a);
           card.querySelector('[data-act="up"]').onclick = async () => {
             await apiPost(`/api/accounts/${encodeURIComponent(a.id)}/move`, { delta: -1 });
@@ -1361,12 +1742,15 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         elEditModal.style.display = "flex";
       }
 
-      async function selectAccount(accId) {
+      async function selectAccount(accId, wake = null) {
+        const target = accountById(accId);
+        const shouldWake = wake === null ? !(target && target.sleeping) : !!wake;
         state.active_account_id = accId;
         renderUI();
-        await apiPost("/api/activate", { account_id: accId });
+        await apiPost("/api/activate", { account_id: accId, wake: shouldWake });
         await loadState();
-        if (viewMode === "single") refreshSingleNow();
+        const latest = accountById(accId);
+        if (viewMode === "single" && (!latest || !latest.sleeping)) refreshSingleNow();
       }
 
       function cycleAccount(delta) {
@@ -1437,19 +1821,24 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           return;
         }
         const acc = activeAccount();
-        if (!acc || !acc.initialized) return;
+        if (!acc || !acc.initialized || acc.sleeping) return;
+        const fetchedId = acc.id;
         fetchingFrame = true;
         refreshPending = false;
         try {
           const isBurst = Date.now() < activeUntil;
           const q = isBurst ? 48 : 65;
-          const blob = await fetchFrame(acc.id, 0, q, 7000);
+          const blob = await fetchFrame(fetchedId, 0, q, 7000);
           if (blob && blob.size > 0) {
             const url = URL.createObjectURL(blob);
             elImg.onload = () => {
               if (lastBlobUrl && lastBlobUrl !== url) URL.revokeObjectURL(lastBlobUrl);
               lastBlobUrl = url;
-              elPh.style.display = "none";
+              const cur = activeAccount();
+              if (cur && cur.id === fetchedId && !cur.sleeping) {
+                loadedFrameAccId = fetchedId;
+                elPh.style.display = "none";
+              }
             };
             elImg.src = url;
           }
@@ -1469,7 +1858,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         try {
           for (const a of state.accounts) {
             if (viewMode !== "grid" || document.hidden) break;
-            if (!a.initialized) continue;
+            if (!a.initialized || a.sleeping) continue;
             try {
               const blob = await fetchFrame(a.id, 380, 52);
               if (blob && blob.size > 0) {
@@ -1797,12 +2186,25 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         }
       };
 
-      document.getElementById("btnAccSleepIdle").onclick = async () => {
-        const res = await apiPost("/api/accounts/sleep_idle", {});
-        if (res && res.ok) {
-          showToast(`Đã ngủ ${res.slept_count || 0} tab khác`);
-          await loadState();
+      async function sleepIdleWithToast() {
+        const r = await apiPost("/api/accounts/sleep_idle", { mode: "auto" });
+        if (!r) return;
+        const bg = Number(r.background_count || 0);
+        const dp = Number(r.deep_count || 0);
+        if (bg > 0 && dp > 0) {
+          showToast(`💤 Đã ngủ chạy ngầm ${bg} tab (vẫn đếm giờ) • ${dp} tab ngủ sâu`);
+        } else if (bg > 0) {
+          showToast(`💤 Đã cho ${bg} tab ngủ chạy ngầm (vẫn đếm giờ)`);
+        } else if (dp > 0) {
+          showToast(`⏹ Đã ngủ sâu ${dp} tab chưa đăng nhập`);
+        } else {
+          showToast("Không có tab khác cần cho ngủ");
         }
+      }
+
+      document.getElementById("btnAccSleepIdle").onclick = async () => {
+        await sleepIdleWithToast();
+        await loadState();
       };
 
       // Edit Modal
@@ -1831,25 +2233,55 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       elWakeActive.onclick = async () => {
         const a = activeAccount();
         if (!a) return;
-        showToast("Đang mở phiên học...");
-        await apiPost("/api/activate", { account_id: a.id });
-        await loadState();
-        refreshSingleNow();
+        showToast(a.sleeping ? "Đang đánh thức màn hình..." : "Đang mở phiên học...");
+        const res = await apiPost(`/api/accounts/${encodeURIComponent(a.id)}/wake`, {});
+        if (res && res.ok) {
+          await loadState();
+          refreshSingleNow();
+        }
+      };
+      elDeepSleepActive.onclick = async () => {
+        const a = activeAccount();
+        if (!a) return;
+        const res = await apiPost(`/api/accounts/${encodeURIComponent(a.id)}/sleep`, { mode: "deep" });
+        if (res && res.ok) {
+          showToast("⏹ Đã đóng hẳn tab & lưu cookie");
+          await loadState();
+        }
       };
       document.getElementById("btnBack").onclick = () => { const a = activeAccount(); if (a) apiPost("/api/navigate", { account_id: a.id, action: "back" }); };
       document.getElementById("btnFwd").onclick = () => { const a = activeAccount(); if (a) apiPost("/api/navigate", { account_id: a.id, action: "forward" }); };
       document.getElementById("btnReload").onclick = () => { const a = activeAccount(); if (a) apiPost("/api/navigate", { account_id: a.id, action: "reload" }); };
       document.getElementById("btnHome").onclick = () => { const a = activeAccount(); if (a) apiPost("/api/navigate", { account_id: a.id, action: "home" }); };
-      document.getElementById("btnCourses").onclick = () => openCoursesModal("");
+      document.getElementById("btnCourses").onclick = () => openCoursesModal("", false);
+      if (elBtnCoursesAll) elBtnCoursesAll.onclick = () => openCoursesModal("", true);
+      if (elBtnTimerCoursesAll) elBtnTimerCoursesAll.onclick = () => openCoursesModal("", true);
+      if (elBtnCourseScopeAll) elBtnCourseScopeAll.onclick = () => setCoursesScope(true);
+      if (elBtnCourseScopeSingle) elBtnCourseScopeSingle.onclick = () => setCoursesScope(false);
+      const elBtnCoursesPreloadAll = document.getElementById("btnCoursesPreloadAll");
+      if (elBtnCoursesPreloadAll) {
+        elBtnCoursesPreloadAll.onclick = async () => {
+          const r = await apiPost("/api/preload_all", {});
+          if (r) {
+            showToast(r.stopped_at_limit ? `Đã mở tối đa ${r.max_open_tabs} tab theo giới hạn RAM` : "Đã mở sẵn tất cả tài khoản");
+          }
+          await apiPost("/api/courses/refresh", { account_id: "all" });
+          await loadState();
+        };
+      }
       document.getElementById("btnCloseCourses").onclick = () => { elCoursesModal.style.display = "none"; };
       elCoursesModal.addEventListener("click", e => { if (e.target === elCoursesModal) elCoursesModal.style.display = "none"; });
       document.getElementById("btnCoursesOpenPage").onclick = async () => {
         const acc = accountById(courseTargetAccId) || activeAccount();
-        if (acc) await selectCourse(acc.id, COURSES_URL, "Danh sách môn học", !!elChkCoursesAll.checked);
+        if (coursesApplyAll) {
+          await selectCourse("all", COURSES_URL, "Danh sách môn học", true);
+        } else if (acc) {
+          await selectCourse(acc.id, COURSES_URL, "Danh sách môn học", false);
+        }
       };
       document.getElementById("btnCoursesRefresh").onclick = async () => {
         const acc = accountById(courseTargetAccId) || activeAccount();
-        await apiPost("/api/courses/refresh", { account_id: acc ? acc.id : "all" });
+        await apiPost("/api/courses/refresh", { account_id: (coursesApplyAll || !acc) ? "all" : acc.id });
         showToast("Đang tải lại danh sách môn học...");
         await loadState();
       };
@@ -1923,6 +2355,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       document.getElementById("btnKbd").onclick = () => {
         kbdOpen = !kbdOpen;
         elKbdBar.style.display = kbdOpen ? "flex" : "none";
+        if (elBatchActionBar) elBatchActionBar.style.display = kbdOpen ? "none" : "flex";
         if (kbdOpen) elKbdInput.focus();
       };
       document.getElementById("kbdSend").onclick = () => {
@@ -2034,8 +2467,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         elMenu.style.display = "none";
       };
       document.getElementById("btnSleepIdle").onclick = async () => {
-        const r = await apiPost("/api/accounts/sleep_idle", {});
-        if (r) showToast(`Đã ngủ ${r.slept_count || 0} tab khác`);
+        await sleepIdleWithToast();
         await loadState();
         elMenu.style.display = "none";
       };

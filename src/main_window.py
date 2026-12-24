@@ -1876,7 +1876,7 @@ class MainForm(WinForms.Form):
 
         open_panes = [p for p in self._panes.values() if p.is_initialized and not p.IsDisposed]
         unique_courses = self._collect_unique_courses()
-        if len(open_panes) >= 2 and unique_courses:
+        if len(open_panes) >= 1:
             self.toolbar_courses_menu.Items.Add(WinForms.ToolStripSeparator())
             sub_all = WinForms.ToolStripMenuItem(
                 f"⚡ Mở môn cho TẤT CẢ ({len(open_panes)} TK đã mở)"
@@ -1891,6 +1891,17 @@ class MainForm(WinForms.Form):
                 sub_item.Click += h_all
                 self._toolbar_course_handlers.append(h_all)
                 sub_all.DropDownItems.Add(sub_item)
+            if unique_courses:
+                sub_all.DropDownItems.Add(WinForms.ToolStripSeparator())
+            sub_home_all = WinForms.ToolStripMenuItem(
+                "📋 Mở trang danh sách môn cho TẤT CẢ"
+            )
+            h_home_all = lambda s, e: self.select_course_for_all_open(
+                COURSES_URL, "Danh sách môn học"
+            )
+            sub_home_all.Click += h_home_all
+            self._toolbar_course_handlers.append(h_home_all)
+            sub_all.DropDownItems.Add(sub_home_all)
             self.toolbar_courses_menu.Items.Add(sub_all)
 
         self.toolbar_courses_menu.Items.Add(WinForms.ToolStripSeparator())
@@ -1939,15 +1950,30 @@ class MainForm(WinForms.Form):
         if not clean:
             return {"ok": False, "error": "invalid_course_url"}
 
+        want_all = bool(apply_all) or (str(acc_id or "").strip().lower() == "all")
+
         def _run() -> dict:
-            if apply_all:
+            if want_all:
+                open_cnt = len(self._get_open_panes())
                 cnt = self.select_course_for_all_open(clean, title)
-                return {"ok": True, "applied_count": cnt, "url": clean}
+                return {
+                    "ok": True,
+                    "applied_count": cnt,
+                    "open_count": open_cnt,
+                    "apply_all": True,
+                    "url": clean,
+                }
             pane = self._panes.get(acc_id)
             if pane is None or pane.IsDisposed:
                 return {"ok": False, "error": "account_not_found"}
             ok = pane.select_course(clean)
-            return {"ok": ok, "applied_count": 1 if ok else 0, "url": clean}
+            return {
+                "ok": ok,
+                "applied_count": 1 if ok else 0,
+                "open_count": 1 if pane.is_initialized else 0,
+                "apply_all": False,
+                "url": clean,
+            }
 
         res = self.run_on_ui(_run, timeout=2.5)
         return res if isinstance(res, dict) else {"ok": False, "error": "ui_unavailable"}

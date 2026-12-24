@@ -23,6 +23,7 @@ import uvicorn
 
 from cloud.ocr_worker import scan_image_bytes_subprocess
 from cloud.server import create_app
+from cloud.session_manager import CloudBrowserPane, CloudSessionManager
 from src.config_store import ConfigStore
 
 
@@ -62,6 +63,7 @@ class _FakeCloudManager:
         self.store = ConfigStore(data_dir)
         self.calls: list[tuple] = []
         self.open_ids: set[str] = {self.store.accounts[0].id}
+        self.sleeping_ids: set[str] = set()
         self.login_status: dict[str, str] = {}
 
         img = Image.new("RGB", (1024, 720), (30, 64, 175))
@@ -79,6 +81,9 @@ class _FakeCloudManager:
         accounts = []
         for idx, acc in enumerate(self.store.accounts, start=1):
             is_init = acc.id in self.open_ids
+            is_sleep = is_init and (acc.id in self.sleeping_ids)
+            is_logged = self.login_status.get(acc.id, "") == "logged_in"
+            status = "sleeping" if is_sleep else ("ready" if is_init else "idle")
             accounts.append(
                 {
                     "id": acc.id,
@@ -87,13 +92,16 @@ class _FakeCloudManager:
                     "note": acc.note,
                     "cccd": acc.effective_cccd,
                     "zoom": acc.zoom,
-                    "status": "ready" if is_init else "idle",
+                    "status": status,
                     "login_status": self.login_status.get(acc.id, ""),
                     "page_title": "Home | EcoTek" if is_init else "",
                     "current_url": "https://hoclythuyetlaixe.eco-tek.com.vn/",
                     "muted": acc.muted,
                     "playing": False,
                     "initialized": is_init,
+                    "sleeping": is_sleep,
+                    "sleep_mode": "background" if is_sleep else "none",
+                    "logged_in": is_logged,
                     "has_saved_session": False,
                     "can_go_back": False,
                     "can_go_forward": False,
@@ -138,6 +146,7 @@ class _FakeCloudManager:
                 "mode": "cloud",
                 "low_mem": True,
                 "open_tabs": len(self.open_ids),
+                "sleeping_tabs": len(self.sleeping_ids & self.open_ids),
                 "max_open_tabs": 4,
                 "ram_used_mb": 120,
                 "ram_limit_mb": 512,
@@ -145,12 +154,22 @@ class _FakeCloudManager:
             },
         }
 
-    async def activate_account(self, acc_id: str) -> tuple[bool, str]:
-        self.calls.append(("activate", acc_id))
+    async def activate_account(self, acc_id: str, wake: bool = True) -> tuple[bool, str]:
+        self.calls.append(("activate", acc_id, bool(wake)))
         if self.store.get_account(acc_id) is None:
             return (False, "account_not_found")
         self.store.set_active_account(acc_id, save=True)
         self.open_ids.add(acc_id)
+        if wake:
+            self.sleeping_ids.discard(acc_id)
+        return (True, "")
+
+    async def wake_account(self, acc_id: str) -> tuple[bool, str]:
+        self.calls.append(("wake", acc_id))
+        if self.store.get_account(acc_id) is None:
+            return (False, "account_not_found")
+        self.open_ids.add(acc_id)
+        self.sleeping_ids.discard(acc_id)
         return (True, "")
 
     async def capture_frame(self, acc_id: str, max_w: int = 0, quality: int = 75):
@@ -250,7 +269,13 @@ class _FakeCloudManager:
         self.calls.append(("select_course", acc_id, url, title, bool(apply_all)))
         if not apply_all and self.store.get_account(acc_id) is None:
             return {"ok": False, "error": "account_not_found"}
-        return {"ok": True, "applied_count": len(self.open_ids) if apply_all else 1, "url": url}
+        return {
+            "ok": True,
+            "applied_count": len(self.open_ids) if apply_all else 1,
+            "open_count": len(self.open_ids) if apply_all else 1,
+            "apply_all": bool(apply_all),
+            "url": url,
+        }
 
     async def zoom_account(self, acc_id: str, delta: float) -> bool:
         self.calls.append(("zoom", acc_id, round(delta, 2)))
@@ -292,31 +317,50 @@ class _FakeCloudManager:
 
     async def delete_account(self, acc_id: str) -> bool:
         self.open_ids.discard(acc_id)
+        self.sleeping_ids.discard(acc_id)
         return self.store.delete_account(acc_id)
 
     def move_account(self, acc_id: str, delta: int) -> bool:
         return self.store.move_account(acc_id, delta)
 
-    async def sleep_account(self, acc_id: str) -> bool:
+    async def sleep_account(self, acc_id: str, mode: str = "auto") -> tuple[bool, str]:
         if self.store.get_account(acc_id) is None:
-            return False
-        self.open_ids.discard(acc_id)
-        self.calls.append(("sleep", acc_id))
-        return True
+            return (False, "")
+        eff = "deep" if mode == "deep" else (
+            "background"
+            if (mode == "background" or self.login_status.get(acc_id) == "logged_in")
+            else "deep"
+        )
+        if eff == "background":
+            self.open_ids.add(acc_id)
+            self.sleeping_ids.add(acc_id)
+        else:
+            self.sleeping_ids.discard(acc_id)
+            self.open_ids.discard(acc_id)
+        self.calls.append(("sleep", acc_id, mode, eff))
+        return (True, eff)
 
-    async def sleep_idle_accounts(self) -> int:
-        slept = 0
+    async def sleep_idle_accounts(self, mode: str = "auto") -> dict[str, int]:
+        bg = 0
+        deep = 0
         for aid in list(self.open_ids):
-            if aid != self.store.active_account_id:
-                self.open_ids.discard(aid)
-                slept += 1
-        self.calls.append(("sleep_idle", slept))
-        return slept
+            if aid == self.store.active_account_id:
+                continue
+            if mode in ("auto", "background") and aid in self.sleeping_ids:
+                continue
+            _, eff = await self.sleep_account(aid, mode=mode)
+            if eff == "background":
+                bg += 1
+            else:
+                deep += 1
+        self.calls.append(("sleep_idle", mode, bg, deep))
+        return {"slept_count": bg + deep, "background_count": bg, "deep_count": deep}
 
     async def logout_account(self, acc_id: str) -> bool:
         if self.store.get_account(acc_id) is None:
             return False
         self.login_status[acc_id] = ""
+        self.sleeping_ids.discard(acc_id)
         self.calls.append(("logout", acc_id))
         return True
 
@@ -646,10 +690,22 @@ class TestCloudServer(unittest.TestCase):
         with urllib.request.urlopen(f"{self.base}/?token={self.token}", timeout=3) as r:
             html_text = r.read().decode("utf-8")
             self.assertEqual(r.status, 200)
-            self.assertIn("btnCourses", html_text)
-            self.assertIn("coursesModal", html_text)
-            self.assertIn("/api/courses/select", html_text)
-            self.assertIn("/api/courses/refresh", html_text)
+            for marker in (
+                "btnCourses",
+                "coursesModal",
+                "batchActionBar",
+                "btnCoursesAll",
+                "btnLessonPrev",
+                "btnLessonNext",
+                "btnTimerCoursesAll",
+                "btnTimerSwitchAll",
+                "btnCourseScopeAll",
+                "btnCourseScopeSingle",
+                "collectUniqueCourses",
+                "/api/courses/select",
+                "/api/courses/refresh",
+            ):
+                self.assertIn(marker, html_text)
 
         acc_id = self.mgr.store.accounts[0].id
         ref_req = urllib.request.Request(
@@ -663,12 +719,12 @@ class TestCloudServer(unittest.TestCase):
             self.assertEqual(r.status, 200)
             self.assertTrue(resp["ok"])
 
-        for apply_all in (False, True):
+        for target_id, apply_all in ((acc_id, False), (acc_id, True), ("all", False)):
             sel_req = urllib.request.Request(
                 f"{self.base}/api/courses/select",
                 data=json.dumps(
                     {
-                        "account_id": acc_id,
+                        "account_id": target_id,
                         "url": "/slides/phap-luat-1",
                         "title": "Pháp luật GTĐB",
                         "apply_all": apply_all,
@@ -685,6 +741,9 @@ class TestCloudServer(unittest.TestCase):
                     resp["url"],
                     "https://hoclythuyetlaixe.eco-tek.com.vn/slides/phap-luat-1",
                 )
+                if target_id == "all" or apply_all:
+                    self.assertTrue(resp.get("apply_all"))
+                    self.assertIn("open_count", resp)
 
         for bad_url in ("javascript:alert(1)", "https://evil.example.com/slides/phish"):
             bad_req = urllib.request.Request(
@@ -698,6 +757,7 @@ class TestCloudServer(unittest.TestCase):
             self.assertEqual(ctx_bad.exception.code, 400)
             ctx_bad.exception.close()
 
+        # Unknown account -> 404
         miss_req = urllib.request.Request(
             f"{self.base}/api/courses/select",
             data=json.dumps(
@@ -710,6 +770,414 @@ class TestCloudServer(unittest.TestCase):
             urllib.request.urlopen(miss_req, timeout=3)
         self.assertEqual(ctx_miss.exception.code, 404)
         ctx_miss.exception.close()
+
+    def test_background_sleep_and_wake_endpoints_and_ui(self) -> None:
+        headers = {"X-Auth-Token": self.token, "Content-Type": "application/json"}
+
+        def call(method: str, path: str, body: dict | None = None) -> dict:
+            req = urllib.request.Request(
+                f"{self.base}{path}",
+                data=json.dumps(body).encode("utf-8") if body is not None else None,
+                headers=headers if body is not None else {"X-Auth-Token": self.token},
+                method=method,
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                return json.loads(r.read().decode("utf-8"))
+
+        # Verify UI markers for background sleep
+        with urllib.request.urlopen(f"{self.base}/?token={self.token}", timeout=3) as r:
+            html_text = r.read().decode("utf-8")
+            self.assertEqual(r.status, 200)
+            self.assertIn("btnDeepSleepActive", html_text)
+            self.assertIn("phClock", html_text)
+            self.assertIn("/wake", html_text)
+            self.assertIn("Ngủ chạy ngầm", html_text)
+
+        acc1 = self.mgr.store.accounts[0].id
+        acc2 = self.mgr.store.accounts[1].id
+
+        # Mark acc1 logged in, open acc2 unlogged
+        self.mgr.login_status[acc1] = "logged_in"
+        self.mgr.open_ids.add(acc2)
+
+        # sleep(auto) -> background for logged-in acc1
+        r_auto = call("POST", f"/api/accounts/{acc1}/sleep", {})
+        self.assertTrue(r_auto["ok"])
+        self.assertEqual(r_auto["sleep_mode"], "background")
+        self.assertIn(acc1, self.mgr.sleeping_ids)
+
+        # activate with wake=False keeps acc1 sleeping
+        r_act_nw = call("POST", "/api/activate", {"account_id": acc1, "wake": False})
+        self.assertTrue(r_act_nw["ok"])
+        self.assertIn(acc1, self.mgr.sleeping_ids)
+
+        # activate with wake=True wakes acc1
+        r_act_w = call("POST", "/api/activate", {"account_id": acc1, "wake": True})
+        self.assertTrue(r_act_w["ok"])
+        self.assertNotIn(acc1, self.mgr.sleeping_ids)
+
+        # explicit background sleep then wake endpoint
+        r_bg = call("POST", f"/api/accounts/{acc1}/sleep", {"mode": "background"})
+        self.assertTrue(r_bg["ok"])
+        self.assertEqual(r_bg["sleep_mode"], "background")
+        r_wake = call("POST", f"/api/accounts/{acc1}/wake", {})
+        self.assertTrue(r_wake["ok"])
+        self.assertNotIn(acc1, self.mgr.sleeping_ids)
+
+        # unknown account wake -> 404
+        req_miss_wake = urllib.request.Request(
+            f"{self.base}/api/accounts/nonexistent/wake",
+            data=b"{}",
+            headers=headers,
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx_mw:
+            urllib.request.urlopen(req_miss_wake, timeout=3)
+        self.assertEqual(ctx_mw.exception.code, 404)
+        ctx_mw.exception.close()
+
+        # invalid sleep mode -> 400
+        for bad_path in (f"/api/accounts/{acc1}/sleep", "/api/accounts/sleep_idle"):
+            req_bad = urllib.request.Request(
+                f"{self.base}{bad_path}",
+                data=json.dumps({"mode": "invalid_xyz"}).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                urllib.request.urlopen(req_bad, timeout=3)
+            self.assertEqual(ctx_bad.exception.code, 400)
+            ctx_bad.exception.close()
+
+        # deep sleep closes tab
+        r_deep = call("POST", f"/api/accounts/{acc1}/sleep", {"mode": "deep"})
+        self.assertTrue(r_deep["ok"])
+        self.assertEqual(r_deep["sleep_mode"], "deep")
+        self.assertNotIn(acc1, self.mgr.open_ids)
+
+        # sleep_idle returns counts
+        self.mgr.open_ids.update({acc1, acc2})
+        self.mgr.store.set_active_account(acc2, save=True)
+        r_idle = call("POST", "/api/accounts/sleep_idle", {"mode": "auto"})
+        self.assertTrue(r_idle["ok"])
+        self.assertEqual(r_idle["slept_count"], 1)
+        self.assertEqual(r_idle["background_count"], 1)
+        self.assertEqual(r_idle["deep_count"], 0)
+
+
+class _FakePage:
+    def __init__(self, url: str, title: str = "EcoTek", dom_logged_in: bool = False) -> None:
+        self.url = url
+        self._title = title
+        self._dom_logged_in = dom_logged_in
+        self._closed = False
+        self.viewport_size = {"width": 1024, "height": 720}
+        self.screenshot_calls = 0
+        self.muted_calls: list[bool] = []
+        self.next_click_calls = 0
+
+    def is_closed(self) -> bool:
+        return self._closed
+
+    async def title(self) -> str:
+        return self._title
+
+    async def screenshot(self, **kwargs) -> bytes:
+        self.screenshot_calls += 1
+        return b"\xff\xd8\xff\xe0fakejpeg"
+
+    async def evaluate(self, script: str, *args):
+        s = str(script or "")
+        if "video, audio" in s:
+            val = bool(args[0]) if args else True
+            self.muted_calls.append(val)
+            return None
+        if "oe_login_form" in s and "o_user_menu" in s:
+            return self._dom_logged_in
+        if "can_prev_lesson" in s or "LESSON_NAV" in s or "o_wslides_fs_slide_next" in s:
+            if "click(" in s or ".click()" in s:
+                self.next_click_calls += 1
+                return {"clicked": True, "reason": "ok", "label": "Bài tiếp", "direction": "next"}
+            return {
+                "has_prev": True,
+                "can_prev": False,
+                "prev_label": "Bài trước",
+                "has_next": True,
+                "can_next": True,
+                "next_label": "Bài tiếp",
+            }
+        if "ect_countdown" in s and "slide_key" in s:
+            return {"found": False}
+        if "window.history.length" in s:
+            return True
+        return None
+
+
+class _FakeContext:
+    def __init__(self, page: _FakePage, tag: str = "SESS") -> None:
+        self.page = page
+        self.tag = tag
+        self.closed = False
+        self.close_calls = 0
+
+    async def storage_state(self) -> dict:
+        return {"cookies": [{"name": "session_id", "value": self.tag}], "origins": []}
+
+    async def close(self) -> None:
+        self.closed = True
+        self.close_calls += 1
+        self.page._closed = True
+
+
+class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="ecotek_bg_sleep_"))
+        self.mgr = CloudSessionManager(self.tmp_dir)
+
+    async def asyncTearDown(self) -> None:
+        await self.mgr.stop()
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def _attach_fake_session(
+        self,
+        pane: CloudBrowserPane,
+        *,
+        url: str,
+        tag: str,
+        remaining_sec: Optional[float] = None,
+        logged_in: bool = True,
+        dom_logged_in: bool = False,
+    ) -> tuple[_FakeContext, _FakePage]:
+        page = _FakePage(url=url, title=f"Page {tag}", dom_logged_in=dom_logged_in)
+        ctx = _FakeContext(page=page, tag=tag)
+        pane.context = ctx  # type: ignore[assignment]
+        pane.page = page  # type: ignore[assignment]
+        pane.initialized = True
+        pane.background_sleep = False
+        pane.status = "ready"
+        pane.current_url = url
+        pane.last_url = url
+        pane.page_title = page._title
+        pane.login_status = "logged_in" if logged_in else ""
+        if remaining_sec is not None:
+            pane.lesson_timer.update_from_probe(
+                {
+                    "found": True,
+                    "source": "ect_countdown",
+                    "remaining_sec": float(remaining_sec),
+                    "total_sec": float(max(remaining_sec, 300.0)),
+                    "paused": False,
+                    "finished": False,
+                    "slide_key": "/slides/slide/bai-1-101",
+                },
+                now_mono=1000.0,
+            )
+            pane.lesson_nav.update_from_probe(
+                {
+                    "has_prev": True,
+                    "can_prev": False,
+                    "prev_label": "Bài trước",
+                    "has_next": True,
+                    "can_next": True,
+                    "next_label": "Bài tiếp",
+                }
+            )
+        return ctx, page
+
+    async def test_logged_in_pane_auto_sleep_keeps_countdown_and_nav_alive(self) -> None:
+        acc = self.mgr.store.accounts[0]
+        pane = self.mgr._panes[acc.id]
+        ctx, page = self._attach_fake_session(
+            pane,
+            url="https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-101",
+            tag="COOKIE_A",
+            remaining_sec=120.0,
+            logged_in=True,
+        )
+
+        ok, mode = await pane.sleep_tab(mode="auto")
+        self.assertTrue(ok)
+        self.assertEqual(mode, "background")
+        self.assertTrue(pane.initialized)
+        self.assertTrue(pane.background_sleep)
+        self.assertEqual(pane.status, "sleeping")
+        self.assertFalse(ctx.closed)
+        self.assertEqual(ctx.close_calls, 0)
+        self.assertTrue(pane.state_file.exists())
+        self.assertIn("COOKIE_A", pane.state_file.read_text(encoding="utf-8"))
+        self.assertIn(True, page.muted_calls)
+
+        # JPEG frame capture is skipped while sleeping
+        jpg, err = await self.mgr.capture_frame(acc.id)
+        self.assertIsNone(jpg)
+        self.assertEqual(err, "sleeping")
+        self.assertEqual(page.screenshot_calls, 0)
+
+        # Countdown continues decreasing over time while sleeping
+        self.assertEqual(pane.lesson_timer.remaining_seconds(now_mono=1000.0), 120)
+        self.assertEqual(pane.lesson_timer.remaining_seconds(now_mono=1045.0), 75)
+
+        # Batch lesson switch still clicks next and preserves sleeping status
+        sw = await self.mgr.switch_lesson(acc.id, "next", apply_all=True)
+        self.assertTrue(sw["ok"])
+        self.assertTrue(sw["clicked"])
+        self.assertEqual(page.next_click_calls, 1)
+        self.assertEqual(pane.status, "sleeping")
+
+        # build_state exposes sleeping fields
+        st = self.mgr.build_state()
+        self.assertEqual(st["server_info"]["sleeping_tabs"], 1)
+        acc_st = next(a for a in st["accounts"] if a["id"] == acc.id)
+        self.assertTrue(acc_st["initialized"])
+        self.assertTrue(acc_st["sleeping"])
+        self.assertEqual(acc_st["sleep_mode"], "background")
+        self.assertTrue(acc_st["has_lesson_timer"])
+
+        # wake_tab restores ready state & user's mute=False preference without closing context
+        pane.muted = False
+        woke_ok, woke_err = await pane.wake_tab()
+        self.assertTrue(woke_ok)
+        self.assertEqual(woke_err, "")
+        self.assertFalse(pane.background_sleep)
+        self.assertEqual(pane.status, "ready")
+        self.assertFalse(ctx.closed)
+        self.assertEqual(page.muted_calls[-1], False)
+
+        # Cancel background scheduled refresh task cleanly
+        if pane._post_refresh_task and not pane._post_refresh_task.done():
+            pane._post_refresh_task.cancel()
+
+    async def test_unlogged_and_deep_sleep_close_context(self) -> None:
+        acc1, acc2 = self.mgr.store.accounts[0], self.mgr.store.accounts[1]
+        p1, p2 = self.mgr._panes[acc1.id], self.mgr._panes[acc2.id]
+
+        ctx1, _ = self._attach_fake_session(
+            p1,
+            url="https://hoclythuyetlaixe.eco-tek.com.vn/web/login",
+            tag="UNLOGGED",
+            remaining_sec=None,
+            logged_in=False,
+        )
+        ok1, mode1 = await p1.sleep_tab(mode="auto")
+        self.assertTrue(ok1)
+        self.assertEqual(mode1, "deep")
+        self.assertFalse(p1.initialized)
+        self.assertFalse(p1.background_sleep)
+        self.assertEqual(p1.status, "idle")
+        self.assertTrue(ctx1.closed)
+        self.assertTrue(p1.state_file.exists())
+
+        lesson_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-2-202"
+        ctx2, _ = self._attach_fake_session(
+            p2,
+            url=lesson_url,
+            tag="LOGGED_DEEP",
+            remaining_sec=90.0,
+            logged_in=True,
+        )
+        ok2, mode2 = await p2.sleep_tab(mode="deep")
+        self.assertTrue(ok2)
+        self.assertEqual(mode2, "deep")
+        self.assertFalse(p2.initialized)
+        self.assertFalse(p2.background_sleep)
+        self.assertEqual(p2.last_url, lesson_url)
+        self.assertTrue(ctx2.closed)
+        self.assertTrue(p2.state_file.exists())
+
+    async def test_sleep_idle_accounts_mix_and_no_double_count(self) -> None:
+        acc_active, acc_logged, acc_unlogged = (
+            self.mgr.store.accounts[0],
+            self.mgr.store.accounts[1],
+            self.mgr.store.accounts[2],
+        )
+        self.mgr.store.set_active_account(acc_active.id, save=False)
+
+        p_act = self.mgr._panes[acc_active.id]
+        p_log = self.mgr._panes[acc_logged.id]
+        p_unl = self.mgr._panes[acc_unlogged.id]
+
+        ctx_act, _ = self._attach_fake_session(
+            p_act,
+            url="https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/active-1",
+            tag="ACT",
+            remaining_sec=180.0,
+            logged_in=True,
+        )
+        ctx_log, _ = self._attach_fake_session(
+            p_log,
+            url="https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bg-2",
+            tag="LOG",
+            remaining_sec=150.0,
+            logged_in=True,
+        )
+        ctx_unl, _ = self._attach_fake_session(
+            p_unl,
+            url="https://hoclythuyetlaixe.eco-tek.com.vn/web/login",
+            tag="UNL",
+            remaining_sec=None,
+            logged_in=False,
+        )
+
+        res1 = await self.mgr.sleep_idle_accounts(mode="auto")
+        self.assertEqual(res1, {"slept_count": 2, "background_count": 1, "deep_count": 1})
+        self.assertFalse(p_act.background_sleep)
+        self.assertFalse(ctx_act.closed)
+        self.assertTrue(p_log.background_sleep)
+        self.assertTrue(p_log.initialized)
+        self.assertFalse(ctx_log.closed)
+        self.assertEqual(p_log.lesson_timer.remaining_seconds(now_mono=1030.0), 120)
+        self.assertFalse(p_unl.initialized)
+        self.assertTrue(ctx_unl.closed)
+
+        # Repeating sleep_idle does not double-count already sleeping pane
+        res2 = await self.mgr.sleep_idle_accounts(mode="auto")
+        self.assertEqual(res2, {"slept_count": 0, "background_count": 0, "deep_count": 0})
+
+    async def test_select_course_all_concurrent_preserves_sleeping_status(self) -> None:
+        acc1, acc2 = self.mgr.store.accounts[0], self.mgr.store.accounts[1]
+        p1, p2 = self.mgr._panes[acc1.id], self.mgr._panes[acc2.id]
+
+        self._attach_fake_session(
+            p1,
+            url="https://hoclythuyetlaixe.eco-tek.com.vn/slides/all?my=1",
+            tag="C1",
+            remaining_sec=None,
+            logged_in=True,
+        )
+        self._attach_fake_session(
+            p2,
+            url="https://hoclythuyetlaixe.eco-tek.com.vn/slides/all?my=1",
+            tag="C2",
+            remaining_sec=60.0,
+            logged_in=True,
+        )
+        ok_sleep, mode = await p2.sleep_tab(mode="auto")
+        self.assertTrue(ok_sleep)
+        self.assertEqual(mode, "background")
+
+        nav_calls: list[tuple[str, str, str]] = []
+
+        async def _fake_nav_p1(action: str, url: str = "") -> bool:
+            nav_calls.append((acc1.id, action, url))
+            return True
+
+        async def _fake_nav_p2(action: str, url: str = "") -> bool:
+            nav_calls.append((acc2.id, action, url))
+            return True
+
+        p1.navigate = _fake_nav_p1  # type: ignore[method-assign]
+        p2.navigate = _fake_nav_p2  # type: ignore[method-assign]
+
+        target_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/phap-luat-gtdb-1"
+        res = await self.mgr.select_course("all", target_url, "Pháp luật GTĐB", apply_all=True)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["apply_all"])
+        self.assertEqual(res["open_count"], 2)
+        self.assertEqual(res["applied_count"], 2)
+        self.assertEqual(p2.status, "sleeping")
+        self.assertTrue(p2.background_sleep)
+        self.assertEqual(len(nav_calls), 2)
 
 
 if __name__ == "__main__":

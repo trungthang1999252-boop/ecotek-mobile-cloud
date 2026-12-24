@@ -492,10 +492,22 @@ class TestMobileServer(unittest.TestCase):
         with urllib.request.urlopen(f"{self.base}/?token={self.token}", timeout=3) as r:
             html_text = r.read().decode("utf-8")
             self.assertEqual(r.status, 200)
-            self.assertIn("btnCourses", html_text)
-            self.assertIn("coursesModal", html_text)
-            self.assertIn("/api/courses/select", html_text)
-            self.assertIn("/api/courses/refresh", html_text)
+            for marker in (
+                "btnCourses",
+                "coursesModal",
+                "batchActionBar",
+                "btnCoursesAll",
+                "btnLessonPrev",
+                "btnLessonNext",
+                "btnTimerCoursesAll",
+                "btnTimerSwitchAll",
+                "btnCourseScopeAll",
+                "btnCourseScopeSingle",
+                "collectUniqueCourses",
+                "/api/courses/select",
+                "/api/courses/refresh",
+            ):
+                self.assertIn(marker, html_text)
             self.assertNotIn("{{", html_text)
             self.assertNotIn("}}", html_text)
 
@@ -511,13 +523,13 @@ class TestMobileServer(unittest.TestCase):
             self.assertEqual(r.status, 200)
             self.assertTrue(resp["ok"])
 
-        # Select valid course for single account and apply_all=True
-        for apply_all in (False, True):
+        # Select valid course for single account, apply_all=True, and account_id="all"
+        for target_id, apply_all in (("acc1", False), ("acc1", True), ("all", False)):
             sel_req = urllib.request.Request(
                 f"{self.base}/api/courses/select",
                 data=json.dumps(
                     {
-                        "account_id": "acc1",
+                        "account_id": target_id,
                         "url": "/slides/phap-luat-1",
                         "title": "Pháp luật GTĐB",
                         "apply_all": apply_all,
@@ -534,6 +546,16 @@ class TestMobileServer(unittest.TestCase):
                     resp["url"],
                     "https://hoclythuyetlaixe.eco-tek.com.vn/slides/phap-luat-1",
                 )
+        self.assertIn(
+            (
+                "select_course",
+                "all",
+                "https://hoclythuyetlaixe.eco-tek.com.vn/slides/phap-luat-1",
+                "Pháp luật GTĐB",
+                True,
+            ),
+            self.adapter.calls,
+        )
 
         # Unsafe or off-origin URLs -> 400
         for bad_url in ("javascript:alert(1)", "https://evil.example.com/slides/phish"):

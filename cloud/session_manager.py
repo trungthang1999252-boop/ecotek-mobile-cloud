@@ -234,10 +234,12 @@ class CloudBrowserPane:
         self.context: Optional[BrowserContext] = None
         self.page: Optional[Page] = None
         self.initialized: bool = False
-        self.status: str = "idle"  # idle | loading | ready | error
+        self.background_sleep: bool = False
+        self.status: str = "idle"  # idle | loading | ready | sleeping | error
         self.init_error: str = ""
         self.page_title: str = ""
         self.current_url: str = DEFAULT_URL
+        self.last_url: str = ""
         self.login_status: str = ""  # "" | logging_in | logged_in | captcha | error
         self.can_go_back: bool = False
         self.can_go_forward: bool = False
@@ -351,9 +353,10 @@ class CloudBrowserPane:
             pass
 
         try:
+            effective_muted = True if self.background_sleep else self.muted
             await page.evaluate(
                 "(m) => { document.querySelectorAll('video, audio').forEach(el => { el.muted = m; }); }",
-                self.muted,
+                effective_muted,
             )
         except Exception:
             pass
@@ -366,6 +369,54 @@ class CloudBrowserPane:
                     await page.evaluate(build_scroll_restore_js(self.scroll_pin))
         except Exception:
             pass
+
+    def is_logged_in_session(self) -> bool:
+        """Return True if this live pane holds an active logged-in / learning session."""
+        if not self.initialized or self.page is None or self.page.is_closed():
+            return False
+        cur = (self.current_url or "").strip().lower()
+        if "/web/login" in cur:
+            return False
+        if self.lesson_timer.has_lesson:
+            return True
+        if self.login_status == "logged_in":
+            return True
+        if self.course_list.fetched_once and self.course_list.logged_in:
+            return True
+        if (
+            cur
+            and cur != "about:blank"
+            and any(tok in cur for tok in ("/slides/", "/slide/", "/my/", "/profile"))
+        ):
+            return True
+        return False
+
+    async def _detect_logged_in_dom_unlocked(self) -> bool:
+        """Lightweight read-only DOM check for logged-in markers on non-login pages."""
+        page = self.page
+        if not self.initialized or page is None or page.is_closed():
+            return False
+        cur = (self.current_url or page.url or "").strip().lower()
+        if not cur or cur == "about:blank" or "/web/login" in cur:
+            return False
+        try:
+            detected = bool(
+                await page.evaluate(
+                    """() => {
+                        if (document.querySelector('form.oe_login_form, form[action*="/web/login"], input#login[name="login"]')) {
+                            return false;
+                        }
+                        return Boolean(
+                            document.querySelector('a[href*="/web/session/logout"], .o_user_menu, .ect_countdown')
+                        );
+                    }"""
+                )
+            )
+        except Exception:
+            return False
+        if detected and not self.login_status:
+            self.login_status = "logged_in"
+        return detected
 
     async def ensure_initialized(
         self,
@@ -387,8 +438,9 @@ class CloudBrowserPane:
 
             browser = await self._manager.ensure_browser()
             storage_arg = self._safe_storage_state_arg()
-            target_url = initial_url or self._manager.default_url
+            target_url = initial_url or self.last_url or self._manager.default_url
 
+            self.background_sleep = False
             self.status = "loading"
             self.init_error = ""
             try:
@@ -412,13 +464,15 @@ class CloudBrowserPane:
                         new_url = frame.url or self.current_url
                         if new_url != self.current_url:
                             self.current_url = new_url
+                            if new_url.startswith(("http://", "https://")):
+                                self.last_url = new_url
                             self.invalidate_frame_cache()
 
                 def _on_dom_ready() -> None:
                     asyncio.create_task(self._apply_page_enhancements())
 
                 def _on_load() -> None:
-                    self.status = "ready"
+                    self.status = "sleeping" if self.background_sleep else "ready"
                     asyncio.create_task(self._refresh_meta_and_timer())
 
                 page.on("framenavigated", _on_frame_nav)
@@ -431,11 +485,17 @@ class CloudBrowserPane:
                 try:
                     await page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
                     self.current_url = page.url or target_url
+                    if self.current_url.startswith(("http://", "https://")):
+                        self.last_url = self.current_url
                     self.page_title = await page.title()
-                    self.status = "ready"
+                    self.status = "sleeping" if self.background_sleep else "ready"
                 except Exception as nav_exc:
                     self.current_url = page.url or target_url
-                    self.status = "error" if self.current_url == "about:blank" else "ready"
+                    self.status = (
+                        "error"
+                        if self.current_url == "about:blank"
+                        else ("sleeping" if self.background_sleep else "ready")
+                    )
                     self.init_error = str(nav_exc)
                     logger.warning("Initial goto warning for %s: %s", self.profile_name, nav_exc)
 
@@ -460,6 +520,7 @@ class CloudBrowserPane:
         self.context = None
         self.page = None
         self.initialized = False
+        self.background_sleep = False
         self.status = "idle"
         self.invalidate_frame_cache()
         if ctx is not None:
@@ -484,15 +545,68 @@ class CloudBrowserPane:
         except Exception as exc:
             logger.debug("save_storage_state failed for %s: %s", self.profile_name, exc)
 
-    async def sleep_tab(self) -> bool:
+    async def sleep_tab(self, mode: str = "auto") -> tuple[bool, str]:
+        req_mode = (mode or "auto").strip().lower()
+        if req_mode not in ("auto", "background", "deep"):
+            req_mode = "auto"
+
         async with self.lock:
-            if not self.initialized:
-                return True
+            if not self.initialized or self.page is None or self.page.is_closed():
+                self.background_sleep = False
+                self.status = "idle"
+                return (True, "deep")
+
+            if (self.current_url or "").startswith(("http://", "https://")):
+                self.last_url = self.current_url
+
             await self._save_storage_state_unlocked()
+
+            if req_mode == "deep":
+                effective_mode = "deep"
+            elif req_mode == "background":
+                effective_mode = "background"
+            else:
+                is_logged = self.is_logged_in_session() or await self._detect_logged_in_dom_unlocked()
+                effective_mode = "background" if is_logged else "deep"
+
+            if effective_mode == "background":
+                self.background_sleep = True
+                self.status = "sleeping"
+                self.invalidate_frame_cache()
+                try:
+                    await self.page.evaluate(
+                        "() => { document.querySelectorAll('video, audio').forEach(el => { el.muted = true; }); }"
+                    )
+                except Exception:
+                    pass
+                return (True, "background")
+
+            self.background_sleep = False
             await self._close_context_unlocked()
             self.lesson_timer.clear()
             self.lesson_nav.clear()
-            return True
+            return (True, "deep")
+
+    async def wake_tab(self) -> tuple[bool, str]:
+        woke_existing = False
+        async with self.lock:
+            if self.initialized and self.page is not None and not self.page.is_closed():
+                self.background_sleep = False
+                self.status = "ready"
+                self.last_activity_mono = time.monotonic()
+                self.invalidate_frame_cache()
+                try:
+                    await self.page.evaluate(
+                        "(m) => { document.querySelectorAll('video, audio').forEach(el => { el.muted = m; }); }",
+                        self.muted,
+                    )
+                except Exception:
+                    pass
+                woke_existing = True
+        if woke_existing:
+            self._schedule_post_action_refresh(0.05)
+            return (True, "")
+        return await self.ensure_initialized(initial_url=self.last_url or None)
 
     async def logout_tab(self) -> bool:
         async with self.lock:
@@ -518,6 +632,8 @@ class CloudBrowserPane:
             self.course_list.clear()
             self.scroll_pin.clear()
             self.login_status = ""
+            self.background_sleep = False
+            self.last_url = ""
             self.invalidate_frame_cache()
             if self.initialized and self.page is not None and not self.page.is_closed():
                 try:
@@ -542,6 +658,8 @@ class CloudBrowserPane:
             return
         try:
             self.current_url = page.url or self.current_url
+            if (self.current_url or "").startswith(("http://", "https://")):
+                self.last_url = self.current_url
             self.page_title = await page.title()
         except Exception:
             pass
@@ -562,7 +680,8 @@ class CloudBrowserPane:
             self.lesson_nav.update_from_probe(parse_nav_probe_result(raw_nav))
         except Exception:
             pass
-        await self._sync_courses_unlocked(force=False)
+        if not self.background_sleep:
+            await self._sync_courses_unlocked(force=False)
 
     async def _sync_courses_unlocked(self, force: bool = False) -> dict[str, Any]:
         page = self.page
@@ -598,6 +717,8 @@ class CloudBrowserPane:
     async def capture_jpeg(
         self, max_w: int = 0, quality: int = 75
     ) -> tuple[Optional[bytes], Optional[str]]:
+        if self.background_sleep:
+            return (None, "sleeping")
         w = max(200, min(1920, int(max_w))) if max_w and int(max_w) > 0 else 0
         q = max(30, min(90, int(quality or 75)))
         need_resize = bool(w > 0 and w < VIEWPORT_WIDTH)
@@ -613,6 +734,8 @@ class CloudBrowserPane:
                 return (cached[1], None)
 
         async with self.lock:
+            if self.background_sleep:
+                return (None, "sleeping")
             now = time.monotonic()
             if need_resize:
                 rc = self._resized_cache.get((w, q))
@@ -787,8 +910,10 @@ class CloudBrowserPane:
                 else:
                     return False
                 self.current_url = page.url or self.current_url
+                if (self.current_url or "").startswith(("http://", "https://")):
+                    self.last_url = self.current_url
                 self.page_title = await page.title()
-                self.status = "ready"
+                self.status = "sleeping" if self.background_sleep else "ready"
                 self.invalidate_frame_cache()
             except Exception as exc:
                 logger.debug("navigate(%s) failed for %s: %s", act, self.profile_name, exc)
@@ -811,12 +936,13 @@ class CloudBrowserPane:
 
     async def apply_mute(self, muted: bool) -> None:
         self.muted = bool(muted)
+        effective_muted = True if self.background_sleep else self.muted
         async with self.lock:
             if self.initialized and self.page is not None and not self.page.is_closed():
                 try:
                     await self.page.evaluate(
                         "(m) => { document.querySelectorAll('video, audio').forEach(el => { el.muted = m; }); }",
-                        self.muted,
+                        effective_muted,
                     )
                 except Exception:
                     pass
@@ -827,6 +953,9 @@ class CloudBrowserPane:
         if len(digits) != 12:
             self.login_status = "error"
             return "error"
+
+        if self.initialized and self.background_sleep:
+            await self.wake_tab()
 
         self.login_status = "logging_in"
         ok, _ = await self.ensure_initialized(initial_url=self._manager.login_url)
@@ -960,7 +1089,7 @@ class CloudSessionManager:
 
         for pane in list(self._panes.values()):
             try:
-                await pane.sleep_tab()
+                await pane.sleep_tab(mode="deep")
             except Exception:
                 pass
 
@@ -1063,7 +1192,12 @@ class CloudSessionManager:
             if not pool:
                 return (False, "max_tabs_reached")
 
-            pool.sort(key=lambda p: p.last_activity_mono)
+            pool.sort(
+                key=lambda p: (
+                    1 if p.is_logged_in_session() else 0,
+                    p.last_activity_mono,
+                )
+            )
             victim = pool[0]
             logger.info(
                 "Auto-sleeping idle tab %s (%s) to honor max_open_tabs=%d",
@@ -1071,7 +1205,7 @@ class CloudSessionManager:
                 victim.account_id,
                 self.max_open_tabs,
             )
-            await victim.sleep_tab()
+            await victim.sleep_tab(mode="deep")
             return (True, "")
 
     async def _bg_loop(self) -> None:
@@ -1145,6 +1279,13 @@ class CloudSessionManager:
             )
             timer_note = pane.lesson_timer.status_note() if has_timer else ""
             has_saved_session = bool(pane is not None and pane.state_file.exists())
+            is_bg_sleep = bool(pane is not None and is_init and pane.background_sleep)
+            sleep_mode = (
+                "background"
+                if is_bg_sleep
+                else ("deep" if (not is_init and has_saved_session) else "none")
+            )
+            is_logged = bool(pane is not None and pane.is_logged_in_session())
 
             accounts_out.append(
                 {
@@ -1161,6 +1302,9 @@ class CloudSessionManager:
                     "muted": pane.muted if pane is not None else acc.muted,
                     "playing": False,
                     "initialized": is_init,
+                    "sleeping": is_bg_sleep,
+                    "sleep_mode": sleep_mode,
+                    "logged_in": is_logged,
                     "has_saved_session": has_saved_session,
                     "can_go_back": pane.can_go_back if pane is not None else False,
                     "can_go_forward": pane.can_go_forward if pane is not None else False,
@@ -1198,6 +1342,11 @@ class CloudSessionManager:
                 "mode": "cloud",
                 "low_mem": self.low_mem,
                 "open_tabs": self.open_tab_count(),
+                "sleeping_tabs": sum(
+                    1
+                    for p in self._panes.values()
+                    if p.initialized and p.background_sleep
+                ),
                 "max_open_tabs": self.max_open_tabs,
                 "ram_used_mb": ram_used,
                 "ram_limit_mb": ram_limit,
@@ -1208,7 +1357,9 @@ class CloudSessionManager:
     # ------------------------------------------------------------------
     # Account & Browser Control Actions
     # ------------------------------------------------------------------
-    async def activate_account(self, acc_id: str) -> tuple[bool, str]:
+    async def activate_account(
+        self, acc_id: str, wake: bool = True
+    ) -> tuple[bool, str]:
         if self.store.get_account(acc_id) is None:
             return (False, "account_not_found")
         self.store.set_active_account(acc_id, save=True)
@@ -1218,7 +1369,18 @@ class CloudSessionManager:
             pane = self._panes.get(acc_id)
         if pane is None:
             return (False, "account_not_found")
-        return await pane.ensure_initialized()
+        if pane.initialized and pane.background_sleep and not wake:
+            return (True, "")
+        return await pane.wake_tab()
+
+    async def wake_account(self, acc_id: str) -> tuple[bool, str]:
+        pane = self._panes.get(acc_id)
+        if pane is None:
+            self._sync_panes_from_store()
+            pane = self._panes.get(acc_id)
+        if pane is None:
+            return (False, "account_not_found")
+        return await pane.wake_tab()
 
     async def capture_frame(
         self, acc_id: str, max_w: int = 0, quality: int = 75
@@ -1228,6 +1390,8 @@ class CloudSessionManager:
             return (None, "account_not_found")
         if not pane.initialized:
             return (None, "not_initialized")
+        if pane.background_sleep:
+            return (None, "sleeping")
         return await pane.capture_jpeg(max_w=max_w, quality=quality)
 
     async def navigate_account(self, acc_id: str, action: str, url: str = "") -> bool:
@@ -1339,18 +1503,33 @@ class CloudSessionManager:
 
     async def refresh_courses(self, acc_id: str) -> dict[str, Any]:
         target_id = str(acc_id or "").strip()
-        if not target_id or target_id == "all":
-            count = 0
-            for pane in list(self._panes.values()):
-                if pane.initialized:
-                    await pane.refresh_courses()
-                    count += 1
-            return {"ok": True, "refreshed": count}
+        if not target_id or target_id.lower() == "all":
+            open_panes: list[CloudBrowserPane] = []
+            seen_ids: set[str] = set()
+            for acc in self.store.accounts:
+                p = self._panes.get(acc.id)
+                if p is not None and p.initialized:
+                    open_panes.append(p)
+                    seen_ids.add(acc.id)
+            for aid, p in self._panes.items():
+                if aid not in seen_ids and p is not None and p.initialized:
+                    open_panes.append(p)
+            if not open_panes:
+                return {"ok": True, "refreshed": 0, "open_count": 0}
+            raw_results = await asyncio.gather(
+                *(p.refresh_courses() for p in open_panes),
+                return_exceptions=True,
+            )
+            count = sum(
+                1 for res in raw_results if isinstance(res, dict) and res.get("ok")
+            )
+            return {"ok": True, "refreshed": count, "open_count": len(open_panes)}
         pane = self._panes.get(target_id)
         if pane is None:
             return {"ok": False, "error": "account_not_found"}
         res = await pane.refresh_courses()
         res.setdefault("refreshed", 1 if res.get("ok") else 0)
+        res.setdefault("open_count", 1 if pane.initialized else 0)
         return res
 
     async def select_course(
@@ -1359,21 +1538,54 @@ class CloudSessionManager:
         clean = normalize_course_url(url)
         if not clean:
             return {"ok": False, "error": "invalid_course_url"}
-        if apply_all:
-            count = 0
-            for pane in list(self._panes.values()):
-                if not pane.initialized:
-                    continue
+        target_id = str(acc_id or "").strip()
+        want_all = bool(apply_all) or (target_id.lower() == "all")
+        if want_all:
+            open_panes: list[CloudBrowserPane] = []
+            seen_ids: set[str] = set()
+            for acc in self.store.accounts:
+                p = self._panes.get(acc.id)
+                if p is not None and p.initialized:
+                    open_panes.append(p)
+                    seen_ids.add(acc.id)
+            for aid, p in self._panes.items():
+                if aid not in seen_ids and p is not None and p.initialized:
+                    open_panes.append(p)
+            if not open_panes:
+                return {
+                    "ok": True,
+                    "applied_count": 0,
+                    "open_count": 0,
+                    "apply_all": True,
+                    "url": clean,
+                }
+            targets: list[tuple[CloudBrowserPane, str]] = []
+            for pane in open_panes:
                 match = pane.course_list.find_matching_course(clean, title)
-                target = match.url if match is not None else clean
-                if await pane.select_course(target):
-                    count += 1
-            return {"ok": True, "applied_count": count, "url": clean}
-        pane = self._panes.get(acc_id)
+                targets.append((pane, match.url if match is not None else clean))
+            raw_results = await asyncio.gather(
+                *(p.select_course(target) for p, target in targets),
+                return_exceptions=True,
+            )
+            applied_count = sum(1 for r in raw_results if r is True)
+            return {
+                "ok": True,
+                "applied_count": applied_count,
+                "open_count": len(open_panes),
+                "apply_all": True,
+                "url": clean,
+            }
+        pane = self._panes.get(target_id)
         if pane is None:
             return {"ok": False, "error": "account_not_found"}
         ok = await pane.select_course(clean)
-        return {"ok": ok, "applied_count": 1 if ok else 0, "url": clean}
+        return {
+            "ok": ok,
+            "applied_count": 1 if ok else 0,
+            "open_count": 1 if pane.initialized else 0,
+            "apply_all": False,
+            "url": clean,
+        }
 
     async def zoom_account(self, acc_id: str, delta: float) -> bool:
         acc = self.store.get_account(acc_id)
@@ -1491,7 +1703,7 @@ class CloudSessionManager:
     async def delete_account(self, acc_id: str) -> bool:
         pane = self._panes.get(acc_id)
         if pane is not None:
-            await pane.sleep_tab()
+            await pane.sleep_tab(mode="deep")
             try:
                 if pane.state_file.exists():
                     pane.state_file.unlink()
@@ -1504,21 +1716,38 @@ class CloudSessionManager:
     def move_account(self, acc_id: str, delta: int) -> bool:
         return self.store.move_account(acc_id, delta)
 
-    async def sleep_account(self, acc_id: str) -> bool:
+    async def sleep_account(
+        self, acc_id: str, mode: str = "auto"
+    ) -> tuple[bool, str]:
         pane = self._panes.get(acc_id)
         if pane is None:
-            return False
-        return await pane.sleep_tab()
+            return (False, "")
+        return await pane.sleep_tab(mode=mode)
 
-    async def sleep_idle_accounts(self) -> int:
-        count = 0
+    async def sleep_idle_accounts(self, mode: str = "auto") -> dict[str, int]:
+        req_mode = (mode or "auto").strip().lower()
+        if req_mode not in ("auto", "background", "deep"):
+            req_mode = "auto"
+        background_count = 0
+        deep_count = 0
         for acc_id, pane in list(self._panes.items()):
             if acc_id == self.store.active_account_id:
                 continue
-            if pane.initialized:
-                await pane.sleep_tab()
-                count += 1
-        return count
+            if not pane.initialized:
+                continue
+            if req_mode in ("auto", "background") and pane.background_sleep:
+                continue
+            ok, actual = await pane.sleep_tab(mode=req_mode)
+            if ok:
+                if actual == "background":
+                    background_count += 1
+                else:
+                    deep_count += 1
+        return {
+            "slept_count": background_count + deep_count,
+            "background_count": background_count,
+            "deep_count": deep_count,
+        }
 
     async def logout_account(self, acc_id: str) -> bool:
         pane = self._panes.get(acc_id)
@@ -1559,7 +1788,7 @@ class CloudSessionManager:
         for rid in removed_ids:
             pane = self._panes.get(rid)
             if pane is not None:
-                await pane.sleep_tab()
+                await pane.sleep_tab(mode="deep")
                 try:
                     if pane.state_file.exists():
                         pane.state_file.unlink()

@@ -131,7 +131,7 @@ def render_mobile_html(token: str, app_version: str = "dev") -> str:
 
     /* Main area */
     .stage {{
-      position: relative; flex: 1; overflow: hidden; background: #020617;
+      position: relative; flex: 1; min-height: 0; overflow: hidden; background: #020617;
       display: flex; align-items: center; justify-content: center;
     }}
     #singleView {{
@@ -174,25 +174,62 @@ def render_mobile_html(token: str, app_version: str = "dev") -> str:
       background: rgba(15, 23, 42, 0.85); border: 1px solid #475569;
       font-size: 16px; box-shadow: 0 2px 8px rgba(0,0,0,0.45);
     }}
-    .lesson-fab {{
-      position: absolute; left: 10px; bottom: 14px; display: flex; align-items: center; gap: 6px;
-      z-index: 15;
+
+    /* Persistent Thumb-Zone Batch Action Dock */
+    .batch-dock {{
+      background: #0F172A; border-top: 1px solid #1E293B;
+      padding: 6px 8px; display: flex; align-items: stretch; gap: 6px;
+      flex-shrink: 0; z-index: 18;
     }}
-    .lesson-fab button {{
-      height: 38px; padding: 0 12px; border-radius: 19px;
-      background: rgba(15, 23, 42, 0.88); border: 1px solid #475569;
-      color: var(--text); font-size: 13px; font-weight: 700;
-      box-shadow: 0 2px 8px rgba(0,0,0,0.45);
+    .batch-btn {{
+      min-height: 46px; padding: 5px 8px; border-radius: 12px;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px;
+      border: 1px solid #334155; background: #1E293B; color: var(--text);
+      line-height: 1.15; text-align: center;
     }}
-    .lesson-fab button.ready {{
-      background: rgba(2, 132, 199, 0.94); border-color: #38BDF8; color: #fff;
+    .batch-btn .batch-main {{
+      font-size: 13px; font-weight: 700; white-space: nowrap;
+      overflow: hidden; text-overflow: ellipsis; max-width: 100%;
     }}
-    .lesson-fab button.done {{
-      background: rgba(22, 163, 74, 0.96); border-color: #4ADE80; color: #fff;
+    .batch-btn .batch-sub {{
+      font-size: 10.5px; font-weight: 600; opacity: 0.88; white-space: nowrap;
+      overflow: hidden; text-overflow: ellipsis; max-width: 100%;
     }}
-    .lesson-fab button:disabled {{
-      opacity: 0.48; cursor: not-allowed; background: rgba(15, 23, 42, 0.65);
-      border-color: #334155; color: var(--muted);
+    .batch-btn.batch-courses {{
+      flex: 1; background: linear-gradient(135deg, #1E3A8A, #312E81);
+      border-color: #6366F1; color: #fff;
+    }}
+    .batch-btn.batch-courses.is-empty {{
+      background: #1E293B; border-color: #334155; color: #CBD5E1;
+    }}
+    .batch-btn.batch-prev {{
+      flex: 0 0 48px; min-width: 44px; padding: 5px 4px;
+    }}
+    .batch-btn.batch-next {{
+      flex: 1.25;
+    }}
+    .batch-btn.is-locked {{
+      background: #1E293B; border-color: #334155; color: #94A3B8;
+    }}
+    .batch-btn.ready {{
+      background: linear-gradient(135deg, #0284C7, #2563EB);
+      border-color: #38BDF8; color: #fff;
+    }}
+    .batch-btn.done {{
+      background: linear-gradient(135deg, #15803D, #16A34A);
+      border-color: #4ADE80; color: #fff;
+      animation: pulseReady 1.8s ease-in-out infinite;
+    }}
+    @keyframes pulseReady {{
+      0%, 100% {{ box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.35); }}
+      50% {{ box-shadow: 0 0 0 5px rgba(74, 222, 128, 0); }}
+    }}
+    @media (max-width: 360px) {{
+      .batch-dock {{ padding: 5px 6px; gap: 4px; }}
+      .batch-btn {{ padding: 4px 6px; }}
+      .batch-btn .batch-main {{ font-size: 11px; }}
+      .batch-btn .batch-sub {{ font-size: 9.5px; }}
+      .batch-btn.batch-prev {{ flex: 0 0 40px; min-width: 40px; }}
     }}
 
     /* Grid View */
@@ -279,6 +316,9 @@ def render_mobile_html(token: str, app_version: str = "dev") -> str:
     .timer-next-btn.done {{
       background: #16A34A; color: #fff; border-color: #4ADE80;
     }}
+    .timer-next-btn.is-locked {{
+      background: #1E293B; color: #94A3B8; border-color: #334155;
+    }}
     .timer-next-btn:disabled {{
       opacity: 0.45; cursor: not-allowed;
     }}
@@ -343,19 +383,36 @@ def render_mobile_html(token: str, app_version: str = "dev") -> str:
       z-index: 50; align-items: flex-end; justify-content: center;
     }}
     .course-list {{
-      display: flex; flex-direction: column; gap: 6px; max-height: 46vh; overflow-y: auto;
+      display: flex; flex-direction: column; gap: 6px; max-height: 44vh; overflow-y: auto;
+    }}
+    .course-scope-seg {{
+      display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+      background: #020617; padding: 3px; border-radius: 12px; border: 1px solid #1E293B;
+    }}
+    .course-scope-seg button {{
+      height: 36px; font-size: 12.5px; border-radius: 9px; background: transparent; color: var(--muted);
+      padding: 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }}
+    .course-scope-seg button.active {{
+      background: var(--primary); color: #fff;
     }}
     .course-item {{
-      width: 100%; justify-content: space-between; text-align: left; padding: 9px 12px;
+      width: 100%; min-height: 48px; justify-content: space-between; text-align: left; padding: 10px 12px;
       border-radius: 10px; background: #020617; border: 1px solid #1E293B;
       color: var(--text); font-size: 13px; gap: 8px;
     }}
     .course-item.current {{
       border-color: var(--ok); background: rgba(21, 128, 61, 0.28); color: #DCFCE7;
     }}
+    .course-main {{
+      flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; text-align: left;
+    }}
     .course-title {{
-      flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-      text-align: left;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+      overflow: hidden; line-height: 1.3; text-align: left;
+    }}
+    .course-sub {{
+      font-size: 11px; color: var(--muted); font-weight: 500;
     }}
     .course-pct {{
       flex-shrink: 0; font-size: 11.5px; color: #93C5FD; font-family: ui-monospace, monospace;
@@ -428,10 +485,6 @@ def render_mobile_html(token: str, app_version: str = "dev") -> str:
         <div id="phText">Đang tải màn hình từ máy tính...</div>
         <div style="font-size:12px;">Chạm trực tiếp vào màn hình để bấm. Vuốt dọc hoặc dùng nút ▲/▼ để cuộn.</div>
       </div>
-      <div class="lesson-fab">
-        <button id="btnLessonPrev" type="button" title="Bài trước trên web" disabled>⏮</button>
-        <button id="btnLessonNext" type="button" title="Bài tiếp theo trên web" disabled>Bài tiếp ⏭</button>
-      </div>
       <div class="scroll-fab">
         <button id="btnScrollUp" type="button" aria-label="Cuộn lên">▲</button>
         <button id="btnScrollDown" type="button" aria-label="Cuộn xuống">▼</button>
@@ -459,11 +512,27 @@ def render_mobile_html(token: str, app_version: str = "dev") -> str:
           <button id="btnAutoSort" type="button" style="flex:1;height:34px;font-size:12.5px;">↕ Đang xếp: 00:00 lên đầu • Ít → Nhiều</button>
         </div>
         <div class="row">
-          <button id="btnTimerSwitchAll" type="button" class="timer-next-btn" style="flex:1;height:36px;font-size:13px;" disabled>⏭ Chuyển bài tất cả</button>
+          <button id="btnTimerCoursesAll" type="button" style="flex:1;height:38px;font-size:13px;background:linear-gradient(135deg,#1E3A8A,#312E81);border:1px solid #6366F1;color:#fff;">📚 Môn tất cả</button>
+          <button id="btnTimerSwitchAll" type="button" class="timer-next-btn is-locked" style="flex:1.25;height:38px;font-size:13px;">⏭ Chuyển bài tất cả</button>
         </div>
       </div>
       <div id="timerList" class="timer-list"></div>
     </div>
+  </div>
+
+  <div id="batchActionBar" class="batch-dock">
+    <button id="btnCoursesAll" class="batch-btn batch-courses is-empty" type="button" title="Mở môn học cho tất cả các tab">
+      <span class="batch-main">📚 Mở môn tất cả</span>
+      <span id="coursesAllSub" class="batch-sub">Đang tải...</span>
+    </button>
+    <button id="btnLessonPrev" class="batch-btn batch-prev is-locked" type="button" title="Chuyển bài trước cho tất cả các tab">
+      <span class="batch-main">⏮</span>
+      <span id="lessonPrevSub" class="batch-sub">Trước</span>
+    </button>
+    <button id="btnLessonNext" class="batch-btn batch-next is-locked" type="button" title="Chuyển bài tiếp theo cho tất cả các tab">
+      <span id="lessonNextMain" class="batch-main">⏭ Chuyển bài tất cả</span>
+      <span id="lessonNextSub" class="batch-sub">Chưa mở tab nào</span>
+    </button>
   </div>
 
   <div id="kbdBar">
@@ -527,14 +596,19 @@ def render_mobile_html(token: str, app_version: str = "dev") -> str:
         <h3 id="coursesModalTitle">📚 Chọn môn học</h3>
         <button id="btnCloseCourses" type="button" style="width:32px;height:32px;">✕</button>
       </div>
+      <div class="course-scope-seg">
+        <button id="btnCourseScopeAll" type="button" class="active">🌐 Tất cả tab</button>
+        <button id="btnCourseScopeSingle" type="button">👤 Chỉ tab này</button>
+      </div>
+      <input id="chkCoursesApplyAll" type="checkbox" style="display:none;" />
+      <div id="coursesScopeHint" style="font-size:11.5px;color:var(--muted);"></div>
+      <div id="coursesQuickOpenWrap" style="display:none;">
+        <button id="btnCoursesPreloadAll" type="button" style="width:100%;height:40px;background:#059669;color:#fff;">⚡ Mở sẵn tất cả tài khoản ngay</button>
+      </div>
       <div id="courseListBox" class="course-list"></div>
-      <label class="row" style="font-size:12.5px;color:#CBD5E1;cursor:pointer;">
-        <input id="chkCoursesApplyAll" type="checkbox" style="width:16px;height:16px;padding:0;" />
-        Áp dụng cho tất cả tài khoản đã mở
-      </label>
       <div class="row">
-        <button id="btnCoursesOpenPage" type="button" style="flex:1;height:36px;">📋 Trang danh sách môn</button>
-        <button id="btnCoursesRefresh" type="button" style="flex:1;height:36px;background:var(--primary);color:#fff;">↻ Tải lại danh sách</button>
+        <button id="btnCoursesOpenPage" type="button" style="flex:1;height:38px;">📋 Trang danh sách môn</button>
+        <button id="btnCoursesRefresh" type="button" style="flex:1;height:38px;background:var(--primary);color:#fff;">↻ Tải lại môn</button>
       </div>
     </div>
   </div>
@@ -547,6 +621,8 @@ def render_mobile_html(token: str, app_version: str = "dev") -> str:
       const CLIENT_VERSION = "{js_version}";
       const COURSES_URL = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/all?my=1";
       let courseTargetAccId = "";
+      let coursesApplyAll = false;
+      let lessonSwitchBusy = false;
       let state = {{ accounts: [], active_account_id: "", layout_mode: "1x1", reminder_minutes: 5, auto_sort_by_timer: true, ui_version: CLIENT_VERSION }};
       let stateFetchedAt = Date.now();
       let viewMode = "single"; // single | grid | timer
@@ -572,9 +648,16 @@ def render_mobile_html(token: str, app_version: str = "dev") -> str:
       const elDot = document.getElementById("activeDot");
       const elMute = document.getElementById("btnMute");
       const elFit = document.getElementById("btnFit");
+      const elBtnCoursesAll = document.getElementById("btnCoursesAll");
+      const elCoursesAllSub = document.getElementById("coursesAllSub");
       const elBtnLessonPrev = document.getElementById("btnLessonPrev");
+      const elLessonPrevSub = document.getElementById("lessonPrevSub");
       const elBtnLessonNext = document.getElementById("btnLessonNext");
+      const elLessonNextMain = document.getElementById("lessonNextMain");
+      const elLessonNextSub = document.getElementById("lessonNextSub");
+      const elBtnTimerCoursesAll = document.getElementById("btnTimerCoursesAll");
       const elBtnTimerSwitchAll = document.getElementById("btnTimerSwitchAll");
+      const elBatchActionBar = document.getElementById("batchActionBar");
       const elSingle = document.getElementById("singleView");
       const elGrid = document.getElementById("gridView");
       const elTimerView = document.getElementById("timerView");
@@ -588,6 +671,10 @@ def render_mobile_html(token: str, app_version: str = "dev") -> str:
       const elMenu = document.getElementById("menuModal");
       const elCoursesModal = document.getElementById("coursesModal");
       const elCoursesModalTitle = document.getElementById("coursesModalTitle");
+      const elBtnCourseScopeAll = document.getElementById("btnCourseScopeAll");
+      const elBtnCourseScopeSingle = document.getElementById("btnCourseScopeSingle");
+      const elCoursesScopeHint = document.getElementById("coursesScopeHint");
+      const elCoursesQuickOpenWrap = document.getElementById("coursesQuickOpenWrap");
       const elCourseListBox = document.getElementById("courseListBox");
       const elChkCoursesAll = document.getElementById("chkCoursesApplyAll");
       const elBtnMenu = document.getElementById("btnMenu");
@@ -720,63 +807,108 @@ def render_mobile_html(token: str, app_version: str = "dev") -> str:
         const canNext = readyNext > 0;
         const fin = doneReadyNext > 0;
 
-        elBtnLessonPrev.disabled = !canPrev;
+        if (elBtnCoursesAll && elCoursesAllSub) {{
+          elBtnCoursesAll.classList.toggle("is-empty", openCount === 0);
+          const uniqueCrs = collectUniqueCourses(acc);
+          if (openCount === 0) {{
+            elCoursesAllSub.textContent = "Chưa mở tab nào";
+          }} else if (uniqueCrs.length > 0) {{
+            elCoursesAllSub.textContent = openCount + " tab • " + uniqueCrs.length + " môn";
+          }} else {{
+            elCoursesAllSub.textContent = openCount + " tab đang mở";
+          }}
+        }}
+
         elBtnLessonPrev.classList.toggle("ready", canPrev);
+        elBtnLessonPrev.classList.toggle("is-locked", !canPrev);
+        elBtnLessonPrev.setAttribute("aria-disabled", canPrev ? "false" : "true");
+        if (elLessonPrevSub) {{
+          elLessonPrevSub.textContent = canPrev ? (readyPrev + "/" + openCount) : "Trước";
+        }}
         elBtnLessonPrev.title = canPrev
           ? ("Chuyển bài trước cho TẤT CẢ TK đang mở (" + readyPrev + "/" + openCount + " sẵn sàng)")
-          : "Bài trước trên web (không khả dụng)";
+          : "Chuyển bài trước cho tất cả các tab";
 
-        elBtnLessonNext.disabled = !canNext;
         elBtnLessonNext.classList.toggle("done", canNext && fin);
         elBtnLessonNext.classList.toggle("ready", canNext && !fin);
-        elBtnLessonNext.textContent = (openCount > 1 && canNext)
-          ? ("Bài tiếp (" + readyNext + ") ⏭")
-          : "Bài tiếp ⏭";
+        elBtnLessonNext.classList.toggle("is-locked", !canNext);
+        elBtnLessonNext.setAttribute("aria-disabled", canNext ? "false" : "true");
+        if (elLessonNextMain) {{
+          elLessonNextMain.textContent = lessonSwitchBusy ? "⏳ Đang chuyển..." : "⏭ Chuyển bài tất cả";
+        }}
+        if (elLessonNextSub) {{
+          if (openCount === 0) {{
+            elLessonNextSub.textContent = "Chưa mở tab nào";
+          }} else if (canNext && fin) {{
+            elLessonNextSub.textContent = readyNext + "/" + openCount + " sẵn sàng ✓";
+          }} else if (canNext) {{
+            elLessonNextSub.textContent = readyNext + "/" + openCount + " tab sẵn sàng";
+          }} else if (hasAnyNext) {{
+            elLessonNextSub.textContent = "0/" + openCount + " • Đang đếm giờ";
+          }} else {{
+            elLessonNextSub.textContent = openCount + " tab • Chưa vào bài";
+          }}
+        }}
         elBtnLessonNext.title = canNext
           ? ("Chuyển bài tiếp cho TẤT CẢ TK đang mở (" + readyNext + "/" + openCount + " sẵn sàng)")
-          : (hasAnyNext ? "Nút chuyển bài trên các TK đang khóa (chờ hết giờ)" : "Chưa phát hiện nút chuyển bài");
+          : (hasAnyNext ? "Các tab đang đếm giờ (bấm để kiểm tra lại)" : "Chuyển bài tiếp cho tất cả các tab");
 
         if (elBtnTimerSwitchAll) {{
-          elBtnTimerSwitchAll.disabled = !canNext;
           elBtnTimerSwitchAll.classList.toggle("done", canNext && fin);
           elBtnTimerSwitchAll.classList.toggle("ready", canNext && !fin);
+          elBtnTimerSwitchAll.classList.toggle("is-locked", !canNext);
+          elBtnTimerSwitchAll.setAttribute("aria-disabled", canNext ? "false" : "true");
           elBtnTimerSwitchAll.textContent = canNext
-            ? ("⏭ Chuyển hết (" + readyNext + "/" + openCount + ")")
-            : "⏭ Chuyển bài tất cả";
+            ? ("⏭ Chuyển bài tất cả (" + readyNext + "/" + openCount + ")")
+            : ("⏭ Chuyển bài tất cả" + (openCount > 0 ? " (0/" + openCount + ")" : ""));
         }}
       }}
 
       async function triggerLessonSwitch(accId, direction, applyAll = true) {{
         const sendAll = !!applyAll || !accId || accId === "all";
         if (!sendAll && !accId) return;
+        const openCount = Array.isArray(state.accounts) ? state.accounts.filter(a => a.initialized).length : 0;
+        if (sendAll && openCount === 0) {{
+          showToast("Chưa có tab nào đang mở — bấm ⚡ Mở tất cả");
+          return;
+        }}
+        if (lessonSwitchBusy) return;
+        lessonSwitchBusy = true;
+        syncLessonNavButtons(activeAccount());
         markActive(1500);
-        const res = await apiPost("/api/lesson_switch", {{
-          account_id: sendAll ? "all" : accId,
-          direction,
-          apply_all: sendAll
-        }});
-        if (!res) return;
-        if (res.clicked) {{
-          if (res.apply_all) {{
-            const cnt = Number(res.switched_count || 0);
-            const tot = Number(res.open_count || cnt);
-            showToast((direction === "prev" ? "Đã chuyển bài trước cho " : "Đã chuyển bài tiếp cho ") + cnt + "/" + tot + " TK đang mở");
+        try {{
+          const res = await apiPost("/api/lesson_switch", {{
+            account_id: sendAll ? "all" : accId,
+            direction,
+            apply_all: sendAll
+          }});
+          if (!res) return;
+          if (res.clicked) {{
+            if (res.apply_all) {{
+              const cnt = Number(res.switched_count || 0);
+              const tot = Number(res.open_count || cnt);
+              showToast((direction === "prev" ? "✅ Đã chuyển bài trước cho " : "✅ Đã chuyển bài tiếp cho ") + cnt + "/" + tot + " tab đang mở");
+            }} else {{
+              showToast(direction === "prev" ? "✅ Đã chuyển về bài trước" : "✅ Đã chuyển bài tiếp theo");
+            }}
+            requestImmediateRefresh();
+            setTimeout(loadState, 350);
           }} else {{
-            showToast(direction === "prev" ? "Đã bấm chuyển về bài trước" : "Đã bấm chuyển bài tiếp theo");
+            const tot = Number(res.open_count || openCount);
+            const reasonMap = {{
+              no_open_accounts: "Chưa có tab nào đang mở — bấm ⚡ Mở tất cả",
+              disabled: res.apply_all ? ("⏳ Chưa tab nào hết giờ (0/" + tot + " tab mở khóa nút chuyển bài)") : "Nút chuyển bài đang khóa (chờ hết giờ)",
+              not_found: res.apply_all ? "Chưa phát hiện nút chuyển bài trên các tab đang mở" : "Không tìm thấy nút chuyển bài trên trang",
+              hidden: "Nút chuyển bài đang ẩn trên trang",
+              not_initialized: "Tài khoản chưa mở trình duyệt",
+              busy: "Đang xử lý thao tác chuyển bài"
+            }};
+            showToast(reasonMap[res.reason] || ("Chưa chuyển được bài (" + (res.reason || "lỗi") + ")"));
+            setTimeout(loadState, 250);
           }}
-          requestImmediateRefresh();
-          setTimeout(loadState, 350);
-        }} else {{
-          const reasonMap = {{
-            no_open_accounts: "Chưa có tài khoản nào đang mở",
-            disabled: res.apply_all ? "Tất cả tài khoản đang mở đều đang khóa nút chuyển bài (chờ hết giờ)" : "Nút chuyển bài đang khóa (chờ hết giờ)",
-            not_found: res.apply_all ? "Không tìm thấy nút chuyển bài trên các trang đang mở" : "Không tìm thấy nút chuyển bài trên trang",
-            hidden: "Nút chuyển bài đang ẩn trên trang",
-            not_initialized: "Tài khoản chưa mở trình duyệt",
-            busy: "Đang xử lý thao tác chuyển bài"
-          }};
-          showToast(reasonMap[res.reason] || ("Chưa chuyển được bài (" + (res.reason || "lỗi") + ")"));
-          setTimeout(loadState, 250);
+        }} finally {{
+          lessonSwitchBusy = false;
+          syncLessonNavButtons(activeAccount());
         }}
       }}
 
@@ -792,10 +924,102 @@ def render_mobile_html(token: str, app_version: str = "dev") -> str:
         }}
       }}
 
+      function collectUniqueCourses(preferAcc) {{
+        const list = [];
+        const byPath = new Map();
+        const ordered = [];
+        if (preferAcc) ordered.push(preferAcc);
+        for (const a of (state.accounts || [])) {{
+          if (!preferAcc || a.id !== preferAcc.id) ordered.push(a);
+        }}
+        for (const a of ordered) {{
+          for (const c of (Array.isArray(a.courses) ? a.courses : [])) {{
+            const p = canonicalCoursePath(c.url);
+            if (!p || byPath.has(p)) continue;
+            const entry = Object.assign({{}}, c, {{ activeCount: 0 }});
+            byPath.set(p, entry);
+            list.push(entry);
+          }}
+        }}
+        for (const a of (state.accounts || [])) {{
+          if (!a.initialized) continue;
+          const curP = canonicalCoursePath(a.current_course_url);
+          if (curP && byPath.has(curP)) {{
+            byPath.get(curP).activeCount += 1;
+          }}
+        }}
+        return list;
+      }}
+
+      function setCoursesScope(applyAll) {{
+        coursesApplyAll = !!applyAll;
+        if (elChkCoursesAll) elChkCoursesAll.checked = coursesApplyAll;
+        renderCoursesModal();
+      }}
+
       function renderCoursesModal() {{
         const acc = accountById(courseTargetAccId) || activeAccount();
-        elCoursesModalTitle.textContent = acc ? ("📚 Môn học — #" + acc.index + " " + acc.name) : "📚 Chọn môn học";
+        const openAccs = Array.isArray(state.accounts) ? state.accounts.filter(a => a.initialized) : [];
+        const openCount = openAccs.length;
+
+        if (elBtnCourseScopeAll && elBtnCourseScopeSingle) {{
+          elBtnCourseScopeAll.classList.toggle("active", coursesApplyAll);
+          elBtnCourseScopeSingle.classList.toggle("active", !coursesApplyAll);
+          elBtnCourseScopeAll.textContent = "🌐 Tất cả tab (" + openCount + ")";
+          elBtnCourseScopeSingle.textContent = acc ? ("👤 Chỉ #" + acc.index + " " + acc.name) : "👤 Chỉ tab này";
+        }}
+        elCoursesModalTitle.textContent = coursesApplyAll
+          ? ("📚 Mở môn cho TẤT CẢ (" + openCount + " tab)")
+          : (acc ? ("📚 Môn học — #" + acc.index + " " + acc.name) : "📚 Chọn môn học");
+        if (elCoursesScopeHint) {{
+          elCoursesScopeHint.textContent = coursesApplyAll
+            ? (openCount > 0
+              ? ("Chạm 1 môn bên dưới để mở đồng loạt cho " + openCount + " tab đang mở.")
+              : "Chưa có tab nào đang mở — bấm nút xanh bên dưới để mở tất cả tab trước.")
+            : "Chỉ mở môn cho tài khoản đang chọn (chuyển sang tab «Tất cả tab» để mở đồng loạt).";
+        }}
+        if (elCoursesQuickOpenWrap) {{
+          elCoursesQuickOpenWrap.style.display = (coursesApplyAll && openCount === 0) ? "block" : "none";
+        }}
+
         elCourseListBox.innerHTML = "";
+        if (coursesApplyAll) {{
+          if (openCount === 0) {{
+            elCourseListBox.innerHTML = `<div class="guide">Chưa có tab nào đang mở để nhận môn học. Hãy bấm <b>⚡ Mở sẵn tất cả tài khoản ngay</b> ở trên.</div>`;
+            return;
+          }}
+          const courses = collectUniqueCourses(acc);
+          if (!courses.length) {{
+            const anyLoading = openAccs.some(a => a.courses_loading);
+            const allLoggedOut = openAccs.every(a => a.courses_logged_in === false);
+            const msg = allLoggedOut
+              ? "🔒 Các tab đang mở chưa đăng nhập EcoTek."
+              : (anyLoading
+                ? "⏳ Đang tải danh sách môn học từ các tab..."
+                : "Chưa tải được danh sách môn — bấm «↻ Tải lại môn» hoặc «📋 Trang danh sách môn».");
+            elCourseListBox.innerHTML = `<div class="guide">${{msg}}</div>`;
+            return;
+          }}
+          for (const c of courses) {{
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "course-item" + (c.activeCount === openCount && openCount > 0 ? " current" : "");
+            const subTxt = c.activeCount > 0
+              ? ("Đang mở: " + c.activeCount + "/" + openCount + " tab")
+              : ("Áp dụng cho " + openCount + " tab đang mở");
+            btn.innerHTML = `
+              <div class="course-main">
+                <span class="course-title">${{escapeHtml(c.title)}}</span>
+                <span class="course-sub">${{escapeHtml(subTxt)}}</span>
+              </div>
+              <span class="course-pct">Mở hết →</span>
+            `;
+            btn.onclick = () => selectCourse("all", c.url, c.title, true);
+            elCourseListBox.appendChild(btn);
+          }}
+          return;
+        }}
+
         if (!acc) {{
           elCourseListBox.innerHTML = `<div class="guide">Chưa có tài khoản nào.</div>`;
           return;
@@ -808,7 +1032,7 @@ def render_mobile_html(token: str, app_version: str = "dev") -> str:
         if (!courses.length) {{
           const msg = acc.courses_loading
             ? "⏳ Đang tải danh sách môn học từ EcoTek..."
-            : "Chưa tải được danh sách môn — bấm '↻ Tải lại danh sách' hoặc '📋 Trang danh sách môn'.";
+            : "Chưa tải được danh sách môn — bấm «↻ Tải lại môn» hoặc «📋 Trang danh sách môn».";
           elCourseListBox.innerHTML = `<div class="guide">${{msg}}</div>`;
           return;
         }}
@@ -822,35 +1046,62 @@ def render_mobile_html(token: str, app_version: str = "dev") -> str:
             ? (c.progress_pct != null ? `${{c.progress_pct}}% ✓` : "✓")
             : (c.progress_pct != null ? `${{c.progress_pct}}%` : "");
           btn.innerHTML = `
-            <span class="course-title">${{isCur ? "✓ " : ""}}${{escapeHtml(c.title)}}</span>
+            <div class="course-main">
+              <span class="course-title">${{isCur ? "✓ " : ""}}${{escapeHtml(c.title)}}</span>
+            </div>
             ${{pctStr ? `<span class="course-pct">${{pctStr}}</span>` : ""}}
           `;
-          btn.onclick = () => selectCourse(acc.id, c.url, c.title, !!elChkCoursesAll.checked);
+          btn.onclick = () => selectCourse(acc.id, c.url, c.title, false);
           elCourseListBox.appendChild(btn);
         }}
       }}
 
-      async function openCoursesModal(accId) {{
+      async function openCoursesModal(accId, defaultAll = false) {{
         const target = accId ? accountById(accId) : activeAccount();
         courseTargetAccId = target ? target.id : "";
+        coursesApplyAll = !!defaultAll;
+        if (elChkCoursesAll) elChkCoursesAll.checked = coursesApplyAll;
         renderCoursesModal();
         elCoursesModal.style.display = "flex";
-        if (target && target.initialized && (!Array.isArray(target.courses) || !target.courses.length)) {{
+        if (coursesApplyAll) {{
+          const openAccs = Array.isArray(state.accounts) ? state.accounts.filter(a => a.initialized) : [];
+          if (openAccs.length > 0 && !collectUniqueCourses(target).length) {{
+            await apiPost("/api/courses/refresh", {{ account_id: "all" }});
+            setTimeout(loadState, 600);
+          }}
+        }} else if (target && target.initialized && (!Array.isArray(target.courses) || !target.courses.length)) {{
           await apiPost("/api/courses/refresh", {{ account_id: target.id }});
           setTimeout(loadState, 600);
         }}
       }}
 
       async function selectCourse(accId, url, title, applyAll) {{
+        const sendAll = !!applyAll || accId === "all";
+        const openCount = Array.isArray(state.accounts) ? state.accounts.filter(a => a.initialized).length : 0;
+        if (sendAll && openCount === 0) {{
+          showToast("Chưa có tab nào đang mở — hãy bấm ⚡ Mở tất cả");
+          return;
+        }}
         elCoursesModal.style.display = "none";
+        if (sendAll) {{
+          showToast("⏳ Đang mở «" + (title || "môn học") + "» cho " + openCount + " tab...");
+        }}
         const res = await apiPost("/api/courses/select", {{
-          account_id: accId,
+          account_id: sendAll ? "all" : accId,
           url,
           title: title || "",
-          apply_all: !!applyAll
+          apply_all: sendAll
         }});
         if (res && res.ok) {{
-          showToast(applyAll ? "Đã mở môn cho các tài khoản đã mở" : ("Đang mở: " + (title || "môn học")));
+          if (sendAll) {{
+            const cnt = Number(res.applied_count || 0);
+            const tot = Number(res.open_count || openCount || cnt);
+            showToast(cnt > 0
+              ? ("✅ Đã mở «" + (title || "môn học") + "» cho " + cnt + "/" + tot + " tab")
+              : "Chưa có tab nào mở được môn học này");
+          }} else {{
+            showToast("✅ Đang mở: " + (title || "môn học"));
+          }}
           requestImmediateRefresh();
           setTimeout(loadState, 350);
         }}
@@ -1033,11 +1284,11 @@ def render_mobile_html(token: str, app_version: str = "dev") -> str:
           }};
           card.querySelector(".timer-courses-btn").onclick = (ev) => {{
             ev.stopPropagation();
-            openCoursesModal(a.id);
+            openCoursesModal(a.id, false);
           }};
           card.querySelector(".timer-next-btn").onclick = async (ev) => {{
             ev.stopPropagation();
-            await triggerLessonSwitch("all", "next", true);
+            await triggerLessonSwitch(a.id, "next", false);
           }};
           card.querySelector(".timer-reset-btn").onclick = async (ev) => {{
             ev.stopPropagation();
@@ -1327,16 +1578,35 @@ def render_mobile_html(token: str, app_version: str = "dev") -> str:
       document.getElementById("btnFwd").onclick = () => {{ const a = activeAccount(); if (a) apiPost("/api/navigate", {{ account_id: a.id, action: "forward" }}); }};
       document.getElementById("btnReload").onclick = () => {{ const a = activeAccount(); if (a) apiPost("/api/navigate", {{ account_id: a.id, action: "reload" }}); }};
       document.getElementById("btnHome").onclick = () => {{ const a = activeAccount(); if (a) apiPost("/api/navigate", {{ account_id: a.id, action: "home" }}); }};
-      document.getElementById("btnCourses").onclick = () => openCoursesModal("");
+      document.getElementById("btnCourses").onclick = () => openCoursesModal("", false);
+      if (elBtnCoursesAll) elBtnCoursesAll.onclick = () => openCoursesModal("", true);
+      if (elBtnTimerCoursesAll) elBtnTimerCoursesAll.onclick = () => openCoursesModal("", true);
+      if (elBtnCourseScopeAll) elBtnCourseScopeAll.onclick = () => setCoursesScope(true);
+      if (elBtnCourseScopeSingle) elBtnCourseScopeSingle.onclick = () => setCoursesScope(false);
+      const elBtnCoursesPreloadAll = document.getElementById("btnCoursesPreloadAll");
+      if (elBtnCoursesPreloadAll) {{
+        elBtnCoursesPreloadAll.onclick = async () => {{
+          await apiPost("/api/preload_all", {{}});
+          showToast("⏳ Đang mở tất cả tài khoản trên PC...");
+          setTimeout(async () => {{
+            await apiPost("/api/courses/refresh", {{ account_id: "all" }});
+            await loadState();
+          }}, 1200);
+        }};
+      }}
       document.getElementById("btnCloseCourses").onclick = () => {{ elCoursesModal.style.display = "none"; }};
       elCoursesModal.addEventListener("click", e => {{ if (e.target === elCoursesModal) elCoursesModal.style.display = "none"; }});
       document.getElementById("btnCoursesOpenPage").onclick = async () => {{
         const acc = accountById(courseTargetAccId) || activeAccount();
-        if (acc) await selectCourse(acc.id, COURSES_URL, "Danh sách môn học", !!elChkCoursesAll.checked);
+        if (coursesApplyAll) {{
+          await selectCourse("all", COURSES_URL, "Danh sách môn học", true);
+        }} else if (acc) {{
+          await selectCourse(acc.id, COURSES_URL, "Danh sách môn học", false);
+        }}
       }};
       document.getElementById("btnCoursesRefresh").onclick = async () => {{
         const acc = accountById(courseTargetAccId) || activeAccount();
-        await apiPost("/api/courses/refresh", {{ account_id: acc ? acc.id : "all" }});
+        await apiPost("/api/courses/refresh", {{ account_id: (coursesApplyAll || !acc) ? "all" : acc.id }});
         showToast("Đang tải lại danh sách môn học...");
         setTimeout(loadState, 600);
       }};
@@ -1407,6 +1677,7 @@ def render_mobile_html(token: str, app_version: str = "dev") -> str:
       document.getElementById("btnKbd").onclick = () => {{
         kbdOpen = !kbdOpen;
         elKbdBar.style.display = kbdOpen ? "flex" : "none";
+        if (elBatchActionBar) elBatchActionBar.style.display = kbdOpen ? "none" : "flex";
         if (kbdOpen) elKbdInput.focus();
       }};
       document.getElementById("kbdSend").onclick = () => {{
