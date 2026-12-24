@@ -2920,6 +2920,8 @@ class CloudSessionManager:
                     "timer_note": timer_note,
                     "rotation_state": rot_state,
                     "queue_pos": q_pos,
+                    "completed_lessons_count": len(pane.completed_lesson_paths) if pane is not None else 0,
+                    "completed_courses_count": len(pane.completed_course_paths) if pane is not None else 0,
                     **(
                         pane.lesson_nav.to_dict()
                         if is_init and pane is not None

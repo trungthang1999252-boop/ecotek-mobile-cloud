@@ -1649,8 +1649,11 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         for (const a of state.accounts) {
           const pill = elPills.querySelector(`[data-pid="${a.id}"]`);
           if (!pill) continue;
-          const timeSuffix = (a.initialized && a.has_lesson_timer) ? ` (${formatMmSs(a)})` : "";
-          const sleepPrefix = a.sleeping ? "💤 " : "";
+          const doneRound = a.rotation_state === "completed" && !a.initialized;
+          const timeSuffix = (a.initialized && a.has_lesson_timer)
+            ? ` (${formatMmSs(a)})`
+            : (doneRound ? " (Xong lượt)" : "");
+          const sleepPrefix = a.sleeping ? "💤 " : (doneRound ? "✅ " : "");
           const nextHtml = `<span class="dot ${a.status || 'idle'}"></span>${sleepPrefix}#${a.index} ${escapeHtml(a.name)}${timeSuffix}`;
           if (pill._lastHtml !== nextHtml) {
             pill.innerHTML = nextHtml;
@@ -1661,8 +1664,14 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           for (const a of state.accounts) {
             const card = elGrid.querySelector(`[data-id="${a.id}"]`);
             if (!card) continue;
+            const doneRound = a.rotation_state === "completed" && !a.initialized;
             const elEl = card.querySelector(".elapsed");
-            if (elEl) elEl.textContent = (a.initialized && a.has_lesson_timer) ? formatMmSs(a) : "--:--";
+            if (elEl) {
+              elEl.textContent = (a.initialized && a.has_lesson_timer)
+                ? formatMmSs(a)
+                : (doneRound ? "✅ Xong" : "--:--");
+              elEl.style.color = doneRound ? "#4ADE80" : "";
+            }
             const sleepClk = card.querySelector(".grid-sleep-clock");
             if (sleepClk) {
               sleepClk.textContent = a.has_lesson_timer ? formatMmSs(a) : "Đã đăng nhập";
@@ -1676,14 +1685,19 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             const card = elTimerList.querySelector(`[data-tid="${a.id}"]`);
             if (!card) continue;
             const fin = isTimerFinished(a);
+            const doneRound = a.rotation_state === "completed" && !a.initialized;
             const paused = !!a.timer_paused && !fin;
             const attn = !fin && !paused && isNeedsAttn(a);
-            card.classList.toggle("done", fin);
+            card.classList.toggle("done", fin || doneRound);
             card.classList.toggle("paused", paused);
             card.classList.toggle("attn", attn);
-            card.classList.toggle("idle", !a.initialized || !a.has_lesson_timer);
-            card.querySelector(".timer-mmss").textContent = formatMmSs(a);
-            card.querySelector(".prog-fill").style.width = progressPct(a) + "%";
+            card.classList.toggle("idle", !doneRound && (!a.initialized || !a.has_lesson_timer));
+            const mmssEl = card.querySelector(".timer-mmss");
+            if (mmssEl) {
+              mmssEl.textContent = doneRound ? "✅ Xong lượt" : (fin ? "✅ 00:00" : formatMmSs(a));
+              mmssEl.style.fontSize = doneRound ? "14px" : "";
+            }
+            card.querySelector(".prog-fill").style.width = (doneRound ? 100 : progressPct(a)) + "%";
             const nextBtn = card.querySelector(".timer-next-btn");
             if (nextBtn) {
               const canNext = !!(a.initialized && a.can_next_lesson);
@@ -2006,12 +2020,15 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             elPills.insertBefore(b, elPills.children[idx] || null);
           }
           let cls = "acc-pill";
+          const doneRound = a.rotation_state === "completed" && !a.initialized;
           if (acc && a.id === acc.id) cls += " active";
-          if (isTimerFinished(a)) cls += " done";
+          if (isTimerFinished(a) || doneRound) cls += " done";
           else if (isNeedsAttn(a)) cls += " attn";
           if (b.className !== cls) b.className = cls;
-          const timeSuffix = (a.initialized && a.has_lesson_timer) ? ` (${formatMmSs(a)})` : "";
-          const sleepPrefix = a.sleeping ? "💤 " : "";
+          const timeSuffix = (a.initialized && a.has_lesson_timer)
+            ? ` (${formatMmSs(a)})`
+            : (doneRound ? " (Xong lượt)" : "");
+          const sleepPrefix = a.sleeping ? "💤 " : (doneRound ? "✅ " : "");
           const nextHtml = `<span class="dot ${a.status || 'idle'}"></span>${sleepPrefix}#${a.index} ${escapeHtml(a.name)}${timeSuffix}`;
           if (b._lastHtml !== nextHtml) {
             b.innerHTML = nextHtml;
@@ -2117,12 +2134,17 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           if (elGrid.children[idx] !== card) {
             elGrid.insertBefore(card, elGrid.children[idx] || null);
           }
+          const doneRound = a.rotation_state === "completed" && !a.initialized;
           card.classList.toggle("active", a.id === state.active_account_id);
           card.classList.toggle("sleeping", !!a.sleeping);
           card.classList.toggle("attn", isNeedsAttn(a));
           card.querySelector(".dot").className = "dot " + (a.status || "idle");
           card.querySelector(".name").textContent = "#" + a.index + " " + a.name;
-          card.querySelector(".elapsed").textContent = (a.initialized && a.has_lesson_timer) ? formatMmSs(a) : "--:--";
+          const elEl = card.querySelector(".elapsed");
+          elEl.textContent = (a.initialized && a.has_lesson_timer)
+            ? formatMmSs(a)
+            : (doneRound ? "✅ Xong" : "--:--");
+          elEl.style.color = doneRound ? "#4ADE80" : "";
           const badge = card.querySelector(".grid-idle-badge");
           if (a.sleeping) {
             badge.style.display = "flex";
@@ -2132,11 +2154,13 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             badge.innerHTML = `<div>💤 Ngủ chạy ngầm</div><div class="grid-sleep-clock" style="color:${clkColor};">${escapeHtml(clkTxt)}</div>`;
           } else if (!a.initialized) {
             badge.style.display = "flex";
-            badge.textContent = a.rotation_state === "queued"
-              ? `⏳ Chờ lượt #${a.queue_pos || 1} — tự mở`
-              : (a.rotation_state === "completed"
-                ? "✅ Đã xong lượt • Ngủ sâu"
-                : (a.has_saved_session ? "⏹ Ngủ sâu (không chạy giờ) — chạm mở" : "Chưa mở — chạm để mở"));
+            if (doneRound) {
+              badge.innerHTML = `<div style="color:#4ADE80;font-weight:700;">✅ Xong lượt • Ngủ sâu</div>`;
+            } else {
+              badge.textContent = a.rotation_state === "queued"
+                ? `⏳ Chờ lượt #${a.queue_pos || 1} — tự mở`
+                : (a.has_saved_session ? "⏹ Ngủ sâu (không chạy giờ) — chạm mở" : "Chưa mở — chạm để mở");
+            }
           } else {
             badge.style.display = "none";
           }
@@ -2148,33 +2172,39 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         for (const a of state.accounts) {
           const card = document.createElement("div");
           const fin = isTimerFinished(a);
+          const doneRound = a.rotation_state === "completed" && !a.initialized;
           const paused = !!a.timer_paused && !fin;
           const attn = !fin && !paused && isNeedsAttn(a);
           let cls = "timer-card";
           if (a.id === state.active_account_id) cls += " active";
-          if (fin) cls += " done";
+          if (fin || doneRound) cls += " done";
           else if (paused) cls += " paused";
           else if (attn) cls += " attn";
-          if (!a.initialized || !a.has_lesson_timer) cls += " idle";
+          if (!doneRound && (!a.initialized || !a.has_lesson_timer)) cls += " idle";
           card.className = cls;
           card.dataset.tid = a.id;
-          const pct = progressPct(a);
+          const pct = doneRound ? 100 : progressPct(a);
           const canNext = !!(a.initialized && a.can_next_lesson);
           const nextCls = canNext ? (fin ? "timer-next-btn done" : "timer-next-btn ready") : "timer-next-btn";
+          const doneLessonsNote = Number(a.completed_lessons_count || 0) > 0
+            ? ` (xong ${Number(a.completed_lessons_count)} bài)`
+            : "";
           const subText = a.sleeping
             ? ("💤 Ngủ chạy ngầm • " + (a.timer_note || a.page_title || "Đã đăng nhập"))
             : (!a.initialized
               ? (a.rotation_state === "queued"
                 ? `⏳ Chờ lượt #${a.queue_pos || 1} (tự mở học khi có slot)`
-                : (a.rotation_state === "completed"
-                  ? "✅ Đã học xong lượt • Tự ngủ sâu"
+                : (doneRound
+                  ? `✅ Đã xong lượt • Tự ngủ sâu${doneLessonsNote}`
                   : (a.has_saved_session ? "⏹ Ngủ sâu (đã lưu cookie • không chạy giờ)" : "Chưa mở")))
               : (a.timer_note || a.page_title || "Chưa vào bài học"));
+          const mmssDisplay = doneRound ? "✅ Xong lượt" : (fin ? "✅ 00:00" : formatMmSs(a));
+          const mmssStyle = doneRound ? ' style="font-size:14px;"' : "";
           card.innerHTML = `
             <div class="timer-top">
               <span class="dot ${a.status || 'idle'}"></span>
               <span class="timer-name">#${a.index} ${escapeHtml(a.name)}</span>
-              <span class="timer-mmss">${formatMmSs(a)}</span>
+              <span class="timer-mmss"${mmssStyle}>${mmssDisplay}</span>
             </div>
             <div class="timer-sub">
               <span class="timer-page">${escapeHtml(subText)}</span>
@@ -2211,8 +2241,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         if (a.login_status === "queued") return `<span class="badge info">⏳ Chờ ĐN</span>`;
         if (a.login_status === "error") return `<span class="badge err">Lỗi ĐN</span>`;
         if (a.sleeping) return `<span class="badge sleep">💤 Ngủ chạy ngầm</span>`;
-        if (a.login_status === "logged_in" && !a.initialized && a.rotation_state === "queued") return `<span class="badge info">⏳ Chờ lượt #${a.queue_pos || 1}</span>`;
-        if (a.login_status === "logged_in" && !a.initialized && a.rotation_state === "completed") return `<span class="badge ok">✅ Xong lượt • Ngủ sâu</span>`;
+        if (!a.initialized && a.rotation_state === "completed") return `<span class="badge ok">✅ Xong lượt • Ngủ sâu</span>`;
+        if (!a.initialized && a.rotation_state === "queued") return `<span class="badge info">⏳ Chờ lượt #${a.queue_pos || 1}</span>`;
         if (a.login_status === "logged_in" && !a.initialized && a.has_saved_session) return `<span class="badge ok">✓ Đã ĐN • Ngủ sâu</span>`;
         if (a.login_status === "logged_in") return `<span class="badge ok">Đã ĐN</span>`;
         if (a.initialized) return `<span class="badge info">Đang mở</span>`;

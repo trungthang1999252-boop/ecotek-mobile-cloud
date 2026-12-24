@@ -3371,7 +3371,12 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
 
             r_state = client.get("/api/state", headers={"X-Auth-Token": "tok_cp"})
             self.assertEqual(r_state.status_code, 200)
-            self.assertIn("learning_checkpoint", r_state.json())
+            st_json = r_state.json()
+            self.assertIn("learning_checkpoint", st_json)
+            hv_a = next(a for a in st_json["accounts"] if a["cccd"] == "052205000011")
+            self.assertEqual(hv_a["rotation_state"], "completed")
+            self.assertEqual(hv_a["completed_lessons_count"], 1)
+            self.assertEqual(hv_a["completed_courses_count"], 1)
 
             r_reset = client.post("/api/rotation/reset_progress", headers={"X-Auth-Token": "tok_cp"}, json={})
             self.assertEqual(r_reset.status_code, 200)
@@ -3383,6 +3388,7 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
             html = r_html.text
             self.assertIn("learning_checkpoint", html)
             self.assertIn("/api/rotation/reset_progress", html)
+            self.assertIn("✅ Xong lượt", html)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
