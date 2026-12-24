@@ -2090,6 +2090,7 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
         self.mgr.low_mem = True
         self.mgr.max_open_tabs = 2
         self.mgr.auto_rotate_enabled = True
+        self.mgr.auto_rotate_next_lesson = False
         self.mgr.auto_rotate_finish_grace_sec = 8.0
 
         class _FakeBrowser:
@@ -2336,6 +2337,179 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(panes[1].initialized)
         self.assertTrue(panes[2].initialized)
 
+    async def test_auto_rotation_advances_to_next_lesson_round_until_course_end(self) -> None:
+        self.mgr.low_mem = True
+        self.mgr.max_open_tabs = 2
+        self.mgr.auto_rotate_enabled = True
+        self.mgr.auto_rotate_next_lesson = True
+        self.mgr.auto_rotate_finish_grace_sec = 0.0
+
+        class _FakeBrowser:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def is_connected(self) -> bool:
+                return not self.closed
+
+            async def close(self) -> None:
+                self.closed = True
+
+        fake_browser = _FakeBrowser()
+        self.mgr._browser = fake_browser  # type: ignore[assignment]
+
+        course_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/phap-luat-gtdb-1"
+        lesson1_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-101"
+        lesson2_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-2-102"
+        panes = [self.mgr._panes[acc.id] for acc in self.mgr.store.accounts[:4]]
+        self.mgr.store.set_active_account(panes[0].account_id, save=False)
+
+        lesson_idx_by_id = {p.account_id: 0 for p in panes}
+
+        for idx, pane in enumerate(panes):
+            pane.state_file.parent.mkdir(parents=True, exist_ok=True)
+            pane.state_file.write_text(
+                json.dumps({"cookies": [{"name": "session_id", "value": f"MR{idx}"}]}),
+                encoding="utf-8",
+            )
+            pane.login_status = "logged_in"
+            pane.course_list.update_from_payload(
+                {
+                    "status": "ready",
+                    "logged_in": True,
+                    "courses": [
+                        {
+                            "title": "Pháp luật GTĐB",
+                            "url": course_url,
+                            "lessons": [
+                                {"title": "Bài 1", "url": lesson1_url, "completed": False},
+                                {"title": "Bài 2", "url": lesson2_url, "completed": False},
+                            ],
+                        }
+                    ],
+                }
+            )
+
+            async def _fake_nav(action: str, url: str = "", _p=pane, _idx=idx) -> bool:
+                lesson_idx_by_id[_p.account_id] = 1
+                self._attach_fake_session(
+                    _p,
+                    url=url or lesson1_url,
+                    tag=f"MR{_idx}",
+                    remaining_sec=300.0,
+                    logged_in=True,
+                )
+                _p.current_url = url or lesson1_url
+                _p.last_url = _p.current_url
+                return True
+
+            async def _fake_ensure(
+                initial_url: str | None = None,
+                auto_sleep_idle: bool = True,
+                _p=pane,
+                _idx=idx,
+            ) -> tuple[bool, str]:
+                cur_ls = lesson1_url if lesson_idx_by_id[_p.account_id] <= 1 else lesson2_url
+                self._attach_fake_session(
+                    _p,
+                    url=initial_url or cur_ls,
+                    tag=f"MRW{_idx}",
+                    remaining_sec=0.0,
+                    logged_in=True,
+                )
+                return (True, "")
+
+            async def _fake_switch(direction: str, _p=pane) -> dict:
+                if lesson_idx_by_id[_p.account_id] < 2:
+                    lesson_idx_by_id[_p.account_id] = 2
+                    _p.current_url = lesson2_url
+                    _p.last_url = lesson2_url
+                    return {"ok": True, "clicked": True, "reason": "ok", "label": "Bài tiếp", "direction": direction}
+                return {"ok": False, "clicked": False, "reason": "not_found", "label": "", "direction": direction}
+
+            async def _fake_wait(prev_url: str, _p=pane) -> None:
+                _p.lesson_timer.update_from_probe(
+                    {
+                        "found": True,
+                        "source": "ect_countdown",
+                        "remaining_sec": 300,
+                        "total_sec": 300,
+                        "paused": False,
+                        "finished": False,
+                        "slide_key": "/slides/slide/bai-2-102",
+                    },
+                    now_mono=500.0,
+                )
+
+            pane.navigate = _fake_nav  # type: ignore[method-assign]
+            pane.ensure_initialized = _fake_ensure  # type: ignore[method-assign]
+            pane.switch_lesson = _fake_switch  # type: ignore[method-assign]
+            pane._wait_after_lesson_switch = _fake_wait  # type: ignore[method-assign]
+
+        # Round 1: select_course -> HV1 & HV2 on Lesson 1, HV3 & HV4 queued
+        res = await self.mgr.select_course("all", course_url, "Pháp luật GTĐB", apply_all=True)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["auto_rotate_active"])
+        self.assertEqual(self.mgr.get_rotation_state()["round"], 1)
+
+        # Finish HV1 & HV2 -> opens HV3 & HV4 on Lesson 1
+        now1 = time.monotonic() + 100.0
+        for p in (panes[0], panes[1]):
+            p.lesson_timer.update_from_probe(
+                {"found": True, "source": "ect_countdown", "remaining_sec": 0, "total_sec": 300, "paused": False, "finished": True, "slide_key": "/slides/slide/bai-1-101"},
+                now_mono=now1,
+            )
+        st_r1a = await self.mgr.run_auto_rotation_step(now_mono=now1 + 1.0)
+        self.assertEqual(st_r1a["rotated_out"], 2)
+        self.assertEqual(st_r1a["rotated_in"], 2)
+        self.assertFalse(st_r1a["advanced_round"])
+        self.assertTrue(panes[2].initialized)
+        self.assertTrue(panes[3].initialized)
+
+        # Finish HV3 & HV4 on Lesson 1 -> automatically advances to Round 2 (Lesson 2) & opens HV1, HV2!
+        now2 = now1 + 100.0
+        for p in (panes[2], panes[3]):
+            p.lesson_timer.update_from_probe(
+                {"found": True, "source": "ect_countdown", "remaining_sec": 0, "total_sec": 300, "paused": False, "finished": True, "slide_key": "/slides/slide/bai-1-101"},
+                now_mono=now2,
+            )
+        st_r2 = await self.mgr.run_auto_rotation_step(now_mono=now2 + 1.0)
+        self.assertTrue(st_r2["advanced_round"])
+        self.assertEqual(st_r2["round"], 2)
+        self.assertTrue(st_r2["active"])
+        self.assertEqual(st_r2["rotated_out"], 2)
+        self.assertEqual(st_r2["rotated_in"], 2)
+        self.assertEqual(lesson_idx_by_id[panes[0].account_id], 2)
+        self.assertEqual(lesson_idx_by_id[panes[1].account_id], 2)
+        self.assertTrue(panes[0].initialized)
+        self.assertTrue(panes[1].initialized)
+
+        # Finish HV1 & HV2 on Lesson 2 -> opens HV3 & HV4 on Lesson 2
+        now3 = now2 + 100.0
+        for p in (panes[0], panes[1]):
+            p.lesson_timer.update_from_probe(
+                {"found": True, "source": "ect_countdown", "remaining_sec": 0, "total_sec": 300, "paused": False, "finished": True, "slide_key": "/slides/slide/bai-2-102"},
+                now_mono=now3,
+            )
+        st_r2b = await self.mgr.run_auto_rotation_step(now_mono=now3 + 1.0)
+        self.assertEqual(st_r2b["rotated_out"], 2)
+        self.assertEqual(st_r2b["rotated_in"], 2)
+        self.assertEqual(lesson_idx_by_id[panes[2].account_id], 2)
+        self.assertEqual(lesson_idx_by_id[panes[3].account_id], 2)
+
+        # Finish HV3 & HV4 on Lesson 2 -> Round 3 probes next, finds no more lessons ('not_found'), stops cleanly
+        now4 = now3 + 100.0
+        for p in (panes[2], panes[3]):
+            p.lesson_timer.update_from_probe(
+                {"found": True, "source": "ect_countdown", "remaining_sec": 0, "total_sec": 300, "paused": False, "finished": True, "slide_key": "/slides/slide/bai-2-102"},
+                now_mono=now4,
+            )
+        st_end = await self.mgr.run_auto_rotation_step(now_mono=now4 + 1.0)
+        self.assertFalse(st_end["active"])
+        self.assertEqual(self.mgr.open_tab_count(), 0)
+        self.assertTrue(fake_browser.closed)
+        rot_end = self.mgr.get_rotation_state()
+        self.assertTrue(rot_end["finished_all"])
+
     async def test_auto_rotate_api_endpoint_and_ui_controls(self) -> None:
         import socket
         import threading
@@ -2346,6 +2520,7 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
 
         html_out = render_cloud_html("tok_test")
         self.assertIn("btnAutoRotate", html_out)
+        self.assertIn("btnAutoNextRound", html_out)
         self.assertIn("btnStartRotateNow", html_out)
         self.assertIn("rotationStatusLine", html_out)
         self.assertIn("/api/auto_rotate", html_out)
@@ -2390,6 +2565,19 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
             st_on, data_on = await asyncio.to_thread(_call, "POST", "/api/auto_rotate", {"enabled": True})
             self.assertEqual(st_on, 200)
             self.assertTrue(data_on["auto_rotate"]["enabled"])
+
+            st_next_off, data_next_off = await asyncio.to_thread(
+                _call, "POST", "/api/auto_rotate", {"auto_next_lesson": False}
+            )
+            self.assertEqual(st_next_off, 200)
+            self.assertFalse(data_next_off["auto_rotate"]["auto_next_lesson"])
+            self.assertTrue(data_next_off["auto_rotate"]["enabled"])
+
+            st_next_on, data_next_on = await asyncio.to_thread(
+                _call, "POST", "/api/auto_rotate", {"auto_next_lesson": True}
+            )
+            self.assertEqual(st_next_on, 200)
+            self.assertTrue(data_next_on["auto_rotate"]["auto_next_lesson"])
 
             st_stop, data_stop = await asyncio.to_thread(_call, "POST", "/api/auto_rotate", {"action": "stop"})
             self.assertEqual(st_stop, 200)

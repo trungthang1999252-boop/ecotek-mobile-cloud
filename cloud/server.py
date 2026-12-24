@@ -528,8 +528,14 @@ def create_app(
             step_res = await mgr.run_auto_rotation_step()
             rot = mgr.get_rotation_state()
         else:
-            enabled = bool(body.get("enabled", True))
-            rot = mgr.set_auto_rotate(enabled)
+            enabled_arg = body["enabled"] if "enabled" in body else None
+            next_arg = body["auto_next_lesson"] if "auto_next_lesson" in body else None
+            if enabled_arg is None and next_arg is None:
+                enabled_arg = True
+            rot = mgr.set_auto_rotate(
+                enabled=bool(enabled_arg) if enabled_arg is not None else None,
+                auto_next_lesson=bool(next_arg) if next_arg is not None else None,
+            )
         payload: dict[str, Any] = {"ok": True, "auto_rotate": rot}
         if step_res:
             payload["step"] = step_res
