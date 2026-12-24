@@ -215,6 +215,20 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       width: 26px; height: 26px; font-size: 12px;
       background: rgba(255, 255, 255, 0.18); color: #fff; border-radius: 8px; flex-shrink: 0;
     }
+    #restoreBanner {
+      display: none; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      background: linear-gradient(90deg, #92400E, #B45309);
+      padding: 7px 10px; border-bottom: 1px solid #F59E0B; flex-shrink: 0; z-index: 19;
+    }
+    #restoreBannerText { font-size: 12px; font-weight: 700; color: #FEF3C7; flex: 1; min-width: 170px; }
+    #btnBannerRestoreLogin {
+      height: 30px; padding: 0 10px; font-size: 12px; background: #059669;
+      color: #fff; border-radius: 8px; flex-shrink: 0;
+    }
+    #btnBannerRestoreDismiss {
+      width: 26px; height: 26px; font-size: 12px;
+      background: rgba(255, 255, 255, 0.18); color: #fff; border-radius: 8px; flex-shrink: 0;
+    }
 
     /* Main stage */
     .stage {
@@ -578,6 +592,12 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
     <button id="btnBannerDismiss" type="button" aria-label="Đóng thông báo">✕</button>
   </div>
 
+  <div id="restoreBanner">
+    <span id="restoreBannerText">💾 Phát hiện Cloud vừa khởi động lại. Khôi phục danh sách học viên đã lưu trên ĐT?</span>
+    <button id="btnBannerRestoreLogin" type="button">🚀 Khôi phục &amp; Tự ĐN</button>
+    <button id="btnBannerRestoreDismiss" type="button" aria-label="Đóng thông báo khôi phục">✕</button>
+  </div>
+
   <div class="stage">
     <div id="singleView">
       <img id="liveImg" alt="Màn hình tài khoản" draggable="false" />
@@ -627,6 +647,24 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
     </div>
 
     <div id="accountsView">
+      <!-- Local Backup & Cloud Sync Card -->
+      <div id="backupPanelCard" class="panel-card">
+        <div class="row" style="justify-content:space-between;">
+          <span style="font-size:13.5px;font-weight:700;">💾 Sao lưu trên ĐT &amp; Chống mất dữ liệu</span>
+          <span id="localBackupBadge" class="badge">0 HV</span>
+        </div>
+        <div id="localBackupInfo" style="font-size:12px;color:var(--muted);line-height:1.45;">
+          Tự động lưu danh sách học viên &amp; CCCD ngay trên trình duyệt điện thoại.
+        </div>
+        <div id="remoteSyncInfo" style="display:none;font-size:11.5px;color:#7DD3FC;line-height:1.4;"></div>
+        <div class="row" style="flex-wrap:wrap;">
+          <button id="btnRestoreAndLogin" type="button" style="flex:1.4;min-width:140px;height:36px;background:#059669;color:#fff;font-size:12.5px;">🚀 Khôi phục &amp; Tự ĐN</button>
+          <button id="btnRestoreOnly" type="button" style="flex:1;min-width:96px;height:36px;font-size:12.5px;">📋 Chỉ nạp DS</button>
+          <button id="btnClearLocalBackup" type="button" style="height:36px;padding:0 10px;font-size:12px;background:#3F1D24;color:#FECACA;">🗑 Xóa</button>
+          <button id="btnRemoteSyncNow" type="button" style="display:none;flex-basis:100%;height:34px;font-size:12.5px;background:#1E3A8A;border:1px solid #3B82F6;color:#fff;">☁ Lưu Cloud ngay</button>
+        </div>
+      </div>
+
       <!-- CCCD Scanner Card -->
       <div class="panel-card">
         <div class="row" style="justify-content:space-between;">
@@ -832,6 +870,11 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       let autoWokeOnce = false;
       let pendingDeleteId = "";
       let loadedFrameAccId = "";
+      const LOCAL_BACKUP_KEY = "ecotek_cloud_accounts_backup_v1";
+      let restoreBannerDismissed = false;
+      let restoreBusy = false;
+      let pendingClearBackup = false;
+      let lastBackupSignature = "";
       const DEFAULT_PH_SUB = "Chạm trực tiếp vào màn hình để bấm. Vuốt dọc hoặc dùng nút ▲/▼ để cuộn.";
 
       const elTitle = document.getElementById("activeTitle");
@@ -880,6 +923,17 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       const elUpdateBanner = document.getElementById("updateBanner");
       const elBtnBannerUpdate = document.getElementById("btnBannerUpdate");
       const elBtnBannerDismiss = document.getElementById("btnBannerDismiss");
+      const elRestoreBanner = document.getElementById("restoreBanner");
+      const elRestoreBannerText = document.getElementById("restoreBannerText");
+      const elBtnBannerRestoreLogin = document.getElementById("btnBannerRestoreLogin");
+      const elBtnBannerRestoreDismiss = document.getElementById("btnBannerRestoreDismiss");
+      const elLocalBackupBadge = document.getElementById("localBackupBadge");
+      const elLocalBackupInfo = document.getElementById("localBackupInfo");
+      const elRemoteSyncInfo = document.getElementById("remoteSyncInfo");
+      const elBtnRestoreAndLogin = document.getElementById("btnRestoreAndLogin");
+      const elBtnRestoreOnly = document.getElementById("btnRestoreOnly");
+      const elBtnClearLocalBackup = document.getElementById("btnClearLocalBackup");
+      const elBtnRemoteSyncNow = document.getElementById("btnRemoteSyncNow");
       const elBtnUpdateApp = document.getElementById("btnUpdateApp");
       const elAppVersionMeta = document.getElementById("appVersionMeta");
       const elServerHealth = document.getElementById("serverHealthBox");
@@ -968,7 +1022,13 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           const data = await res.json().catch(() => ({}));
           if (!res.ok) {
             const msg = data.error || ("HTTP " + res.status);
-            showToast(msg === "max_tabs_reached" ? "Đạt giới hạn tab RAM — hãy ngủ bớt tab khác" : "Lỗi: " + msg);
+            let toastMsg = "Lỗi: " + msg;
+            if (msg === "max_tabs_reached") {
+              toastMsg = "Đạt giới hạn tab RAM — hãy ngủ bớt tab khác";
+            } else if (msg === "low_ram") {
+              toastMsg = "RAM Cloud đang gần đầy — hãy ngủ sâu bớt tab để tránh khởi động lại";
+            }
+            showToast(toastMsg);
             return null;
           }
           if (
@@ -1008,6 +1068,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           elReconnect.style.display = "none";
           state = await res.json();
           stateFetchedAt = Date.now();
+          saveLocalBackupFromState(state.accounts);
           syncUpdateNotice(state.ui_version);
           renderUI();
           if (!autoWokeOnce) {
@@ -1414,8 +1475,183 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         const tip = si.low_mem
           ? `<div style="color:#FDE047;margin-top:4px;">⚡ Gói Free tiết kiệm RAM: mở tối đa ${maxT} tab cùng lúc; các tab ngủ sâu vẫn giữ đăng nhập.</div>`
           : "";
+        let syncLine = "";
+        if (si.remote_sync_enabled) {
+          const stMap = { restored: "Đã khôi phục", synced: "Đã đồng bộ", idle: "Sẵn sàng", error: "Lỗi đồng bộ" };
+          const stLabel = stMap[si.remote_sync_status] || String(si.remote_sync_status || "Bật");
+          const syncErr = si.remote_sync_error ? ` (${escapeHtml(si.remote_sync_error)})` : "";
+          syncLine = `<div style="color:#7DD3FC;margin-top:4px;">☁ Đồng bộ Cloud: <b>${escapeHtml(stLabel)}</b>${syncErr}</div>`;
+        } else {
+          syncLine = `<div style="color:#94A3B8;margin-top:4px;">💾 Đồng bộ Cloud: <b>Tắt</b> — đang dùng sao lưu tự động trên ĐT</div>`;
+        }
         elServerHealth.innerHTML =
-          `<b>Trạng thái Cloud:</b> Đang mở <b>${open}/${maxT}</b> tab${sleepStr} • RAM: <b>${ramStr}</b> • Uptime: <b>${upM} phút</b>${tip}`;
+          `<b>Trạng thái Cloud:</b> Đang mở <b>${open}/${maxT}</b> tab${sleepStr} • RAM: <b>${ramStr}</b> • Uptime: <b>${upM} phút</b>${tip}${syncLine}`;
+      }
+
+      function isDefaultPlaceholderAccounts(accounts) {
+        if (!Array.isArray(accounts) || !accounts.length) return true;
+        return accounts.every(a => {
+          const cccd = String((a && a.cccd) || "").replace(/\\D+/g, "");
+          const note = String((a && a.note) || "").trim();
+          const name = String((a && a.name) || "").trim();
+          const isDefName = /^học viên(\\s+\\d+)?$/i.test(name);
+          return !cccd && !note && !(a && a.has_saved_session) && !(a && a.logged_in) && isDefName;
+        });
+      }
+
+      function extractBackupEntries(accounts) {
+        if (!Array.isArray(accounts)) return [];
+        const out = [];
+        const seen = new Set();
+        for (const a of accounts) {
+          if (!a) continue;
+          const name = String(a.name || "").trim();
+          const note = String(a.note || "").trim();
+          const cccd = String(a.cccd || "").replace(/\\D+/g, "");
+          const isDefName = /^học viên(\\s+\\d+)?$/i.test(name);
+          if (!cccd && !note && isDefName) continue;
+          const key = cccd.length === 12 ? ("c:" + cccd) : ("n:" + name + "|" + note);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push({ name: name || "Học viên", cccd: cccd.length === 12 ? cccd : "", note });
+        }
+        return out;
+      }
+
+      function loadLocalBackup() {
+        try {
+          const raw = localStorage.getItem(LOCAL_BACKUP_KEY);
+          if (!raw) return null;
+          const parsed = JSON.parse(raw);
+          if (!parsed || !Array.isArray(parsed.entries) || !parsed.entries.length) return null;
+          return {
+            saved_at: Number(parsed.saved_at || 0),
+            entries: parsed.entries
+          };
+        } catch (_e) {
+          return null;
+        }
+      }
+
+      function saveLocalBackupFromState(accounts) {
+        if (isDefaultPlaceholderAccounts(accounts)) return;
+        const entries = extractBackupEntries(accounts);
+        if (!entries.length) return;
+        const sig = JSON.stringify(entries);
+        if (sig === lastBackupSignature) return;
+        try {
+          localStorage.setItem(LOCAL_BACKUP_KEY, JSON.stringify({
+            saved_at: Date.now(),
+            entries
+          }));
+          lastBackupSignature = sig;
+          restoreBannerDismissed = false;
+        } catch (_e) {}
+      }
+
+      function formatBackupTime(ts) {
+        if (!ts) return "vừa lưu";
+        try {
+          const d = new Date(ts);
+          const pad = n => String(n).padStart(2, "0");
+          return `${pad(d.getHours())}:${pad(d.getMinutes())} ${pad(d.getDate())}/${pad(d.getMonth() + 1)}`;
+        } catch (_e) {
+          return "đã lưu";
+        }
+      }
+
+      function renderBackupUI() {
+        const backup = loadLocalBackup();
+        const cnt = backup ? backup.entries.length : 0;
+        if (elLocalBackupBadge) {
+          elLocalBackupBadge.textContent = `${cnt} HV`;
+          elLocalBackupBadge.className = cnt > 0 ? "badge ok" : "badge";
+        }
+        if (elLocalBackupInfo) {
+          elLocalBackupInfo.textContent = cnt > 0
+            ? `Đã sao lưu ${cnt} học viên trên ĐT (${formatBackupTime(backup.saved_at)}). Nếu Cloud khởi động lại, bấm 1 chạm để khôi phục.`
+            : "Chưa có bản sao lưu. Khi thêm/quét CCCD, app tự động lưu bản dự phòng vào điện thoại.";
+        }
+        if (elBtnRestoreAndLogin) elBtnRestoreAndLogin.disabled = cnt === 0 || restoreBusy;
+        if (elBtnRestoreOnly) elBtnRestoreOnly.disabled = cnt === 0 || restoreBusy;
+        if (elBtnClearLocalBackup) {
+          elBtnClearLocalBackup.disabled = cnt === 0;
+          elBtnClearLocalBackup.textContent = pendingClearBackup ? "Xác nhận xóa?" : "🗑 Xóa";
+        }
+        const si = state.server_info || {};
+        if (elRemoteSyncInfo && elBtnRemoteSyncNow) {
+          if (si.remote_sync_enabled) {
+            elRemoteSyncInfo.style.display = "block";
+            elBtnRemoteSyncNow.style.display = "inline-flex";
+            const stText = si.remote_sync_status === "synced"
+              ? "Đã đồng bộ Cloud (giữ cả cookie ĐN)"
+              : (si.remote_sync_status === "restored"
+                ? "Đã tự khôi phục từ Cloud"
+                : (si.remote_sync_status === "error"
+                  ? ("Lỗi đồng bộ: " + (si.remote_sync_error || "không rõ"))
+                  : "Đồng bộ Cloud đang bật"));
+            elRemoteSyncInfo.textContent = "☁ " + stText;
+          } else {
+            elRemoteSyncInfo.style.display = "none";
+            elBtnRemoteSyncNow.style.display = "none";
+          }
+        }
+        const needRestore = cnt > 0 && isDefaultPlaceholderAccounts(state.accounts) && !restoreBannerDismissed;
+        if (elRestoreBanner) {
+          elRestoreBanner.style.display = needRestore ? "flex" : "none";
+          if (needRestore && elRestoreBannerText) {
+            elRestoreBannerText.textContent = `💾 Cloud vừa khởi động lại. Có ${cnt} học viên đã lưu trên ĐT — bấm để khôi phục!`;
+          }
+        }
+      }
+
+      async function restoreFromLocalBackup(autoLogin) {
+        if (restoreBusy) return;
+        const backup = loadLocalBackup();
+        if (!backup || !backup.entries.length) {
+          showToast("Chưa có danh sách sao lưu trên điện thoại");
+          return;
+        }
+        restoreBusy = true;
+        renderBackupUI();
+        try {
+          const cccdEntries = [];
+          const extraLines = [];
+          for (const ent of backup.entries) {
+            const digits = String((ent && ent.cccd) || "").replace(/\\D+/g, "");
+            const name = String((ent && ent.name) || "").trim() || "Học viên";
+            const note = String((ent && ent.note) || "").trim();
+            if (digits.length === 12) {
+              cccdEntries.push({ name, cccd: digits });
+            } else {
+              extraLines.push(note ? `${name} | ${note}` : name);
+            }
+          }
+          let restoredCount = 0;
+          if (cccdEntries.length) {
+            const resp = await apiPost("/api/cccd/apply_login", {
+              entries: cccdEntries,
+              remove_empty_placeholders: true,
+              move_to_front: true,
+              auto_login: !!autoLogin
+            });
+            if (resp && resp.ok) restoredCount += Number(resp.applied_count || cccdEntries.length);
+          }
+          if (extraLines.length) {
+            const resp2 = await apiPost("/api/accounts/batch", { lines: extraLines });
+            if (resp2 && resp2.ok) restoredCount += Number(resp2.added_count || extraLines.length);
+          }
+          restoreBannerDismissed = false;
+          if (restoredCount > 0) {
+            showToast(autoLogin
+              ? `🚀 Đã khôi phục ${restoredCount} học viên & đang tự đăng nhập`
+              : `✅ Đã khôi phục danh sách ${restoredCount} học viên`);
+          }
+          await loadState();
+        } finally {
+          restoreBusy = false;
+          renderBackupUI();
+        }
       }
 
       function renderUI() {
@@ -1511,6 +1747,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             : "↕ Tự xếp theo giờ: Đang tắt (bấm để bật)";
         }
         renderHealth();
+        renderBackupUI();
         if (viewMode === "grid") renderGridShell();
         if (viewMode === "timer") renderTimerList();
         if (viewMode === "accounts") renderAccountsList();
@@ -1630,6 +1867,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         if (a.login_status === "queued") return `<span class="badge info">⏳ Chờ ĐN</span>`;
         if (a.login_status === "error") return `<span class="badge err">Lỗi ĐN</span>`;
         if (a.sleeping) return `<span class="badge sleep">💤 Ngủ chạy ngầm</span>`;
+        if (a.login_status === "logged_in" && !a.initialized && a.has_saved_session) return `<span class="badge ok">✓ Đã ĐN • Ngủ sâu</span>`;
         if (a.login_status === "logged_in") return `<span class="badge ok">Đã ĐN</span>`;
         if (a.initialized) return `<span class="badge info">Đang mở</span>`;
         if (a.has_saved_session) return `<span class="badge">⏹ Ngủ sâu (đã lưu cookie)</span>`;
@@ -1686,7 +1924,9 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             const res = await apiPost(`/api/accounts/${encodeURIComponent(a.id)}/login`, { cccd: a.cccd });
             if (res) {
               if (res.login_status === "logged_in") {
-                showToast("✅ Đã đăng nhập " + a.name);
+                showToast(res.deep_slept
+                  ? ("✅ Đã ĐN " + a.name + " & ngủ sâu (nhường slot)")
+                  : ("✅ Đã đăng nhập " + a.name));
               } else if (res.login_status === "captcha") {
                 showToast("🔒 Cần xác minh CAPTCHA cho " + a.name);
               } else if (res.login_status === "error") {
@@ -2502,6 +2742,51 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         bannerDismissedFor = String(state.ui_version || "");
         elUpdateBanner.style.display = "none";
       };
+      if (elBtnBannerRestoreLogin) {
+        elBtnBannerRestoreLogin.onclick = () => restoreFromLocalBackup(true);
+      }
+      if (elBtnBannerRestoreDismiss) {
+        elBtnBannerRestoreDismiss.onclick = () => {
+          restoreBannerDismissed = true;
+          elRestoreBanner.style.display = "none";
+        };
+      }
+      if (elBtnRestoreAndLogin) {
+        elBtnRestoreAndLogin.onclick = () => restoreFromLocalBackup(true);
+      }
+      if (elBtnRestoreOnly) {
+        elBtnRestoreOnly.onclick = () => restoreFromLocalBackup(false);
+      }
+      if (elBtnClearLocalBackup) {
+        elBtnClearLocalBackup.onclick = () => {
+          if (!pendingClearBackup) {
+            pendingClearBackup = true;
+            renderBackupUI();
+            setTimeout(() => {
+              if (pendingClearBackup) {
+                pendingClearBackup = false;
+                renderBackupUI();
+              }
+            }, 3500);
+            return;
+          }
+          pendingClearBackup = false;
+          lastBackupSignature = "";
+          try { localStorage.removeItem(LOCAL_BACKUP_KEY); } catch (_e) {}
+          showToast("Đã xóa bản sao lưu trên điện thoại");
+          renderBackupUI();
+        };
+      }
+      if (elBtnRemoteSyncNow) {
+        elBtnRemoteSyncNow.onclick = async () => {
+          showToast("Đang đồng bộ lên Cloud...");
+          const r = await apiPost("/api/sync/push", {});
+          if (r && r.ok) {
+            showToast(r.pushed ? "☁ Đã lưu trạng thái & cookie lên Cloud" : "☁ Trạng thái Cloud đã là mới nhất");
+            await loadState();
+          }
+        };
+      }
       document.getElementById("btnCloseMenu").onclick = () => { elMenu.style.display = "none"; };
       elMenu.addEventListener("click", e => { if (e.target === elMenu) elMenu.style.display = "none"; });
       document.getElementById("btnZoomOut").onclick = async () => {

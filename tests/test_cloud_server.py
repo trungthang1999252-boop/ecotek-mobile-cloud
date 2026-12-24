@@ -1460,6 +1460,107 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
         for aid in res["queued_login_ids"]:
             self.assertEqual(self.mgr._panes[aid].login_status, "logged_in")
 
+    async def test_auto_deep_sleep_after_batch_and_manual_login(self) -> None:
+        from cloud.cloud_ui import render_cloud_html
+
+        html_out = render_cloud_html("tok_test")
+        self.assertIn("✓ Đã ĐN • Ngủ sâu", html_out)
+
+        self.mgr.low_mem = True
+
+        class _FakeBrowser:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def is_connected(self) -> bool:
+                return not self.closed
+
+            async def close(self) -> None:
+                self.closed = True
+
+        fake_browser = _FakeBrowser()
+        self.mgr._browser = fake_browser  # type: ignore[assignment]
+
+        # 1. Batch login: each logged-in pane transitions to deep sleep & saves cookie
+        for idx, acc in enumerate(self.mgr.store.accounts[:3]):
+            pane = self.mgr._panes[acc.id]
+
+            async def _fake_batch_login(cccd: str, _p=pane, _tag=f"B{idx}") -> str:
+                self._attach_fake_session(
+                    _p,
+                    url="https://hoclythuyetlaixe.eco-tek.com.vn/",
+                    tag=_tag,
+                    remaining_sec=None,
+                    logged_in=True,
+                )
+                _p.login_status = "logged_in"
+                _p.login_error = ""
+                return "logged_in"
+
+            pane.start_auto_login = _fake_batch_login  # type: ignore[method-assign]
+
+        res = await self.mgr.apply_cccd_batch(
+            entries=[
+                ("HV A", "038095001234"),
+                ("HV B", "037181002755"),
+                ("HV C", "051303003776"),
+            ],
+            remove_empty_placeholders=False,
+            move_to_front=True,
+            auto_login=True,
+        )
+        if self.mgr._batch_login_task is not None:
+            await asyncio.wait_for(self.mgr._batch_login_task, timeout=15.0)
+
+        for aid in res["queued_login_ids"]:
+            p = self.mgr._panes[aid]
+            self.assertEqual(p.login_status, "logged_in")
+            self.assertFalse(p.initialized)
+            self.assertTrue(p.state_file.exists())
+        self.assertTrue(fake_browser.closed)
+
+        # 2. Manual login_account: logged-in pane without timer also deep-sleeps
+        acc4 = self.mgr.store.accounts[3]
+        p4 = self.mgr._panes[acc4.id]
+
+        async def _fake_manual_ok(cccd: str) -> str:
+            self._attach_fake_session(
+                p4,
+                url="https://hoclythuyetlaixe.eco-tek.com.vn/",
+                tag="M4",
+                remaining_sec=None,
+                logged_in=True,
+            )
+            p4.login_status = "logged_in"
+            p4.login_error = ""
+            return "logged_in"
+
+        p4.start_auto_login = _fake_manual_ok  # type: ignore[method-assign]
+        ok4, st4 = await self.mgr.login_account(acc4.id, "051190010828")
+        self.assertTrue(ok4)
+        self.assertEqual(st4, "logged_in")
+        self.assertFalse(p4.initialized)
+        self.assertTrue(p4.state_file.exists())
+
+        # 3. Captcha result does NOT deep-sleep so user can solve captcha
+        async def _fake_captcha(cccd: str) -> str:
+            self._attach_fake_session(
+                p4,
+                url="https://hoclythuyetlaixe.eco-tek.com.vn/web/login",
+                tag="CAP",
+                remaining_sec=None,
+                logged_in=False,
+            )
+            p4.login_status = "captcha"
+            p4.login_error = "Trang yêu cầu xác minh CAPTCHA"
+            return "captcha"
+
+        p4.start_auto_login = _fake_captcha  # type: ignore[method-assign]
+        ok_cap, st_cap = await self.mgr.login_account(acc4.id, "051190010828")
+        self.assertFalse(ok_cap)
+        self.assertEqual(st_cap, "captcha")
+        self.assertTrue(p4.initialized)
+
 
 if __name__ == "__main__":
     unittest.main()

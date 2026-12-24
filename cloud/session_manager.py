@@ -17,6 +17,8 @@ from urllib.parse import urlparse
 from PIL import Image
 from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
 
+from cloud.remote_sync import RemoteStateSync
+
 from src.config_store import (
     DEFAULT_URL,
     LOGIN_URL,
@@ -552,10 +554,13 @@ class CloudBrowserPane:
                 self.state_file,
                 json.dumps(state_obj, ensure_ascii=False),
             )
+            self._manager.mark_remote_sync_dirty()
         except Exception as exc:
             logger.debug("save_storage_state failed for %s: %s", self.profile_name, exc)
 
-    async def sleep_tab(self, mode: str = "auto") -> tuple[bool, str]:
+    async def sleep_tab(
+        self, mode: str = "auto", close_browser_if_idle: bool = True
+    ) -> tuple[bool, str]:
         req_mode = (mode or "auto").strip().lower()
         if req_mode not in ("auto", "background", "deep"):
             req_mode = "auto"
@@ -596,7 +601,12 @@ class CloudBrowserPane:
                 self.lesson_timer.clear()
                 self.lesson_nav.clear()
 
-        if effective_mode == "deep" and self._manager.low_mem and self._manager.open_tab_count() == 0:
+        if (
+            close_browser_if_idle
+            and effective_mode == "deep"
+            and self._manager.low_mem
+            and self._manager.open_tab_count() == 0
+        ):
             await self._manager.close_idle_browser()
         return (True, "deep")
 
@@ -987,11 +997,12 @@ class CloudBrowserPane:
         ok, cap_err = await self.ensure_initialized(initial_url=self._manager.login_url)
         if not ok or self.page is None:
             self.login_status = "error"
-            self.login_error = (
-                "Đạt giới hạn tab đang học — hãy ngủ sâu bớt tab rồi bấm Tự ĐN"
-                if cap_err == "max_tabs_reached"
-                else f"Không mở được phiên trình duyệt ({cap_err or 'lỗi mạng'})"
-            )
+            if cap_err == "max_tabs_reached":
+                self.login_error = "Đạt giới hạn tab đang học — hãy ngủ sâu bớt tab rồi bấm Tự ĐN"
+            elif cap_err == "low_ram":
+                self.login_error = "RAM Cloud đang gần đầy — hãy ngủ sâu bớt tab rồi bấm Tự ĐN"
+            else:
+                self.login_error = f"Không mở được phiên trình duyệt ({cap_err or 'lỗi mạng'})"
             return "error"
 
         async with self.lock:
@@ -1142,6 +1153,7 @@ class CloudSessionManager:
         default_url: str = DEFAULT_URL,
         login_url: str = LOGIN_URL,
         browser_channel: Optional[str] = None,
+        sync_secret: Optional[str] = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -1166,7 +1178,7 @@ class CloudSessionManager:
         if raw_max_tabs.isdigit():
             self.max_open_tabs = max(1, min(20, int(raw_max_tabs)))
         else:
-            self.max_open_tabs = 4 if self.low_mem else 12
+            self.max_open_tabs = 2 if self.low_mem else 12
 
         self._started_mono = time.monotonic()
         self._playwright: Optional[Playwright] = None
@@ -1178,6 +1190,9 @@ class CloudSessionManager:
         self._batch_login_task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
 
+        self.remote_sync = RemoteStateSync.from_env(
+            self.data_dir, secret=sync_secret or self.store.mobile_token
+        )
         self._panes: dict[str, CloudBrowserPane] = {}
         self._batch_login_queue: list[tuple[str, str]] = []
         self._sync_panes_from_store()
@@ -1193,8 +1208,23 @@ class CloudSessionManager:
             else:
                 pane.sync_metadata(acc)
 
+    def mark_remote_sync_dirty(self) -> None:
+        if self.remote_sync.enabled:
+            self.remote_sync.mark_dirty()
+
+    async def sync_remote_now(self) -> dict[str, Any]:
+        for pane in list(self._panes.values()):
+            if pane.initialized:
+                await pane.save_storage_state()
+        return await self.remote_sync.push_if_changed(force=True)
+
     async def start(self) -> None:
         self._stop_event.clear()
+        if self.remote_sync.enabled:
+            res = await self.remote_sync.pull_if_needed()
+            if res.get("restored"):
+                self.store.load()
+                self._sync_panes_from_store()
         if self._bg_task is None or self._bg_task.done():
             self._bg_task = asyncio.create_task(self._bg_loop(), name="EcoTekCloudBgLoop")
 
@@ -1216,6 +1246,14 @@ class CloudSessionManager:
                 await pane.sleep_tab(mode="deep")
             except Exception:
                 pass
+
+        if self.remote_sync.enabled:
+            try:
+                await asyncio.wait_for(
+                    self.remote_sync.push_if_changed(force=True), timeout=8.0
+                )
+            except Exception as exc:
+                logger.debug("Final remote sync push warning: %s", exc)
 
         async with self._browser_lock:
             if self._browser is not None:
@@ -1261,6 +1299,10 @@ class CloudSessionManager:
                     [
                         "--renderer-process-limit=2",
                         "--js-flags=--max-old-space-size=192",
+                        "--disable-breakpad",
+                        "--disable-component-update",
+                        "--disable-features=BackForwardCache,Translate,MediaRouter",
+                        "--disk-cache-size=16777216",
                     ]
                 )
 
@@ -1353,6 +1395,48 @@ class CloudSessionManager:
             "ram_limit_mb": ram_limit_mb,
         }
 
+    def is_ram_pressured(
+        self, ram_used_mb: int, ram_limit_mb: int, hard: bool = False
+    ) -> bool:
+        if not self.low_mem or ram_limit_mb <= 0:
+            return False
+        if hard:
+            return ram_used_mb >= int(ram_limit_mb * 0.88) or (ram_limit_mb - ram_used_mb) < 65
+        return ram_used_mb >= int(ram_limit_mb * 0.78) or (ram_limit_mb - ram_used_mb) < 100
+
+    async def reclaim_ram_if_critical(self) -> int:
+        if not self.low_mem:
+            return 0
+        ram_used, ram_limit = detect_memory_limits()
+        if not self.is_ram_pressured(ram_used, ram_limit, hard=True):
+            return 0
+        candidates = [
+            p
+            for p in self._panes.values()
+            if p.initialized
+            and p.account_id != self.store.active_account_id
+            and not p.lesson_timer.has_lesson
+        ]
+        if not candidates:
+            return 0
+        candidates.sort(
+            key=lambda p: (
+                0 if p.background_sleep else 1,
+                1 if p.is_logged_in_session() else 0,
+                p.last_activity_mono,
+            )
+        )
+        victim = candidates[0]
+        logger.warning(
+            "Critical RAM (%d/%d MB): deep-sleeping idle tab %s (%s)",
+            ram_used,
+            ram_limit,
+            victim.account_name,
+            victim.account_id,
+        )
+        ok, mode = await victim.sleep_tab(mode="deep")
+        return 1 if (ok and mode == "deep") else 0
+
     async def ensure_tab_capacity(
         self, exclude_id: str, auto_sleep_idle: bool = True
     ) -> tuple[bool, str]:
@@ -1362,36 +1446,54 @@ class CloudSessionManager:
                 for p in self._panes.values()
                 if p.initialized and p.account_id != exclude_id
             ]
-            if len(open_panes) < self.max_open_tabs:
+            ram_used, ram_limit = detect_memory_limits()
+            over_limit = len(open_panes) >= self.max_open_tabs
+            ram_soft = bool(open_panes) and self.is_ram_pressured(
+                ram_used, ram_limit, hard=False
+            )
+            if not over_limit and not ram_soft:
                 return (True, "")
             if not auto_sleep_idle:
-                return (False, "max_tabs_reached")
+                return (False, "max_tabs_reached" if over_limit else "low_ram")
 
             # Prefer sleeping an inactive pane that has no running lesson countdown.
-            candidates = [
-                p for p in open_panes if p.account_id != self.store.active_account_id
+            pool = [
+                p
+                for p in open_panes
+                if p.account_id != self.store.active_account_id
+                and not p.lesson_timer.has_lesson
             ]
-            idle_no_timer = [
-                p for p in candidates if not p.lesson_timer.has_lesson
-            ]
-            pool = idle_no_timer
-            if not pool:
-                return (False, "max_tabs_reached")
-
             pool.sort(
                 key=lambda p: (
                     1 if p.is_logged_in_session() else 0,
                     p.last_activity_mono,
                 )
             )
-            victim = pool[0]
-            logger.info(
-                "Auto-sleeping idle tab %s (%s) to honor max_open_tabs=%d",
-                victim.account_name,
-                victim.account_id,
-                self.max_open_tabs,
-            )
-            await victim.sleep_tab(mode="deep")
+            while pool and (
+                len(open_panes) >= self.max_open_tabs
+                or (
+                    open_panes
+                    and self.is_ram_pressured(ram_used, ram_limit, hard=False)
+                )
+            ):
+                victim = pool.pop(0)
+                logger.info(
+                    "Auto-sleeping idle tab %s (%s) [open=%d/%d, ram=%d/%d MB]",
+                    victim.account_name,
+                    victim.account_id,
+                    len(open_panes),
+                    self.max_open_tabs,
+                    ram_used,
+                    ram_limit,
+                )
+                await victim.sleep_tab(mode="deep")
+                open_panes = [p for p in open_panes if p.account_id != victim.account_id]
+                ram_used, ram_limit = detect_memory_limits()
+
+            if len(open_panes) >= self.max_open_tabs:
+                return (False, "max_tabs_reached")
+            if open_panes and self.is_ram_pressured(ram_used, ram_limit, hard=True):
+                return (False, "low_ram")
             return (True, "")
 
     async def _bg_loop(self) -> None:
@@ -1410,11 +1512,22 @@ class CloudSessionManager:
                     if pane.initialized and pane.page is not None and not pane.page.is_closed():
                         await pane._refresh_meta_and_timer()
 
+                if self.low_mem and tick % 2 == 0:
+                    await self.reclaim_ram_if_critical()
+
                 # Save storage state every ~30s so sessions survive restarts.
                 if tick % 12 == 0:
                     for pane in list(self._panes.values()):
                         if pane.initialized:
                             await pane.save_storage_state()
+                    if self.remote_sync.enabled:
+                        await self.remote_sync.push_if_changed(force=False)
+                elif (
+                    tick % 6 == 0
+                    and self.remote_sync.enabled
+                    and self.remote_sync._dirty
+                ):
+                    await self.remote_sync.push_if_changed(force=False)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -1435,7 +1548,25 @@ class CloudSessionManager:
             if pane is not None:
                 async with self._login_lock:
                     if not self._stop_event.is_set():
-                        await pane.start_auto_login(cccd)
+                        status = await pane.start_auto_login(cccd)
+                        has_more = bool(self._batch_login_queue)
+                        if (
+                            status == "logged_in"
+                            and pane.initialized
+                            and not pane.lesson_timer.has_lesson
+                        ):
+                            await pane.sleep_tab(
+                                mode="deep", close_browser_if_idle=not has_more
+                            )
+                        elif (
+                            status == "error"
+                            and has_more
+                            and pane.initialized
+                            and not pane.lesson_timer.has_lesson
+                        ):
+                            await pane.sleep_tab(
+                                mode="deep", close_browser_if_idle=False
+                            )
             if self._batch_login_queue and not self._stop_event.is_set():
                 await asyncio.sleep(delay)
 
@@ -1550,6 +1681,10 @@ class CloudSessionManager:
                 "ram_used_mb": ram_used,
                 "ram_limit_mb": ram_limit,
                 "uptime_sec": int(time.monotonic() - self._started_mono),
+                "remote_sync_enabled": bool(self.remote_sync.enabled),
+                "remote_sync_status": str(self.remote_sync.status),
+                "remote_sync_last_at": int(self.remote_sync.last_sync_at),
+                "remote_sync_error": str(self.remote_sync.last_error),
             },
         }
 
@@ -1887,16 +2022,21 @@ class CloudSessionManager:
     def add_account(self, name: str, note: str = "") -> AccountItem:
         item = self.store.add_account(name, note)
         self._sync_panes_from_store()
+        self.mark_remote_sync_dirty()
         return item
 
     def add_accounts_batch(self, lines: list[str]) -> list[AccountItem]:
         created = self.store.add_accounts_batch(lines)
         self._sync_panes_from_store()
+        if created:
+            self.mark_remote_sync_dirty()
         return created
 
     def update_account(self, acc_id: str, name: str, note: str) -> Optional[AccountItem]:
         item = self.store.update_account(acc_id, name, note)
         self._sync_panes_from_store()
+        if item is not None:
+            self.mark_remote_sync_dirty()
         return item
 
     async def delete_account(self, acc_id: str) -> bool:
@@ -1910,10 +2050,15 @@ class CloudSessionManager:
                 pass
         ok = self.store.delete_account(acc_id)
         self._sync_panes_from_store()
+        if ok:
+            self.mark_remote_sync_dirty()
         return ok
 
     def move_account(self, acc_id: str, delta: int) -> bool:
-        return self.store.move_account(acc_id, delta)
+        ok = self.store.move_account(acc_id, delta)
+        if ok:
+            self.mark_remote_sync_dirty()
+        return ok
 
     async def sleep_account(
         self, acc_id: str, mode: str = "auto"
@@ -1952,7 +2097,10 @@ class CloudSessionManager:
         pane = self._panes.get(acc_id)
         if pane is None:
             return False
-        return await pane.logout_tab()
+        ok = await pane.logout_tab()
+        if ok:
+            self.mark_remote_sync_dirty()
+        return ok
 
     async def login_account(self, acc_id: str, cccd: str = "") -> tuple[bool, str]:
         acc = self.store.get_account(acc_id)
@@ -1967,11 +2115,20 @@ class CloudSessionManager:
             acc.note = digits
         self.store.save()
         pane.sync_metadata(acc)
+        self.mark_remote_sync_dirty()
         self._batch_login_queue = [
             item for item in self._batch_login_queue if item[0] != acc_id
         ]
         async with self._login_lock:
             status = await pane.start_auto_login(digits)
+            if (
+                status == "logged_in"
+                and pane.initialized
+                and not pane.lesson_timer.has_lesson
+            ):
+                await pane.sleep_tab(
+                    mode="deep", close_browser_if_idle=not bool(self._batch_login_queue)
+                )
         return (status in ("logged_in", "logging_in"), status)
 
     async def apply_cccd_batch(
@@ -1998,6 +2155,8 @@ class CloudSessionManager:
                 except OSError:
                     pass
         self._sync_panes_from_store()
+        if batch_accounts or removed_ids:
+            self.mark_remote_sync_dirty()
 
         queued_ids: list[str] = []
         if auto_login and batch_accounts:

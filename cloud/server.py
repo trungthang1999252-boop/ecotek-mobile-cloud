@@ -76,9 +76,18 @@ def create_app(
     resolved_dir = Path(
         data_dir or os.environ.get("ECOTEK_DATA_DIR", "cloud_data")
     ).resolve()
-    mgr = manager if manager is not None else CloudSessionManager(resolved_dir)
-
     env_tok = os.environ.get("ECOTEK_ACCESS_TOKEN", "").strip()
+    sync_secret_arg = (
+        str(access_token).strip()
+        if access_token is not None and str(access_token).strip()
+        else env_tok
+    ) or None
+    mgr = (
+        manager
+        if manager is not None
+        else CloudSessionManager(resolved_dir, sync_secret=sync_secret_arg)
+    )
+
     active_token = (
         str(access_token).strip()
         if access_token is not None and str(access_token).strip()
@@ -337,7 +346,7 @@ def create_app(
         except TypeError:
             success, err = await mgr.activate_account(acc_id)
         if not success:
-            code = 404 if err == "account_not_found" else (429 if err == "max_tabs_reached" else 500)
+            code = 404 if err == "account_not_found" else (429 if err in ("max_tabs_reached", "low_ram") else 500)
             return _json({"ok": False, "error": err}, status_code=code, cookie_tok=cookie_tok)
         return _json({"ok": True}, cookie_tok=cookie_tok)
 
@@ -725,8 +734,19 @@ def create_app(
         success, login_status = await mgr.login_account(acc_id, str(body.get("cccd") or ""))
         pane = getattr(mgr, "_panes", {}).get(acc_id)
         login_err = str(getattr(pane, "login_error", "") or "") if pane is not None else ""
+        deep_slept = bool(
+            pane is not None
+            and login_status == "logged_in"
+            and not pane.initialized
+            and pane.state_file.exists()
+        )
         return _json(
-            {"ok": bool(success), "login_status": login_status, "login_error": login_err},
+            {
+                "ok": bool(success),
+                "login_status": login_status,
+                "login_error": login_err,
+                "deep_slept": deep_slept,
+            },
             status_code=200 if login_status != "account_not_found" else 404,
             cookie_tok=cookie_tok,
         )
@@ -763,7 +783,7 @@ def create_app(
             return _json({"error": "unauthorized"}, status_code=401)
         success, err = await mgr.wake_account(acc_id)
         if not success:
-            code = 404 if err == "account_not_found" else (429 if err == "max_tabs_reached" else 500)
+            code = 404 if err == "account_not_found" else (429 if err in ("max_tabs_reached", "low_ram") else 500)
             return _json({"ok": False, "error": err}, status_code=code, cookie_tok=cookie_tok)
         return _json({"ok": True}, cookie_tok=cookie_tok)
 
@@ -774,6 +794,28 @@ def create_app(
             return _json({"error": "unauthorized"}, status_code=401)
         success = await mgr.logout_account(acc_id)
         return _json({"ok": bool(success)}, status_code=200 if success else 404, cookie_tok=cookie_tok)
+
+    @app.post("/api/sync/push")
+    async def api_sync_push(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        if not hasattr(mgr, "sync_remote_now"):
+            return _json(
+                {"ok": False, "error": "sync_not_supported"},
+                status_code=400,
+                cookie_tok=cookie_tok,
+            )
+        res = await mgr.sync_remote_now()
+        if isinstance(res, dict) and res.get("ok"):
+            return _json(res, status_code=200, cookie_tok=cookie_tok)
+        reason = str((res or {}).get("reason") or (res or {}).get("error") or "sync_failed")
+        status_code = 400 if reason == "disabled" else 503
+        return _json(
+            res if isinstance(res, dict) else {"ok": False, "error": reason},
+            status_code=status_code,
+            cookie_tok=cookie_tok,
+        )
 
     @app.post("/api/cccd/scan")
     async def api_cccd_scan(request: Request) -> JSONResponse:
