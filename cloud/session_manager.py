@@ -348,6 +348,9 @@ class CloudBrowserPane:
         self.lesson_nav = LessonNavState()
         self.course_list = CourseListState()
         self.scroll_pin = ScrollPinState()
+        self.completed_lesson_paths: set[str] = set()
+        self.completed_course_paths: set[str] = set()
+        self.resume_lesson_url: str = ""
         self.lock = asyncio.Lock()
 
         self._raw_cache_by_q: dict[int, tuple[float, bytes]] = {}
@@ -1509,9 +1512,13 @@ class CloudSessionManager:
         self.remote_sync = RemoteStateSync.from_env(
             self.data_dir, secret=sync_secret or self.store.mobile_token
         )
+        self.rotation_state_file: Path = self.data_dir / "rotation_state.json"
+        self._completed_course_paths: set[str] = set()
+        self._pending_resume_after_login: bool = False
         self._panes: dict[str, CloudBrowserPane] = {}
         self._batch_login_queue: list[tuple[str, str]] = []
         self._sync_panes_from_store()
+        self._load_rotation_state()
 
     def _sync_panes_from_store(self) -> None:
         valid_ids = {acc.id for acc in self.store.accounts}
@@ -1544,6 +1551,7 @@ class CloudSessionManager:
                 if res.get("restored"):
                     self.store.load()
                     self._sync_panes_from_store()
+                    self._load_rotation_state()
             except asyncio.TimeoutError:
                 logger.warning("RemoteStateSync startup pull timed out after 12s; continuing startup.")
         if self._bg_task is None or self._bg_task.done():
@@ -1552,6 +1560,7 @@ class CloudSessionManager:
     async def stop(self) -> None:
         self._stop_event.set()
         self._batch_login_queue.clear()
+        self._save_rotation_state()
         for task in (self._bg_task, self._batch_login_task):
             if task is not None and not task.done():
                 task.cancel()
@@ -1868,6 +1877,7 @@ class CloudSessionManager:
                     for pane in list(self._panes.values()):
                         if pane.initialized:
                             await pane.save_storage_state()
+                    self._save_rotation_state()
                     if self.remote_sync.enabled:
                         await self.remote_sync.push_if_changed(force=False)
                 elif (
@@ -1917,6 +1927,12 @@ class CloudSessionManager:
                             )
             if self._batch_login_queue and not self._stop_event.is_set():
                 await asyncio.sleep(delay)
+        if not self._stop_event.is_set() and self._pending_resume_after_login:
+            self._pending_resume_after_login = False
+            try:
+                await self.run_auto_rotation_step()
+            except Exception as exc:
+                logger.debug("Auto-resume after batch login warning: %s", exc)
 
     def _ordered_accounts(self) -> list[AccountItem]:
         if not self.store.auto_sort_by_timer:
@@ -1929,6 +1945,332 @@ class CloudSessionManager:
             return (pane.initialized, pane.lesson_timer)
 
         return sort_accounts_by_countdown(self.store.accounts, _lookup)
+
+    def _pane_progress_key(self, pane: Optional[CloudBrowserPane]) -> str:
+        if pane is None:
+            return ""
+        digits = "".join(ch for ch in str(pane.account_cccd or "") if ch.isdigit())
+        if len(digits) == 12:
+            return f"c:{digits}"
+        name = str(pane.account_name or "").strip().lower()
+        return f"n:{name}" if name else ""
+
+    def _find_pane_by_progress_key(self, key: str) -> Optional[CloudBrowserPane]:
+        norm_key = str(key or "").strip()
+        if not norm_key:
+            return None
+        for pane in self._panes.values():
+            if self._pane_progress_key(pane) == norm_key:
+                return pane
+        if norm_key.startswith("c:"):
+            digits = norm_key[2:]
+            for pane in self._panes.values():
+                p_digits = "".join(ch for ch in str(pane.account_cccd or "") if ch.isdigit())
+                if p_digits == digits:
+                    return pane
+        elif norm_key.startswith("n:"):
+            name = norm_key[2:].strip().lower()
+            for pane in self._panes.values():
+                if str(pane.account_name or "").strip().lower() == name:
+                    return pane
+        return None
+
+    def export_learning_checkpoint(self) -> dict[str, Any]:
+        self._prune_rotation_ids()
+        participant_keys: list[str] = []
+        for aid in self._rotation_participants:
+            k = self._pane_progress_key(self._panes.get(aid))
+            if k and k not in participant_keys:
+                participant_keys.append(k)
+        queue_keys: list[str] = []
+        for aid in self._rotation_queue:
+            k = self._pane_progress_key(self._panes.get(aid))
+            if k and k not in queue_keys:
+                queue_keys.append(k)
+        completed_keys: list[str] = []
+        for aid in sorted(self._rotation_completed_ids):
+            k = self._pane_progress_key(self._panes.get(aid))
+            if k and k not in completed_keys:
+                completed_keys.append(k)
+
+        students: dict[str, Any] = {}
+        total_completed_lessons = 0
+        in_progress_count = 0
+        all_completed_courses: set[str] = set(self._completed_course_paths)
+        for acc in self.store.accounts:
+            pane = self._panes.get(acc.id)
+            if pane is None:
+                continue
+            key = self._pane_progress_key(pane)
+            if not key:
+                continue
+            eff_url = (
+                pane.current_url
+                if pane.initialized and (is_lesson_slide_url(pane.current_url) or is_course_channel_url(pane.current_url))
+                else (pane.resume_lesson_url or pane.last_url or pane.current_url)
+            )
+            eff_lesson_path = canonical_course_path(eff_url) if is_lesson_slide_url(eff_url) else ""
+            is_finished_timer = bool(
+                pane.initialized
+                and pane.lesson_timer.has_lesson
+                and pane.lesson_timer.is_finished()
+            )
+            rem_sec = (
+                pane.lesson_timer.remaining_seconds()
+                if pane.initialized and pane.lesson_timer.has_lesson
+                else None
+            )
+            in_prog = bool(
+                pane.account_id not in self._rotation_completed_ids
+                and (
+                    bool(pane.resume_lesson_url)
+                    or (
+                        bool(eff_lesson_path)
+                        and eff_lesson_path not in pane.completed_lesson_paths
+                        and not is_finished_timer
+                        and (rem_sec is None or rem_sec > 0)
+                    )
+                )
+            )
+            if in_prog:
+                in_progress_count += 1
+            total_completed_lessons += len(pane.completed_lesson_paths)
+            all_completed_courses.update(pane.completed_course_paths)
+            students[key] = {
+                "last_url": str(eff_url or ""),
+                "current_course_url": str(pane.course_list.current_course_url or ""),
+                "current_course_title": str(pane.course_list.current_course_title or ""),
+                "current_lesson_url": str(pane.course_list.current_lesson_url or ""),
+                "current_lesson_title": str(pane.course_list.current_lesson_title or ""),
+                "in_progress": in_prog,
+                "remaining_sec": int(rem_sec) if rem_sec is not None else None,
+                "completed_lesson_paths": sorted(pane.completed_lesson_paths),
+                "completed_course_paths": sorted(pane.completed_course_paths),
+            }
+
+        return {
+            "version": 1,
+            "saved_at": int(time.time()),
+            "auto_rotate": {
+                "enabled": bool(self.auto_rotate_enabled),
+                "auto_next_lesson": bool(self.auto_rotate_next_lesson),
+                "auto_next_course": bool(self.auto_rotate_next_course),
+                "active": bool(self._rotation_active),
+                "action": str(self._rotation_action or "resume"),
+                "direction": str(self._rotation_direction or "next"),
+                "round": int(self._rotation_round),
+                "course_index": int(self._rotation_course_index),
+                "current_course_url": str(self._rotation_current_course_url),
+                "current_course_title": str(self._rotation_current_course_title),
+                "target_url": str(self._rotation_target_url),
+                "target_title": str(self._rotation_target_title),
+                "enter_first_lesson": bool(self._rotation_enter_first_lesson),
+                "visited_course_paths": list(self._rotation_visited_course_paths),
+                "completed_course_paths": sorted(self._completed_course_paths),
+                "participant_keys": participant_keys,
+                "queue_keys": queue_keys,
+                "completed_keys": completed_keys,
+            },
+            "students": students,
+            "summary": {
+                "completed_lessons": total_completed_lessons,
+                "completed_courses": len(all_completed_courses),
+                "in_progress_students": in_progress_count,
+                "completed_students_in_round": len(self._rotation_completed_ids),
+            },
+        }
+
+    def _save_rotation_state(self) -> None:
+        try:
+            payload = self.export_learning_checkpoint()
+            _atomic_write_text(
+                self.rotation_state_file,
+                json.dumps(payload, ensure_ascii=False, indent=2),
+            )
+            self.mark_remote_sync_dirty()
+        except Exception as exc:
+            logger.debug("Save rotation_state warning: %s", exc)
+
+    def _load_rotation_state(self) -> bool:
+        if not self.rotation_state_file.exists():
+            return False
+        try:
+            parsed = json.loads(self.rotation_state_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.debug("Load rotation_state warning: %s", exc)
+            return False
+        if not isinstance(parsed, dict):
+            return False
+        res = self.restore_learning_checkpoint(parsed, resume_after_login=False)
+        return bool(res.get("ok"))
+
+    def restore_learning_checkpoint(
+        self, checkpoint: dict[str, Any], resume_after_login: bool = True
+    ) -> dict[str, Any]:
+        if not isinstance(checkpoint, dict):
+            return {"ok": False, "error": "invalid_checkpoint"}
+
+        raw_students = checkpoint.get("students")
+        restored_students = 0
+        if isinstance(raw_students, dict):
+            for key, sdata in raw_students.items():
+                if not isinstance(sdata, dict):
+                    continue
+                pane = self._find_pane_by_progress_key(str(key))
+                if pane is None:
+                    continue
+                restored_students += 1
+                for lp in sdata.get("completed_lesson_paths") or []:
+                    cp = canonical_course_path(str(lp))
+                    if cp:
+                        pane.completed_lesson_paths.add(cp)
+                for cp_raw in sdata.get("completed_course_paths") or []:
+                    cp = canonical_course_path(str(cp_raw))
+                    if cp:
+                        pane.completed_course_paths.add(cp)
+
+                last_u = normalize_course_url(str(sdata.get("last_url") or ""))
+                if last_u and not pane.last_url:
+                    pane.last_url = last_u
+                cur_cu = normalize_course_url(str(sdata.get("current_course_url") or ""))
+                cur_ct = str(sdata.get("current_course_title") or "")
+                if cur_cu and not pane.course_list.current_course_url:
+                    pane.course_list.current_course_url = cur_cu
+                if cur_ct and not pane.course_list.current_course_title:
+                    pane.course_list.current_course_title = cur_ct
+                cur_lu = normalize_course_url(str(sdata.get("current_lesson_url") or ""))
+                cur_lt = str(sdata.get("current_lesson_title") or "")
+                if cur_lu and not pane.course_list.current_lesson_url:
+                    pane.course_list.current_lesson_url = cur_lu
+                if cur_lt and not pane.course_list.current_lesson_title:
+                    pane.course_list.current_lesson_title = cur_lt
+
+                if (
+                    bool(sdata.get("in_progress"))
+                    and last_u
+                    and is_lesson_slide_url(last_u)
+                    and canonical_course_path(last_u) not in pane.completed_lesson_paths
+                ):
+                    pane.resume_lesson_url = last_u
+
+        ar = checkpoint.get("auto_rotate")
+        if isinstance(ar, dict):
+            if "enabled" in ar:
+                self.auto_rotate_enabled = bool(ar.get("enabled", True))
+            if "auto_next_lesson" in ar:
+                self.auto_rotate_next_lesson = bool(ar.get("auto_next_lesson", True))
+            if "auto_next_course" in ar:
+                self.auto_rotate_next_course = bool(ar.get("auto_next_course", True))
+            self._rotation_action = str(ar.get("action") or "resume")
+            self._rotation_direction = str(ar.get("direction") or "next")
+            self._rotation_round = max(0, int(ar.get("round") or 0))
+            self._rotation_course_index = max(0, int(ar.get("course_index") or 0))
+            self._rotation_current_course_url = str(ar.get("current_course_url") or "")
+            self._rotation_current_course_title = str(ar.get("current_course_title") or "")
+            self._rotation_target_url = str(ar.get("target_url") or "")
+            self._rotation_target_title = str(ar.get("target_title") or "")
+            self._rotation_enter_first_lesson = bool(ar.get("enter_first_lesson", True))
+            self._rotation_visited_course_paths = [
+                cp
+                for cp in (
+                    canonical_course_path(str(x))
+                    for x in (ar.get("visited_course_paths") or [])
+                )
+                if cp
+            ]
+            for cp_raw in ar.get("completed_course_paths") or []:
+                cp = canonical_course_path(str(cp_raw))
+                if cp:
+                    self._completed_course_paths.add(cp)
+
+            completed_ids: set[str] = set()
+            for ck in ar.get("completed_keys") or []:
+                p = self._find_pane_by_progress_key(str(ck))
+                if p is not None:
+                    completed_ids.add(p.account_id)
+                    p.resume_lesson_url = ""
+            self._rotation_completed_ids = completed_ids
+
+            participants: list[str] = []
+            for pk in ar.get("participant_keys") or []:
+                p = self._find_pane_by_progress_key(str(pk))
+                if p is not None and p.account_id not in participants:
+                    participants.append(p.account_id)
+            if not participants:
+                participants = [
+                    acc.id for acc in self.store.accounts if acc.id in self._panes
+                ]
+            self._rotation_participants = participants
+
+            queue_ids_from_cp: list[str] = []
+            for qk in ar.get("queue_keys") or []:
+                p = self._find_pane_by_progress_key(str(qk))
+                if p is not None and p.account_id not in queue_ids_from_cp:
+                    queue_ids_from_cp.append(p.account_id)
+
+            rebuilt_queue: list[str] = []
+            # Priority 1: Interrupted in-progress students first so they finish remaining time.
+            for aid in participants + queue_ids_from_cp:
+                if aid in completed_ids or aid in rebuilt_queue:
+                    continue
+                p = self._panes.get(aid)
+                if p is not None and p.resume_lesson_url:
+                    rebuilt_queue.append(aid)
+
+            # Priority 2: Explicitly queued students.
+            for aid in queue_ids_from_cp:
+                if aid in completed_ids or aid in rebuilt_queue:
+                    continue
+                rebuilt_queue.append(aid)
+
+            # Priority 3: Any remaining active participants not yet completed.
+            if ar.get("active"):
+                for aid in participants:
+                    if aid in completed_ids or aid in rebuilt_queue:
+                        continue
+                    rebuilt_queue.append(aid)
+
+            self._rotation_queue = rebuilt_queue
+            self._rotation_active = bool(ar.get("active") or rebuilt_queue)
+            self._rotation_total = len(participants)
+            if self._rotation_active:
+                self._rotation_round_progressed = True
+                self._rotation_finished_all = False
+
+        if resume_after_login and self._rotation_active:
+            self._pending_resume_after_login = bool(self._batch_login_queue)
+
+        self._save_rotation_state()
+        in_prog_cnt = sum(
+            1
+            for aid in self._rotation_queue
+            if aid in self._panes and bool(self._panes[aid].resume_lesson_url)
+        )
+        return {
+            "ok": True,
+            "restored_students": restored_students,
+            "in_progress_count": in_prog_cnt,
+            "skipped_completed_count": len(self._rotation_completed_ids),
+            "queued_count": len(self._rotation_queue),
+            "pending_resume_after_login": bool(self._pending_resume_after_login),
+        }
+
+    def reset_learning_progress(self) -> dict[str, Any]:
+        for pane in self._panes.values():
+            pane.completed_lesson_paths.clear()
+            pane.completed_course_paths.clear()
+            pane.resume_lesson_url = ""
+        self._completed_course_paths.clear()
+        self._rotation_visited_course_paths.clear()
+        self._rotation_completed_ids.clear()
+        self._pending_resume_after_login = False
+        try:
+            if self.rotation_state_file.exists():
+                self.rotation_state_file.unlink()
+        except OSError:
+            pass
+        self.mark_remote_sync_dirty()
+        return {"ok": True}
 
     def _prune_rotation_ids(self) -> None:
         valid_ids = set(self._panes.keys())
@@ -2055,6 +2397,7 @@ class CloudSessionManager:
             cp = canonical_course_path(cur_c_url)
             self._rotation_visited_course_paths = [cp] if cp else []
             self._rotation_course_index = 1
+        self._save_rotation_state()
         await self.run_auto_rotation_step()
         return self.get_rotation_state()
 
@@ -2104,7 +2447,10 @@ class CloudSessionManager:
         if not catalog:
             return None
 
-        visited = set(self._rotation_visited_course_paths)
+        visited = set(self._rotation_visited_course_paths) | set(self._completed_course_paths)
+        participant_panes = [
+            self._panes[aid] for aid in participant_ids if aid in self._panes
+        ]
         cur_p = canonical_course_path(self._rotation_current_course_url)
         start_idx = 0
         if cur_p:
@@ -2116,6 +2462,10 @@ class CloudSessionManager:
         reordered = catalog[start_idx:] + catalog[:start_idx]
         for item in reordered:
             if item["path"] in visited or item["completed"]:
+                continue
+            if participant_panes and all(
+                item["path"] in p.completed_course_paths for p in participant_panes
+            ):
                 continue
             return {
                 "url": item["url"],
@@ -2130,6 +2480,14 @@ class CloudSessionManager:
     ) -> tuple[bool, int]:
         if not self.auto_rotate_next_course:
             return (False, 0)
+        cur_cp = canonical_course_path(self._rotation_current_course_url)
+        if cur_cp:
+            self._completed_course_paths.add(cur_cp)
+            for aid in self._rotation_participants:
+                p = self._panes.get(aid)
+                if p is not None:
+                    p.completed_course_paths.add(cur_cp)
+            self._save_rotation_state()
         next_participants = [
             aid
             for aid in self._rotation_participants
@@ -2175,7 +2533,18 @@ class CloudSessionManager:
                 continue
 
             ok = False
-            if self._rotation_action == "select_course" and self._rotation_target_url:
+            skipped_completed = False
+            if pane.resume_lesson_url:
+                try:
+                    ok, _ = await pane.ensure_initialized(
+                        initial_url=pane.resume_lesson_url
+                    )
+                except Exception:
+                    ok = False
+                if ok:
+                    pane.resume_lesson_url = ""
+                    self._rotation_round_progressed = True
+            elif self._rotation_action == "select_course" and self._rotation_target_url:
                 match = pane.course_list.find_matching_course(
                     self._rotation_target_url, self._rotation_target_title
                 )
@@ -2187,6 +2556,10 @@ class CloudSessionManager:
                     if match is not None
                     else self._rotation_target_title
                 )
+                target_cp = canonical_course_path(target)
+                if target_cp and target_cp in pane.completed_course_paths:
+                    self._rotation_completed_ids.add(pane.account_id)
+                    continue
                 if (
                     self._rotation_enter_first_lesson
                     and self._rotation_shared_lessons
@@ -2214,8 +2587,35 @@ class CloudSessionManager:
                     ok = False
                 if ok:
                     self._rotation_round_progressed = True
+                    # Skip lessons already completed by this student in earlier sessions.
+                    for _hop in range(15):
+                        cur_lp = canonical_course_path(pane.current_url)
+                        if (
+                            not is_lesson_slide_url(pane.current_url)
+                            or not cur_lp
+                            or cur_lp not in pane.completed_lesson_paths
+                        ):
+                            break
+                        prev_u = pane.current_url
+                        res_sw = await pane.switch_lesson("next")
+                        if not res_sw.get("clicked"):
+                            if target_cp:
+                                pane.completed_course_paths.add(target_cp)
+                            await pane.sleep_tab(
+                                mode="deep", close_browser_if_idle=False
+                            )
+                            self._rotation_completed_ids.add(pane.account_id)
+                            skipped_completed = True
+                            ok = False
+                            break
+                        pane.lesson_timer.clear()
+                        try:
+                            await pane._wait_after_lesson_switch(prev_u)
+                        except Exception:
+                            pass
                     if (
-                        self._rotation_enter_first_lesson
+                        ok
+                        and self._rotation_enter_first_lesson
                         and not self._rotation_shared_first_url
                         and is_course_channel_url(target)
                     ):
@@ -2247,7 +2647,26 @@ class CloudSessionManager:
                         except Exception:
                             pass
                         ok = True
-                        self._rotation_round_progressed = True
+                        for _hop in range(15):
+                            cur_lp = canonical_course_path(pane.current_url)
+                            if (
+                                not is_lesson_slide_url(pane.current_url)
+                                or not cur_lp
+                                or cur_lp not in pane.completed_lesson_paths
+                            ):
+                                break
+                            prev_u2 = pane.current_url
+                            res_sw2 = await pane.switch_lesson("next")
+                            if not res_sw2.get("clicked"):
+                                ok = False
+                                break
+                            pane.lesson_timer.clear()
+                            try:
+                                await pane._wait_after_lesson_switch(prev_u2)
+                            except Exception:
+                                pass
+                        if ok:
+                            self._rotation_round_progressed = True
                     elif res_sw.get("reason") == "disabled" or (
                         pane.lesson_timer.has_lesson
                         and not pane.lesson_timer.is_finished(now_mono=now)
@@ -2265,6 +2684,9 @@ class CloudSessionManager:
                     ok = False
                 if ok:
                     self._rotation_round_progressed = True
+
+            if skipped_completed:
+                continue
 
             cur_low = (pane.current_url or "").strip().lower()
             if not ok or "/web/login" in cur_low:
@@ -2337,11 +2759,18 @@ class CloudSessionManager:
                         mode="deep", close_browser_if_idle=False
                     )
                     if ok_s and mode_s == "deep":
+                        fin_url = pane.last_url or pane.current_url
+                        fin_lp = canonical_course_path(fin_url)
+                        if fin_lp and is_lesson_slide_url(fin_url):
+                            pane.completed_lesson_paths.add(fin_lp)
+                        pane.resume_lesson_url = ""
                         self._rotation_completed_ids.add(pane.account_id)
                         self._rotation_queue = [
                             aid for aid in self._rotation_queue if aid != pane.account_id
                         ]
                         rotated_out += 1
+            if rotated_out > 0:
+                self._save_rotation_state()
 
             # Phase B: Fill open tab slots up to max_open_tabs from rotation queue.
             rotated_in += await self._fill_rotation_slots_unlocked(now)
@@ -2383,11 +2812,19 @@ class CloudSessionManager:
                         rotated_in += opened_c
 
                 if not self._rotation_queue and self.open_tab_count() == 0:
+                    cur_cp = canonical_course_path(self._rotation_current_course_url)
+                    if cur_cp:
+                        self._completed_course_paths.add(cur_cp)
+                        for aid in self._rotation_participants:
+                            p = self._panes.get(aid)
+                            if p is not None:
+                                p.completed_course_paths.add(cur_cp)
                     self._rotation_active = False
                     self._rotation_finished_all = bool(
                         self.auto_rotate_next_lesson
                         or self.auto_rotate_next_course
                     )
+                    self._save_rotation_state()
                     if self.low_mem:
                         await self.close_idle_browser()
 
@@ -2503,6 +2940,7 @@ class CloudSessionManager:
             "reminder_minutes": self.store.reminder_minutes,
             "auto_sort_by_timer": self.store.auto_sort_by_timer,
             "auto_rotate": self.get_rotation_state(),
+            "learning_checkpoint": self.export_learning_checkpoint(),
             "server_info": {
                 "mode": "cloud",
                 "low_mem": self.low_mem,
@@ -2763,6 +3201,7 @@ class CloudSessionManager:
                 summary["waiting_slot_count"] = len(waiting_panes)
                 summary["max_open_tabs"] = self.max_open_tabs
                 summary["auto_rotate_active"] = self._rotation_active
+                self._save_rotation_state()
                 return summary
 
         pane = self._panes.get(target_id)
@@ -3110,6 +3549,7 @@ class CloudSessionManager:
                     self._rotation_round = 0
                     self._rotation_finished_all = False
 
+                self._save_rotation_state()
                 return {
                     "ok": True,
                     "applied_count": applied_count,

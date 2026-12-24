@@ -543,6 +543,31 @@ def create_app(
             payload["step"] = step_res
         return _json(payload, cookie_tok=cookie_tok)
 
+    @app.post("/api/rotation/restore")
+    async def api_rotation_restore(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        checkpoint = body.get("checkpoint")
+        if not isinstance(checkpoint, dict):
+            return _json({"ok": False, "error": "invalid_checkpoint"}, status_code=400, cookie_tok=cookie_tok)
+        resume_now = bool(body.get("resume_now", True))
+        if not hasattr(mgr, "restore_learning_checkpoint"):
+            return _json({"ok": False, "error": "unsupported"}, status_code=400, cookie_tok=cookie_tok)
+        cp_res = mgr.restore_learning_checkpoint(checkpoint, resume_after_login=resume_now)
+        if resume_now and not getattr(mgr, "_batch_login_queue", None) and cp_res.get("queued_count", 0) > 0:
+            await mgr.run_auto_rotation_step()
+        return _json({"ok": True, "restored": cp_res, "auto_rotate": mgr.get_rotation_state()}, cookie_tok=cookie_tok)
+
+    @app.post("/api/rotation/reset_progress")
+    async def api_rotation_reset_progress(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        res = mgr.reset_learning_progress() if hasattr(mgr, "reset_learning_progress") else {"ok": True}
+        return _json(res, cookie_tok=cookie_tok)
+
     @app.post("/api/lesson_switch")
     async def api_lesson_switch(request: Request) -> JSONResponse:
         ok, cookie_tok = _check_auth(request)
@@ -1024,6 +1049,19 @@ def create_app(
             move_to_front=bool(body.get("move_to_front", True)),
             auto_login=bool(body.get("auto_login", True)),
         )
+        checkpoint = body.get("checkpoint")
+        if isinstance(checkpoint, dict) and checkpoint and hasattr(mgr, "restore_learning_checkpoint"):
+            auto_login_flag = bool(body.get("auto_login", True))
+            cp_res = mgr.restore_learning_checkpoint(
+                checkpoint, resume_after_login=auto_login_flag
+            )
+            if (
+                auto_login_flag
+                and not res.get("queued_login_ids")
+                and cp_res.get("queued_count", 0) > 0
+            ):
+                await mgr.run_auto_rotation_step()
+            res["checkpoint_restored"] = cp_res
         return _json(res, cookie_tok=cookie_tok)
 
     return app

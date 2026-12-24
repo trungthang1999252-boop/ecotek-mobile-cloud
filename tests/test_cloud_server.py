@@ -2158,7 +2158,7 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
                         "finished": False,
                         "slide_key": "/slides/slide/bai-1-101",
                     },
-                    now_mono=100.0,
+                    now_mono=time.monotonic(),
                 )
                 return True
 
@@ -2588,7 +2588,7 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
                         "finished": False,
                         "slide_key": "/slides/slide/" + (_p.current_url.split("/")[-1]),
                     },
-                    now_mono=100.0,
+                    now_mono=time.monotonic(),
                 )
                 return True
 
@@ -3176,6 +3176,215 @@ class TestRemoteStateSync(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp_src, ignore_errors=True)
             shutil.rmtree(tmp_dst, ignore_errors=True)
+
+
+class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
+    async def test_learning_checkpoint_persists_and_resumes_in_progress_skipping_completed(self) -> None:
+        tmp1 = Path(tempfile.mkdtemp(prefix="ecotek_cp1_"))
+        tmp2 = Path(tempfile.mkdtemp(prefix="ecotek_cp2_"))
+        try:
+            mgr1 = CloudSessionManager(tmp1)
+            mgr1.max_open_tabs = 3
+            mgr1.auto_rotate_enabled = True
+            mgr1.auto_rotate_next_lesson = True
+            mgr1.auto_rotate_next_course = True
+
+            entries = [
+                ("HV 1", "052205000001"),
+                ("HV 2", "052205000002"),
+                ("HV 3", "052205000003"),
+                ("HV 4", "052205000004"),
+            ]
+            await mgr1.apply_cccd_batch(entries, remove_empty_placeholders=True, auto_login=False)
+            panes1 = [mgr1._panes[acc.id] for acc in mgr1.store.accounts]
+            c0_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-da-xong-0"
+            c1_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-hien-tai-1"
+            c1_ls1 = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-101"
+
+            # Course 0 already completed; Course 1 Lesson 1:
+            # HV1 finished Lesson 1; HV2 interrupted mid-Lesson 1; HV3 & HV4 queued.
+            mgr1._completed_course_paths.add("/slides/mon-da-xong-0")
+            for p in panes1:
+                p.completed_course_paths.add("/slides/mon-da-xong-0")
+            panes1[0].completed_lesson_paths.add("/slides/slide/bai-1-101")
+            panes1[1].initialized = True
+            panes1[1].current_url = c1_ls1
+            panes1[1].last_url = c1_ls1
+            panes1[1].lesson_timer.update_from_probe(
+                {
+                    "found": True,
+                    "source": "ect_countdown",
+                    "remaining_sec": 400,
+                    "total_sec": 600,
+                    "paused": False,
+                    "finished": False,
+                    "slide_key": "/slides/slide/bai-1-101",
+                },
+                now_mono=time.monotonic(),
+            )
+
+            mgr1._rotation_active = True
+            mgr1._rotation_action = "select_course"
+            mgr1._rotation_target_url = c1_url
+            mgr1._rotation_target_title = "Môn hiện tại"
+            mgr1._rotation_current_course_url = c1_url
+            mgr1._rotation_current_course_title = "Môn hiện tại"
+            mgr1._rotation_visited_course_paths = ["/slides/mon-da-xong-0", "/slides/mon-hien-tai-1"]
+            mgr1._rotation_participants = [p.account_id for p in panes1]
+            mgr1._rotation_completed_ids = {panes1[0].account_id}
+            mgr1._rotation_queue = [panes1[2].account_id, panes1[3].account_id]
+            mgr1._save_rotation_state()
+
+            self.assertTrue(mgr1.rotation_state_file.exists())
+            checkpoint = mgr1.export_learning_checkpoint()
+            self.assertEqual(checkpoint["summary"]["completed_lessons"], 1)
+            self.assertEqual(checkpoint["summary"]["completed_courses"], 1)
+            self.assertEqual(checkpoint["summary"]["in_progress_students"], 1)
+
+            # Simulate fresh Render restart with brand-new account IDs for the same 4 CCCDs.
+            mgr2 = CloudSessionManager(tmp2)
+            mgr2.max_open_tabs = 3
+            await mgr2.apply_cccd_batch(entries, remove_empty_placeholders=True, auto_login=False)
+            panes2 = [mgr2._panes[acc.id] for acc in mgr2.store.accounts]
+            self.assertNotEqual(panes1[0].account_id, panes2[0].account_id)
+
+            res = mgr2.restore_learning_checkpoint(checkpoint, resume_after_login=False)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["in_progress_count"], 1)
+            self.assertEqual(res["skipped_completed_count"], 1)
+
+            # HV1 skipped, HV2 prioritized first with exact resume_lesson_url, then HV3 & HV4
+            self.assertIn(panes2[0].account_id, mgr2._rotation_completed_ids)
+            self.assertNotIn(panes2[0].account_id, mgr2._rotation_queue)
+            self.assertEqual(
+                mgr2._rotation_queue,
+                [panes2[1].account_id, panes2[2].account_id, panes2[3].account_id],
+            )
+            self.assertEqual(panes2[1].resume_lesson_url, c1_ls1)
+
+            # _pick_next_course_for_rotation must skip Course 0
+            for p in panes2:
+                p.course_list.update_from_payload(
+                    {
+                        "status": "ready",
+                        "logged_in": True,
+                        "courses": [
+                            {"title": "Môn 0", "url": c0_url, "lessons": []},
+                            {"title": "Môn 2", "url": "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-moi-2", "lessons": []},
+                        ],
+                    }
+                )
+            nxt_c = mgr2._pick_next_course_for_rotation([p.account_id for p in panes2])
+            self.assertIsNotNone(nxt_c)
+            self.assertEqual(nxt_c["url"], "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-moi-2")
+
+            # Running auto rotation opens HV2 at exact lesson1 URL, and HV3 & HV4, without opening HV1
+            opened_calls: list[tuple[str, str]] = []
+            for idx, p in enumerate(panes2):
+                p.state_file.parent.mkdir(parents=True, exist_ok=True)
+                p.state_file.write_text(
+                    json.dumps({"cookies": [{"name": "session_id", "value": f"CP{idx}"}]}),
+                    encoding="utf-8",
+                )
+                p.login_status = "logged_in"
+
+                async def _fake_ensure(initial_url: str | None = None, auto_sleep_idle: bool = True, _p=p) -> tuple[bool, str]:
+                    opened_calls.append((_p.account_id, str(initial_url or "")))
+                    _p.initialized = True
+                    _p.status = "ready"
+                    _p.current_url = initial_url or c1_ls1
+                    _p.last_url = _p.current_url
+                    return (True, "")
+
+                async def _fake_sel(url: str, title: str = "", enter_first_lesson: bool = True, _p=p) -> bool:
+                    opened_calls.append((_p.account_id, str(url)))
+                    _p.initialized = True
+                    _p.status = "ready"
+                    _p.current_url = c1_ls1
+                    _p.last_url = c1_ls1
+                    return True
+
+                p.ensure_initialized = _fake_ensure  # type: ignore[method-assign]
+                p.select_course = _fake_sel  # type: ignore[method-assign]
+
+            step_res = await mgr2.run_auto_rotation_step(now_mono=200.0)
+            self.assertEqual(step_res["rotated_in"], 3)
+            self.assertEqual(opened_calls[0], (panes2[1].account_id, c1_ls1))
+            opened_ids = {aid for aid, _ in opened_calls}
+            self.assertEqual(opened_ids, {panes2[1].account_id, panes2[2].account_id, panes2[3].account_id})
+            self.assertNotIn(panes2[0].account_id, opened_ids)
+        finally:
+            shutil.rmtree(tmp1, ignore_errors=True)
+            shutil.rmtree(tmp2, ignore_errors=True)
+
+    async def test_api_cccd_apply_login_restores_checkpoint_and_reset_progress(self) -> None:
+        from fastapi.testclient import TestClient
+
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_cp_api_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            app = create_app(data_dir=tmp, access_token="tok_cp", manager=mgr)
+            client = TestClient(app)
+
+            checkpoint = {
+                "version": 1,
+                "auto_rotate": {
+                    "active": True,
+                    "action": "select_course",
+                    "target_url": "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-1",
+                    "completed_course_paths": ["/slides/mon-0"],
+                    "participant_keys": ["c:052205000011", "c:052205000012"],
+                    "queue_keys": ["c:052205000012"],
+                    "completed_keys": ["c:052205000011"],
+                },
+                "students": {
+                    "c:052205000011": {
+                        "completed_lesson_paths": ["/slides/slide/bai-1-1"],
+                        "completed_course_paths": ["/slides/mon-0"],
+                        "in_progress": False,
+                    },
+                    "c:052205000012": {
+                        "last_url": "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-1",
+                        "in_progress": True,
+                    },
+                },
+            }
+
+            r_apply = client.post(
+                "/api/cccd/apply_login",
+                headers={"X-Auth-Token": "tok_cp"},
+                json={
+                    "entries": [
+                        {"name": "HV A", "cccd": "052205000011"},
+                        {"name": "HV B", "cccd": "052205000012"},
+                    ],
+                    "remove_empty_placeholders": True,
+                    "auto_login": False,
+                    "checkpoint": checkpoint,
+                },
+            )
+            self.assertEqual(r_apply.status_code, 200)
+            body = r_apply.json()
+            self.assertTrue(body["ok"])
+            self.assertEqual(body["checkpoint_restored"]["in_progress_count"], 1)
+            self.assertEqual(body["checkpoint_restored"]["skipped_completed_count"], 1)
+
+            r_state = client.get("/api/state", headers={"X-Auth-Token": "tok_cp"})
+            self.assertEqual(r_state.status_code, 200)
+            self.assertIn("learning_checkpoint", r_state.json())
+
+            r_reset = client.post("/api/rotation/reset_progress", headers={"X-Auth-Token": "tok_cp"}, json={})
+            self.assertEqual(r_reset.status_code, 200)
+            self.assertTrue(r_reset.json()["ok"])
+            self.assertEqual(len(mgr._completed_course_paths), 0)
+
+            r_html = client.get("/?token=tok_cp")
+            self.assertEqual(r_html.status_code, 200)
+            html = r_html.text
+            self.assertIn("learning_checkpoint", html)
+            self.assertIn("/api/rotation/reset_progress", html)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

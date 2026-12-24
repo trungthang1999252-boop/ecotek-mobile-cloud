@@ -712,6 +712,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         <div class="row" style="flex-wrap:wrap;">
           <button id="btnRestoreAndLogin" type="button" style="flex:1.4;min-width:140px;height:36px;background:#059669;color:#fff;font-size:12.5px;">🚀 Khôi phục &amp; Tự ĐN</button>
           <button id="btnRestoreOnly" type="button" style="flex:1;min-width:96px;height:36px;font-size:12.5px;">📋 Chỉ nạp DS</button>
+          <button id="btnResetProgress" type="button" style="height:36px;padding:0 10px;font-size:12px;background:#334155;color:#E2E8F0;" title="Xóa tiến độ bài/môn đã nhớ để học lại từ đầu">🧹 Xóa tiến độ</button>
           <button id="btnClearLocalBackup" type="button" style="height:36px;padding:0 10px;font-size:12px;background:#3F1D24;color:#FECACA;">🗑 Xóa</button>
           <button id="btnRemoteSyncNow" type="button" style="display:none;flex-basis:100%;height:34px;font-size:12.5px;background:#1E3A8A;border:1px solid #3B82F6;color:#fff;">☁ Lưu Cloud ngay</button>
         </div>
@@ -928,6 +929,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       let restoreBannerDismissed = false;
       let restoreBusy = false;
       let pendingClearBackup = false;
+      let pendingResetProgress = false;
       let lastBackupSignature = "";
       const DEFAULT_PH_SUB = "Chạm trực tiếp vào màn hình để bấm. Vuốt dọc hoặc dùng nút ▲/▼ để cuộn.";
 
@@ -986,6 +988,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       const elRemoteSyncInfo = document.getElementById("remoteSyncInfo");
       const elBtnRestoreAndLogin = document.getElementById("btnRestoreAndLogin");
       const elBtnRestoreOnly = document.getElementById("btnRestoreOnly");
+      const elBtnResetProgress = document.getElementById("btnResetProgress");
       const elBtnClearLocalBackup = document.getElementById("btnClearLocalBackup");
       const elBtnRemoteSyncNow = document.getElementById("btnRemoteSyncNow");
       const elBtnUpdateApp = document.getElementById("btnUpdateApp");
@@ -1122,7 +1125,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           elReconnect.style.display = "none";
           state = await res.json();
           stateFetchedAt = Date.now();
-          saveLocalBackupFromState(state.accounts);
+          saveLocalBackupFromState(state.accounts, state.learning_checkpoint);
           syncUpdateNotice(state.ui_version);
           renderUI();
           if (!autoWokeOnce) {
@@ -1757,23 +1760,49 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           if (!parsed || !Array.isArray(parsed.entries) || !parsed.entries.length) return null;
           return {
             saved_at: Number(parsed.saved_at || 0),
-            entries: parsed.entries
+            entries: parsed.entries,
+            checkpoint: parsed.checkpoint && typeof parsed.checkpoint === "object" ? parsed.checkpoint : null
           };
         } catch (_e) {
           return null;
         }
       }
 
-      function saveLocalBackupFromState(accounts) {
+      function checkpointHasProgress(cp) {
+        if (!cp || typeof cp !== "object") return false;
+        const sm = cp.summary || {};
+        if (Number(sm.completed_lessons || 0) > 0 || Number(sm.completed_courses || 0) > 0 || Number(sm.in_progress_students || 0) > 0 || Number(sm.completed_students_in_round || 0) > 0) {
+          return true;
+        }
+        const ar = cp.auto_rotate || {};
+        return !!(ar.active || (Array.isArray(ar.queue_keys) && ar.queue_keys.length));
+      }
+
+      function formatCheckpointSummary(cp) {
+        if (!cp || typeof cp !== "object") return "";
+        const sm = cp.summary || {};
+        const parts = [];
+        if (Number(sm.completed_lessons || 0) > 0) parts.push(`${Number(sm.completed_lessons)} bài xong`);
+        if (Number(sm.completed_courses || 0) > 0) parts.push(`${Number(sm.completed_courses)} môn xong`);
+        if (Number(sm.in_progress_students || 0) > 0) parts.push(`${Number(sm.in_progress_students)} đang học dở`);
+        return parts.length ? `Đã nhớ tiến độ: ${parts.join(" • ")}` : "";
+      }
+
+      function saveLocalBackupFromState(accounts, checkpoint) {
         if (isDefaultPlaceholderAccounts(accounts)) return;
         const entries = extractBackupEntries(accounts);
         if (!entries.length) return;
-        const sig = JSON.stringify(entries);
+        const prev = loadLocalBackup();
+        const effCp = checkpointHasProgress(checkpoint)
+          ? checkpoint
+          : (prev && checkpointHasProgress(prev.checkpoint) ? prev.checkpoint : (checkpoint || null));
+        const sig = JSON.stringify({ entries, checkpoint: effCp });
         if (sig === lastBackupSignature) return;
         try {
           localStorage.setItem(LOCAL_BACKUP_KEY, JSON.stringify({
             saved_at: Date.now(),
-            entries
+            entries,
+            checkpoint: effCp
           }));
           lastBackupSignature = sig;
           restoreBannerDismissed = false;
@@ -1799,12 +1828,18 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           elLocalBackupBadge.className = cnt > 0 ? "badge ok" : "badge";
         }
         if (elLocalBackupInfo) {
+          const cpNote = backup ? formatCheckpointSummary(backup.checkpoint) : "";
           elLocalBackupInfo.textContent = cnt > 0
-            ? `Đã sao lưu ${cnt} học viên trên ĐT (${formatBackupTime(backup.saved_at)}). Nếu Cloud khởi động lại, bấm 1 chạm để khôi phục.`
-            : "Chưa có bản sao lưu. Khi thêm/quét CCCD, app tự động lưu bản dự phòng vào điện thoại.";
+            ? `Đã sao lưu ${cnt} học viên trên ĐT (${formatBackupTime(backup.saved_at)}). ${cpNote ? cpNote + ". " : ""}Nếu Cloud khởi động lại, bấm 1 chạm để khôi phục & học tiếp.`
+            : "Chưa có bản sao lưu. Khi thêm/quét CCCD, app tự động lưu bản dự phòng & tiến độ vào điện thoại.";
         }
         if (elBtnRestoreAndLogin) elBtnRestoreAndLogin.disabled = cnt === 0 || restoreBusy;
         if (elBtnRestoreOnly) elBtnRestoreOnly.disabled = cnt === 0 || restoreBusy;
+        if (elBtnResetProgress) {
+          const hasProg = !!(backup && checkpointHasProgress(backup.checkpoint)) || checkpointHasProgress(state.learning_checkpoint);
+          elBtnResetProgress.disabled = !hasProg;
+          elBtnResetProgress.textContent = pendingResetProgress ? "Xác nhận học lại?" : "🧹 Xóa tiến độ";
+        }
         if (elBtnClearLocalBackup) {
           elBtnClearLocalBackup.disabled = cnt === 0;
           elBtnClearLocalBackup.textContent = pendingClearBackup ? "Xác nhận xóa?" : "🗑 Xóa";
@@ -1831,7 +1866,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         if (elRestoreBanner) {
           elRestoreBanner.style.display = needRestore ? "flex" : "none";
           if (needRestore && elRestoreBannerText) {
-            elRestoreBannerText.textContent = `💾 Cloud vừa khởi động lại. Có ${cnt} học viên đã lưu trên ĐT — bấm để khôi phục!`;
+            const cpNote = backup ? formatCheckpointSummary(backup.checkpoint) : "";
+            elRestoreBannerText.textContent = `💾 Cloud vừa khởi động lại. Có ${cnt} HV đã lưu trên ĐT${cpNote ? " (" + cpNote + ")" : ""} — bấm để khôi phục & học tiếp!`;
           }
         }
       }
@@ -1859,23 +1895,35 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             }
           }
           let restoredCount = 0;
+          let cpRestored = null;
           if (cccdEntries.length) {
             const resp = await apiPost("/api/cccd/apply_login", {
               entries: cccdEntries,
               remove_empty_placeholders: true,
               move_to_front: true,
-              auto_login: !!autoLogin
+              auto_login: !!autoLogin,
+              checkpoint: backup.checkpoint || null
             });
-            if (resp && resp.ok) restoredCount += Number(resp.applied_count || cccdEntries.length);
+            if (resp && resp.ok) {
+              restoredCount += Number(resp.applied_count || cccdEntries.length);
+              if (resp.checkpoint_restored) cpRestored = resp.checkpoint_restored;
+            }
           }
           if (extraLines.length) {
             const resp2 = await apiPost("/api/accounts/batch", { lines: extraLines });
             if (resp2 && resp2.ok) restoredCount += Number(resp2.added_count || extraLines.length);
+            if (!cccdEntries.length && backup.checkpoint) {
+              const rCp = await apiPost("/api/rotation/restore", { checkpoint: backup.checkpoint, resume_now: !!autoLogin });
+              if (rCp && rCp.restored) cpRestored = rCp.restored;
+            }
           }
           restoreBannerDismissed = false;
           if (restoredCount > 0) {
+            const hasCp = cpRestored && (Number(cpRestored.in_progress_count || 0) > 0 || Number(cpRestored.skipped_completed_count || 0) > 0);
             showToast(autoLogin
-              ? `🚀 Đã khôi phục ${restoredCount} học viên & đang tự đăng nhập`
+              ? (hasCp
+                ? `🚀 Đã khôi phục ${restoredCount} HV & tự ĐN để học tiếp tiến độ`
+                : `🚀 Đã khôi phục ${restoredCount} học viên & đang tự đăng nhập`)
               : `✅ Đã khôi phục danh sách ${restoredCount} học viên`);
           }
           await loadState();
@@ -3105,6 +3153,36 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       }
       if (elBtnRestoreOnly) {
         elBtnRestoreOnly.onclick = () => restoreFromLocalBackup(false);
+      }
+      if (elBtnResetProgress) {
+        elBtnResetProgress.onclick = async () => {
+          if (!pendingResetProgress) {
+            pendingResetProgress = true;
+            renderBackupUI();
+            setTimeout(() => {
+              if (pendingResetProgress) {
+                pendingResetProgress = false;
+                renderBackupUI();
+              }
+            }, 3500);
+            return;
+          }
+          pendingResetProgress = false;
+          await apiPost("/api/rotation/reset_progress", {});
+          try {
+            const cur = loadLocalBackup();
+            if (cur) {
+              localStorage.setItem(LOCAL_BACKUP_KEY, JSON.stringify({
+                saved_at: Date.now(),
+                entries: cur.entries,
+                checkpoint: null
+              }));
+              lastBackupSignature = "";
+            }
+          } catch (_e) {}
+          showToast("🧹 Đã xóa tiến độ nhớ — các bài/môn sẽ học lại từ đầu");
+          await loadState();
+        };
       }
       if (elBtnClearLocalBackup) {
         elBtnClearLocalBackup.onclick = () => {

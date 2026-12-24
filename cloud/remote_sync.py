@@ -175,11 +175,24 @@ def collect_local_bundle(data_dir: Path) -> dict[str, Any]:
             except Exception:
                 continue
 
-    return {
+    rot_path = data_dir / "rotation_state.json"
+    rot_dict: Optional[dict[str, Any]] = None
+    if rot_path.is_file():
+        try:
+            parsed_rot = json.loads(rot_path.read_text(encoding="utf-8"))
+            if isinstance(parsed_rot, dict):
+                rot_dict = parsed_rot
+        except Exception:
+            rot_dict = None
+
+    bundle: dict[str, Any] = {
         "version": 1,
         "config": config_dict,
         "sessions": sessions_out,
     }
+    if rot_dict is not None:
+        bundle["rotation_state"] = rot_dict
+    return bundle
 
 
 def compute_bundle_digest(bundle: dict[str, Any]) -> str:
@@ -241,6 +254,12 @@ def apply_remote_bundle(data_dir: Path, bundle: dict[str, Any]) -> bool:
             _atomic_write_text(
                 target, json.dumps(state_obj, ensure_ascii=False)
             )
+    rot_state = bundle.get("rotation_state")
+    if isinstance(rot_state, dict):
+        _atomic_write_text(
+            data_dir / "rotation_state.json",
+            json.dumps(rot_state, ensure_ascii=False, indent=2),
+        )
     return True
 
 
