@@ -1,0 +1,428 @@
+"""Encrypted GitHub Private Gist state sync for EcoTek Cloud (stdlib-only)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import zlib
+from pathlib import Path
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_NAME_RE = re.compile(r"^học viên(?:\s+\d+)?$", re.IGNORECASE)
+_SAFE_SESSION_FILE_RE = re.compile(r"^acc_[a-z0-9]{4,16}\.json$")
+_PBKDF2_ITERS = 100_000
+
+
+def _xor_ctr_stream(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
+    """Encrypt/decrypt bytes using SHA-256 CTR keystream."""
+    out = bytearray(len(data))
+    offset = 0
+    block_idx = 0
+    total = len(data)
+    while offset < total:
+        keystream = hashlib.sha256(
+            enc_key + nonce + block_idx.to_bytes(4, "big")
+        ).digest()
+        chunk_len = min(32, total - offset)
+        for j in range(chunk_len):
+            out[offset + j] = data[offset + j] ^ keystream[j]
+        offset += chunk_len
+        block_idx += 1
+    return bytes(out)
+
+
+def encrypt_state_blob(payload: dict[str, Any], secret: str) -> str:
+    """Compress and Encrypt-then-MAC a state bundle dict into a JSON blob."""
+    if not secret:
+        raise ValueError("missing_sync_secret")
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac(
+        "sha256", str(secret).encode("utf-8"), salt, _PBKDF2_ITERS, dklen=64
+    )
+    enc_key, mac_key = dk[:32], dk[32:]
+    nonce = secrets.token_bytes(16)
+    raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    compressed = zlib.compress(raw_json, level=6)
+    ct = _xor_ctr_stream(enc_key, nonce, compressed)
+    mac = hmac.new(
+        mac_key, b"ecotek_sync_v1" + salt + nonce + ct, hashlib.sha256
+    ).digest()
+    envelope = {
+        "v": 1,
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "nonce": base64.b64encode(nonce).decode("ascii"),
+        "mac": base64.b64encode(mac).decode("ascii"),
+        "ct": base64.b64encode(ct).decode("ascii"),
+        "updated_at": int(time.time()),
+    }
+    return json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+
+
+def decrypt_state_blob(blob_text: str, secret: str) -> dict[str, Any]:
+    """Verify MAC and decrypt an encrypted state bundle JSON blob."""
+    if not secret:
+        raise ValueError("missing_sync_secret")
+    envelope = json.loads(blob_text)
+    if not isinstance(envelope, dict) or envelope.get("v") != 1:
+        raise ValueError("unsupported_blob_version")
+    salt = base64.b64decode(envelope["salt"])
+    nonce = base64.b64decode(envelope["nonce"])
+    mac = base64.b64decode(envelope["mac"])
+    ct = base64.b64decode(envelope["ct"])
+
+    dk = hashlib.pbkdf2_hmac(
+        "sha256", str(secret).encode("utf-8"), salt, _PBKDF2_ITERS, dklen=64
+    )
+    enc_key, mac_key = dk[:32], dk[32:]
+    expected_mac = hmac.new(
+        mac_key, b"ecotek_sync_v1" + salt + nonce + ct, hashlib.sha256
+    ).digest()
+    if not hmac.compare_digest(expected_mac, mac):
+        raise ValueError("invalid_mac_or_secret")
+
+    compressed = _xor_ctr_stream(enc_key, nonce, ct)
+    raw_json = zlib.decompress(compressed).decode("utf-8")
+    parsed = json.loads(raw_json)
+    if not isinstance(parsed, dict):
+        raise ValueError("invalid_bundle_payload")
+    return parsed
+
+
+def is_placeholder_config(config_obj: dict[str, Any]) -> bool:
+    """Return True when config has no real user accounts/CCCDs/notes."""
+    if not isinstance(config_obj, dict):
+        return True
+    accounts = config_obj.get("accounts")
+    if not isinstance(accounts, list) or not accounts:
+        return True
+    for acc in accounts:
+        if not isinstance(acc, dict):
+            continue
+        cccd = re.sub(r"\D+", "", str(acc.get("cccd") or ""))
+        note = str(acc.get("note") or "").strip()
+        name = str(acc.get("name") or "").strip()
+        if cccd or note or not _DEFAULT_NAME_RE.match(name):
+            return False
+    return True
+
+
+def is_local_data_empty_default(data_dir: Path) -> bool:
+    """Return True if local data_dir only holds fresh/default placeholder state."""
+    cfg_path = data_dir / "config.json"
+    if not cfg_path.exists():
+        return True
+    try:
+        parsed_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return True
+    if not is_placeholder_config(parsed_cfg):
+        return False
+    sessions_dir = data_dir / "sessions"
+    if sessions_dir.exists():
+        for p in sessions_dir.glob("*.json"):
+            if p.is_file():
+                return False
+    return True
+
+
+def collect_local_bundle(data_dir: Path) -> dict[str, Any]:
+    """Collect config.json and active account session files into a portable dict."""
+    cfg_path = data_dir / "config.json"
+    config_dict: dict[str, Any] = {}
+    if cfg_path.exists():
+        try:
+            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                config_dict = parsed
+        except Exception:
+            config_dict = {}
+
+    valid_session_names: set[str] = set()
+    for acc in config_dict.get("accounts") or []:
+        if isinstance(acc, dict):
+            aid = re.sub(r"[^a-z0-9]", "", str(acc.get("id") or "").lower())[:16]
+            if len(aid) >= 4:
+                fname = f"acc_{aid}.json"
+                if _SAFE_SESSION_FILE_RE.fullmatch(fname):
+                    valid_session_names.add(fname)
+
+    sessions_out: dict[str, Any] = {}
+    sessions_dir = data_dir / "sessions"
+    if sessions_dir.exists():
+        for fname in sorted(valid_session_names):
+            sf = sessions_dir / fname
+            if not sf.is_file():
+                continue
+            try:
+                parsed_sf = json.loads(sf.read_text(encoding="utf-8"))
+                if isinstance(parsed_sf, dict) and "cookies" in parsed_sf:
+                    sessions_out[fname] = parsed_sf
+            except Exception:
+                continue
+
+    return {
+        "version": 1,
+        "config": config_dict,
+        "sessions": sessions_out,
+    }
+
+
+def compute_bundle_digest(bundle: dict[str, Any]) -> str:
+    """Deterministic SHA-256 hex digest of a state bundle."""
+    canonical = json.dumps(
+        bundle, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _atomic_write_text(target: Path, text: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(target.parent), prefix=f".{target.stem}_", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def apply_remote_bundle(data_dir: Path, bundle: dict[str, Any]) -> bool:
+    """Validate and atomically write a decrypted remote bundle to data_dir."""
+    if not isinstance(bundle, dict):
+        raise ValueError("invalid_bundle")
+    cfg = bundle.get("config")
+    if not isinstance(cfg, dict):
+        raise ValueError("invalid_bundle_config")
+    accounts = cfg.get("accounts")
+    if not isinstance(accounts, list) or not accounts:
+        raise ValueError("empty_bundle_accounts")
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(
+        data_dir / "config.json",
+        json.dumps(cfg, ensure_ascii=False, indent=2),
+    )
+
+    sessions_dir = data_dir / "sessions"
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    raw_sessions = bundle.get("sessions")
+    if isinstance(raw_sessions, dict):
+        for fname, state_obj in raw_sessions.items():
+            if not isinstance(fname, str) or not _SAFE_SESSION_FILE_RE.fullmatch(fname):
+                continue
+            if not isinstance(state_obj, dict) or "cookies" not in state_obj:
+                continue
+            target = (sessions_dir / fname).resolve()
+            if target.parent != sessions_dir.resolve():
+                continue
+            _atomic_write_text(
+                target, json.dumps(state_obj, ensure_ascii=False)
+            )
+    return True
+
+
+class RemoteStateSync:
+    """Optional encrypted GitHub Private Gist persistence for ephemeral Cloud hosts."""
+
+    def __init__(
+        self,
+        data_dir: Path | str,
+        github_token: str = "",
+        gist_id: str = "",
+        filename: str = "ecotek_cloud_state.enc.json",
+        secret: str = "",
+        min_push_interval_sec: float = 20.0,
+    ) -> None:
+        self.data_dir = Path(data_dir)
+        self.github_token = str(github_token or "").strip()
+        self.gist_id = str(gist_id or "").strip()
+        self.filename = str(filename or "ecotek_cloud_state.enc.json").strip() or "ecotek_cloud_state.enc.json"
+        self.secret = str(secret or "").strip()
+        self.min_push_interval_sec = float(min_push_interval_sec)
+
+        self.enabled: bool = bool(self.github_token and self.gist_id and self.secret)
+        self.status: str = "idle" if self.enabled else "disabled"
+        self.last_sync_at: int = 0
+        self.last_error: str = ""
+        self._last_digest: str = ""
+        self._last_push_mono: float = 0.0
+        self._dirty: bool = False
+        self._lock = asyncio.Lock()
+
+    @classmethod
+    def from_env(cls, data_dir: Path | str, secret: str = "") -> RemoteStateSync:
+        gh_tok = os.environ.get("ECOTEK_SYNC_GITHUB_TOKEN", "").strip()
+        gist_id = os.environ.get("ECOTEK_SYNC_GIST_ID", "").strip()
+        filename = (
+            os.environ.get("ECOTEK_SYNC_FILENAME", "").strip()
+            or "ecotek_cloud_state.enc.json"
+        )
+        eff_secret = (
+            os.environ.get("ECOTEK_SYNC_SECRET", "").strip()
+            or str(secret or "").strip()
+            or os.environ.get("ECOTEK_ACCESS_TOKEN", "").strip()
+        )
+        if bool(gh_tok) != bool(gist_id):
+            logger.warning(
+                "RemoteStateSync disabled: both ECOTEK_SYNC_GITHUB_TOKEN and ECOTEK_SYNC_GIST_ID must be set."
+            )
+        return cls(
+            data_dir=data_dir,
+            github_token=gh_tok,
+            gist_id=gist_id,
+            filename=filename,
+            secret=eff_secret,
+        )
+
+    def mark_dirty(self) -> None:
+        self._dirty = True
+
+    def _github_headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.github_token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "EcoTek-Cloud-Sync",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+
+    def _http_fetch_gist(self) -> Optional[str]:
+        url = f"https://api.github.com/gists/{self.gist_id}"
+        req = urllib.request.Request(url, headers=self._github_headers(), method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        files = data.get("files") or {}
+        entry = files.get(self.filename)
+        if not isinstance(entry, dict):
+            return None
+        if entry.get("truncated") and entry.get("raw_url"):
+            raw_req = urllib.request.Request(
+                str(entry["raw_url"]), headers=self._github_headers(), method="GET"
+            )
+            with urllib.request.urlopen(raw_req, timeout=15) as raw_resp:
+                return raw_resp.read().decode("utf-8")
+        content = entry.get("content")
+        return str(content) if content is not None else None
+
+    def _http_patch_gist(self, content: str) -> None:
+        url = f"https://api.github.com/gists/{self.gist_id}"
+        payload = json.dumps(
+            {"files": {self.filename: {"content": content}}}, ensure_ascii=False
+        ).encode("utf-8")
+        headers = self._github_headers()
+        headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=payload, headers=headers, method="PATCH")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp.read()
+
+    async def pull_if_needed(self, force: bool = False) -> dict[str, Any]:
+        if not self.enabled:
+            return {"ok": False, "restored": False, "skipped": True, "reason": "disabled"}
+
+        async with self._lock:
+            if not force and not is_local_data_empty_default(self.data_dir):
+                return {
+                    "ok": True,
+                    "restored": False,
+                    "skipped": True,
+                    "reason": "local_has_data",
+                }
+            try:
+                blob_text = await asyncio.to_thread(self._http_fetch_gist)
+                if not blob_text or not str(blob_text).strip():
+                    return {
+                        "ok": True,
+                        "restored": False,
+                        "skipped": True,
+                        "reason": "remote_empty",
+                    }
+                bundle = decrypt_state_blob(blob_text, self.secret)
+                if is_placeholder_config(bundle.get("config") or {}):
+                    return {
+                        "ok": True,
+                        "restored": False,
+                        "skipped": True,
+                        "reason": "remote_placeholder",
+                    }
+                apply_remote_bundle(self.data_dir, bundle)
+                self._last_digest = compute_bundle_digest(
+                    collect_local_bundle(self.data_dir)
+                )
+                self._dirty = False
+                self.status = "restored"
+                self.last_sync_at = int(time.time())
+                self.last_error = ""
+                logger.info("Restored encrypted Cloud state from GitHub Gist %s", self.gist_id)
+                return {"ok": True, "restored": True, "skipped": False}
+            except Exception as exc:
+                self.status = "error"
+                self.last_error = str(exc)[:140]
+                logger.warning("RemoteStateSync pull failed: %s", exc)
+                return {"ok": False, "restored": False, "error": self.last_error}
+
+    async def push_if_changed(self, force: bool = False) -> dict[str, Any]:
+        if not self.enabled:
+            return {"ok": False, "pushed": False, "skipped": True, "reason": "disabled"}
+
+        async with self._lock:
+            if not force and not self._dirty and self._last_digest:
+                return {"ok": True, "pushed": False, "skipped": True, "reason": "clean"}
+            if (
+                not force
+                and (time.monotonic() - self._last_push_mono) < self.min_push_interval_sec
+            ):
+                return {"ok": True, "pushed": False, "skipped": True, "reason": "debounced"}
+            if not force and is_local_data_empty_default(self.data_dir):
+                return {
+                    "ok": True,
+                    "pushed": False,
+                    "skipped": True,
+                    "reason": "placeholder_guard",
+                }
+            try:
+                bundle = collect_local_bundle(self.data_dir)
+                digest = compute_bundle_digest(bundle)
+                if not force and digest == self._last_digest:
+                    self._dirty = False
+                    return {
+                        "ok": True,
+                        "pushed": False,
+                        "skipped": True,
+                        "reason": "unchanged",
+                    }
+                blob_text = encrypt_state_blob(bundle, self.secret)
+                await asyncio.to_thread(self._http_patch_gist, blob_text)
+                self._last_digest = digest
+                self._last_push_mono = time.monotonic()
+                self._dirty = False
+                self.status = "synced"
+                self.last_sync_at = int(time.time())
+                self.last_error = ""
+                return {"ok": True, "pushed": True, "skipped": False}
+            except Exception as exc:
+                self.status = "error"
+                self.last_error = str(exc)[:140]
+                logger.warning("RemoteStateSync push failed: %s", exc)
+                return {"ok": False, "pushed": False, "error": self.last_error}

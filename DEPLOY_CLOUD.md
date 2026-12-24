@@ -20,13 +20,21 @@ Bạn có đủ **quét ảnh CCCD đăng nhập hàng loạt**, **đếm giờ 
 ---
 
 ## Cách 2: Render Free (0đ — Triển khai 1 chạm từ GitHub Blueprint)
-> **Lưu ý thực tế với Render Free:** Gói miễn phí của Render giới hạn **512 MB RAM** và tự ngủ sau **15 phút không truy cập** (lưu ý nếu khởi động lại container trên Render Free thì cookie/danh sách tài khoản lưu cục bộ có thể cần quét lại ảnh CCCD). Phù hợp chạy **1–3 tài khoản mở cùng lúc**; nên bấm nút **💤 Ngủ tab khác** trong app để tiết kiệm RAM.
+> **Lưu ý thực tế với Render Free:** Gói miễn phí của Render giới hạn **512 MB RAM** và tự ngủ sau **15 phút không truy cập**. App đã mặc định `ECOTEK_MAX_OPEN_TABS=2` + cơ chế tự ngủ tab nhàn rỗi khi RAM chạm ngưỡng để chống sập OOM; đồng thời **tự động sao lưu danh sách học viên + CCCD trên trình duyệt điện thoại** (`localStorage`) để khi Render khởi động lại chỉ cần bấm **🚀 Khôi phục & Tự ĐN** (1 chạm, không cần quét lại ảnh CCCD).
 
 1. Đăng nhập [dashboard.render.com](https://dashboard.render.com/) bằng tài khoản GitHub.
 2. Chọn **New + → Blueprint** → chọn repo private **`ecotek-mobile-cloud`**.
-3. Render tự đọc tệp `render.yaml` (đã bật sẵn `ECOTEK_LOW_MEM=1` và `ECOTEK_MAX_OPEN_TABS=4`). Bấm **Apply**.
+3. Render tự đọc tệp `render.yaml` (đã bật sẵn `ECOTEK_LOW_MEM=1` và `ECOTEK_MAX_OPEN_TABS=2`). Bấm **Apply**.
 4. Chờ 3–5 phút build Docker xong. Vào **Environment** của service `ecotek-mobile-cloud` để xem giá trị `ECOTEK_ACCESS_TOKEN` Render vừa tạo.
 5. Mở link `https://<ten-service>.onrender.com/?token=<ECOTEK_ACCESS_TOKEN>` bằng Safari trên iPhone → **Chia sẻ → Thêm vào Màn hình chính**.
+
+### Giữ nguyên cả cookie đăng nhập qua mỗi lần Render Free restart (tùy chọn)
+Nếu muốn Render tự khôi phục **cả danh sách tài khoản lẫn cookie đã đăng nhập** sau khi ngủ/restart:
+1. Tạo 1 **GitHub Private Gist** trống tại [gist.github.com](https://gist.github.com/) (lấy `Gist ID` trên URL) và 1 **GitHub Fine-grained Personal Access Token** có quyền `Gists: Read and write`.
+2. Vào **Render → Environment** thêm 2 biến:
+   - `ECOTEK_SYNC_GITHUB_TOKEN` = token GitHub vừa tạo
+   - `ECOTEK_SYNC_GIST_ID` = ID của Private Gist
+   *(Tùy chọn: `ECOTEK_SYNC_SECRET` nếu muốn đặt mật khẩu mã hóa riêng; mặc định dùng luôn `ECOTEK_ACCESS_TOKEN` để mã hóa đầu-cuối trước khi đẩy lên Gist).*
 
 ---
 

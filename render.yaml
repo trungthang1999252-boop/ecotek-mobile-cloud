@@ -11,6 +11,6 @@ services:
       - key: ECOTEK_LOW_MEM
         value: "1"
       - key: ECOTEK_MAX_OPEN_TABS
-        value: "4"
+        value: "2"
       - key: ECOTEK_DATA_DIR
         value: /app/cloud_data

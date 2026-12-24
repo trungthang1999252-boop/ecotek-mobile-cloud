@@ -7,6 +7,7 @@ import base64
 import http.cookiejar
 import io
 import json
+import os
 import shutil
 import socket
 import tempfile
@@ -469,6 +470,21 @@ class TestCloudServer(unittest.TestCase):
             pwa_html = r.read().decode("utf-8")
             self.assertIn("EcoTek Cloud", pwa_html)
             self.assertIn("btnApplyCccdLogin", pwa_html)
+            self.assertIn("ecotek_cloud_accounts_backup_v1", pwa_html)
+            self.assertIn("restoreBanner", pwa_html)
+            self.assertIn("backupPanelCard", pwa_html)
+            self.assertIn("restoreFromLocalBackup", pwa_html)
+            self.assertIn("low_ram", pwa_html)
+            self.assertIn("btnRemoteSyncNow", pwa_html)
+
+        # /api/sync/push requires auth and returns disabled/not_supported cleanly when off
+        sync_req = urllib.request.Request(
+            f"{self.base}/api/sync/push", data=b"{}", method="POST"
+        )
+        with self.assertRaises(urllib.error.HTTPError) as sync_ctx:
+            opener.open(sync_req, timeout=3)
+        self.assertEqual(sync_ctx.exception.code, 400)
+        sync_ctx.exception.close()
 
         with opener.open(f"{self.base}/api/state", timeout=3) as r:
             self.assertEqual(r.status, 200)
@@ -1560,6 +1576,228 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ok_cap)
         self.assertEqual(st_cap, "captcha")
         self.assertTrue(p4.initialized)
+
+    async def test_low_mem_default_max_tabs_and_ram_pressure_guard(self) -> None:
+        tmp_low = Path(tempfile.mkdtemp(prefix="ecotek_lowmem_"))
+        try:
+            with (
+                mock.patch.dict("os.environ", {"ECOTEK_LOW_MEM": "1"}, clear=False),
+                mock.patch("cloud.session_manager.detect_memory_limits", return_value=(200, 512)),
+            ):
+                os.environ.pop("ECOTEK_MAX_OPEN_TABS", None)
+                low_mgr = CloudSessionManager(tmp_low)
+                self.assertTrue(low_mgr.low_mem)
+                self.assertEqual(low_mgr.max_open_tabs, 2)
+
+            acc1, acc2, acc3 = (
+                low_mgr.store.accounts[0],
+                low_mgr.store.accounts[1],
+                low_mgr.store.accounts[2],
+            )
+            low_mgr.store.set_active_account(acc3.id, save=False)
+            p1, p2 = low_mgr._panes[acc1.id], low_mgr._panes[acc2.id]
+            self._attach_fake_session(
+                p1,
+                url="https://hoclythuyetlaixe.eco-tek.com.vn/",
+                tag="P1",
+                remaining_sec=None,
+                logged_in=True,
+            )
+            p1.last_activity_mono = 10.0
+
+            # Soft RAM pressure (430/512 MB) with 1 idle pane -> auto deep-sleeps idle pane
+            ram_seq = iter([(430, 512), (240, 512)])
+            with mock.patch("cloud.session_manager.detect_memory_limits", side_effect=lambda: next(ram_seq, (240, 512))):
+                ok_cap, err_cap = await low_mgr.ensure_tab_capacity(exclude_id=acc3.id, auto_sleep_idle=True)
+            self.assertTrue(ok_cap)
+            self.assertEqual(err_cap, "")
+            self.assertFalse(p1.initialized)
+
+            # Hard RAM pressure (470/512 MB) with only active timer pane open -> blocks with low_ram
+            self._attach_fake_session(
+                p2,
+                url="https://hoclythuyetlaixe.eco-tek.com.vn/slides/1",
+                tag="P2",
+                remaining_sec=180.0,
+                logged_in=True,
+            )
+            with mock.patch("cloud.session_manager.detect_memory_limits", return_value=(470, 512)):
+                ok_hard, err_hard = await low_mgr.ensure_tab_capacity(exclude_id=acc3.id, auto_sleep_idle=True)
+            self.assertFalse(ok_hard)
+            self.assertEqual(err_hard, "low_ram")
+
+            # start_auto_login surfaces clear Vietnamese low_ram message
+            p3 = low_mgr._panes[acc3.id]
+            with mock.patch("cloud.session_manager.detect_memory_limits", return_value=(470, 512)):
+                st3 = await p3.start_auto_login("038095001234")
+            self.assertEqual(st3, "error")
+            self.assertIn("RAM Cloud đang gần đầy", p3.login_error)
+
+            # reclaim_ram_if_critical sleeps idle non-active pane, leaves timer pane untouched
+            self._attach_fake_session(
+                p1,
+                url="https://hoclythuyetlaixe.eco-tek.com.vn/",
+                tag="P1B",
+                remaining_sec=None,
+                logged_in=True,
+            )
+            with mock.patch("cloud.session_manager.detect_memory_limits", return_value=(470, 512)):
+                reclaimed = await low_mgr.reclaim_ram_if_critical()
+            self.assertEqual(reclaimed, 1)
+            self.assertFalse(p1.initialized)
+            self.assertTrue(p2.initialized)
+        finally:
+            shutil.rmtree(tmp_low, ignore_errors=True)
+
+
+class TestRemoteStateSync(unittest.IsolatedAsyncioTestCase):
+    """Tests encrypted GitHub Gist state sync and bundle safety guards."""
+
+    def test_encrypt_decrypt_roundtrip_and_tamper_rejection(self) -> None:
+        from cloud.remote_sync import decrypt_state_blob, encrypt_state_blob
+
+        payload = {
+            "version": 1,
+            "config": {"accounts": [{"id": "abcd1234", "name": "Nguyen Van A", "cccd": "038095001234"}]},
+            "sessions": {"acc_abcd1234.json": {"cookies": [{"name": "session_id", "value": "xyz"}]}},
+        }
+        blob = encrypt_state_blob(payload, "secret_token_123")
+        self.assertNotIn("038095001234", blob)
+        decoded = decrypt_state_blob(blob, "secret_token_123")
+        self.assertEqual(decoded, payload)
+
+        with self.assertRaises(ValueError):
+            decrypt_state_blob(blob, "wrong_secret")
+
+        env = json.loads(blob)
+        ct_bytes = bytearray(base64.b64decode(env["ct"]))
+        ct_bytes[0] ^= 0xFF
+        env["ct"] = base64.b64encode(bytes(ct_bytes)).decode("ascii")
+        with self.assertRaises(ValueError):
+            decrypt_state_blob(json.dumps(env), "secret_token_123")
+
+    def test_bundle_collect_and_apply_rejects_traversal(self) -> None:
+        from cloud.remote_sync import apply_remote_bundle, collect_local_bundle
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ecotek_bundle_"))
+        try:
+            bundle = {
+                "version": 1,
+                "config": {
+                    "accounts": [{"id": "abcd1234", "name": "HV Safe", "note": "038095001234", "cccd": "038095001234"}],
+                    "active_account_id": "abcd1234",
+                },
+                "sessions": {
+                    "acc_abcd1234.json": {"cookies": [{"name": "sid", "value": "ok"}]},
+                    "../evil.json": {"cookies": [{"name": "x", "value": "bad"}]},
+                    "acc_../bad.json": {"cookies": []},
+                },
+            }
+            self.assertTrue(apply_remote_bundle(tmp_dir, bundle))
+            self.assertTrue((tmp_dir / "sessions" / "acc_abcd1234.json").exists())
+            self.assertFalse((tmp_dir / "evil.json").exists())
+
+            collected = collect_local_bundle(tmp_dir)
+            self.assertIn("acc_abcd1234.json", collected["sessions"])
+            self.assertEqual(len(collected["sessions"]), 1)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    async def test_pull_on_fresh_restart_and_push_dedup_and_placeholder_guard(self) -> None:
+        from cloud.remote_sync import RemoteStateSync, encrypt_state_blob
+
+        tmp_src = Path(tempfile.mkdtemp(prefix="ecotek_sync_src_"))
+        tmp_dst = Path(tempfile.mkdtemp(prefix="ecotek_sync_dst_"))
+        try:
+            remote_store = {"blob": None}
+            push_calls = {"n": 0}
+
+            # Prepare real user data + cookie session on source
+            src_store = ConfigStore(tmp_src)
+            src_store.sync_batch_cccd_accounts([("TRAN HUU KY", "052207002913")], remove_empty_placeholders=True)
+            acc = src_store.accounts[0]
+            (tmp_src / "sessions").mkdir(parents=True, exist_ok=True)
+            (tmp_src / "sessions" / f"{acc.profile_name}.json").write_text(
+                json.dumps({"cookies": [{"name": "session_id", "value": "ky_ok"}]}),
+                encoding="utf-8",
+            )
+            remote_store["blob"] = encrypt_state_blob(
+                {
+                    "version": 1,
+                    "config": json.loads((tmp_src / "config.json").read_text(encoding="utf-8")),
+                    "sessions": {
+                        f"{acc.profile_name}.json": {"cookies": [{"name": "session_id", "value": "ky_ok"}]}
+                    },
+                },
+                "sync_secret_abc",
+            )
+
+            # Fresh container with RemoteStateSync enabled restores on start()
+            with mock.patch.dict(
+                "os.environ",
+                {
+                    "ECOTEK_SYNC_GITHUB_TOKEN": "ghp_fake",
+                    "ECOTEK_SYNC_GIST_ID": "gist_123",
+                    "ECOTEK_SYNC_SECRET": "sync_secret_abc",
+                },
+                clear=False,
+            ):
+                mgr = CloudSessionManager(tmp_dst, sync_secret="sync_secret_abc")
+                mgr.remote_sync.min_push_interval_sec = 0.0
+
+                def _fake_fetch() -> str | None:
+                    return remote_store["blob"]
+
+                def _fake_patch(content: str) -> None:
+                    push_calls["n"] += 1
+                    remote_store["blob"] = content
+
+                mgr.remote_sync._http_fetch_gist = _fake_fetch  # type: ignore[method-assign]
+                mgr.remote_sync._http_patch_gist = _fake_patch  # type: ignore[method-assign]
+
+                await mgr.start()
+                try:
+                    self.assertEqual(mgr.remote_sync.status, "restored")
+                    self.assertEqual(len(mgr.store.accounts), 1)
+                    self.assertEqual(mgr.store.accounts[0].name, "TRAN HUU KY")
+                    self.assertTrue((tmp_dst / "sessions" / f"{acc.profile_name}.json").exists())
+
+                    # Unchanged state skips push
+                    r_clean = await mgr.remote_sync.push_if_changed(force=False)
+                    self.assertTrue(r_clean.get("skipped"))
+                    self.assertEqual(push_calls["n"], 0)
+
+                    # Adding a new account marks dirty and triggers encrypted push
+                    mgr.add_account("VO BA DAT", "052205011153")
+                    r_push = await mgr.remote_sync.push_if_changed(force=False)
+                    self.assertTrue(r_push.get("pushed"))
+                    self.assertEqual(push_calls["n"], 1)
+                finally:
+                    await mgr.stop()
+
+            # Placeholder guard: fresh empty data_dir must NOT overwrite remote Gist when force=False
+            tmp_empty = Path(tempfile.mkdtemp(prefix="ecotek_sync_empty_"))
+            try:
+                _ = ConfigStore(tmp_empty)  # creates 4 default Học viên 1..4 placeholders
+                rs_empty = RemoteStateSync(
+                    tmp_empty,
+                    github_token="ghp_fake",
+                    gist_id="gist_123",
+                    secret="sync_secret_abc",
+                    min_push_interval_sec=0.0,
+                )
+                rs_empty.mark_dirty()
+                patched = {"called": False}
+                rs_empty._http_patch_gist = lambda _c: patched.__setitem__("called", True)  # type: ignore[method-assign]
+                res_guard = await rs_empty.push_if_changed(force=False)
+                self.assertTrue(res_guard.get("skipped"))
+                self.assertEqual(res_guard.get("reason"), "placeholder_guard")
+                self.assertFalse(patched["called"])
+            finally:
+                shutil.rmtree(tmp_empty, ignore_errors=True)
+        finally:
+            shutil.rmtree(tmp_src, ignore_errors=True)
+            shutil.rmtree(tmp_dst, ignore_errors=True)
 
 
 if __name__ == "__main__":
