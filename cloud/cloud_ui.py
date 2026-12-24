@@ -410,6 +410,23 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
     .timer-sub { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
     .timer-page { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .timer-reset-btn { height: 28px; padding: 0 10px; font-size: 12.5px; border-radius: 8px; flex-shrink: 0; }
+    .timer-done-btn {
+      height: 28px; padding: 0 9px; font-size: 12px; border-radius: 8px; flex-shrink: 0;
+      background: #064E3B; color: #6EE7B7; border: 1px solid #059669;
+    }
+    .timer-done-btn.undo {
+      background: #1E293B; color: #CBD5E1; border-color: #475569;
+    }
+    .qp-section-title { font-size: 12px; font-weight: 700; color: #93C5FD; margin-top: 4px; }
+    .qp-chips { display: flex; flex-wrap: wrap; gap: 6px; max-height: 185px; overflow-y: auto; padding: 2px 0; }
+    .qp-chip {
+      height: 30px; padding: 0 10px; border-radius: 16px; font-size: 12px;
+      background: #1E293B; color: #CBD5E1; border: 1px solid #334155;
+      display: inline-flex; align-items: center; gap: 5px;
+    }
+    .qp-chip.selected {
+      background: #065F46; color: #ECFDF5; border-color: #10B981; font-weight: 700;
+    }
     .timer-next-btn {
       height: 28px; padding: 0 10px; font-size: 12.5px; border-radius: 8px; flex-shrink: 0;
       background: #1E293B; color: var(--muted); border: 1px solid #334155;
@@ -691,6 +708,9 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         </div>
         <div id="rotationStatusLine" style="display:none;font-size:11.5px;color:#7DD3FC;line-height:1.4;"></div>
         <div class="row">
+          <button id="btnQuickProgress" type="button" style="flex:1;height:34px;font-size:12.5px;background:#065F46;color:#ECFDF5;border:1px solid #10B981;">⚡ Đánh dấu nhanh đã học</button>
+        </div>
+        <div class="row">
           <button id="btnTimerCoursesAll" type="button" style="flex:1;height:38px;font-size:13px;background:linear-gradient(135deg,#1E3A8A,#312E81);border:1px solid #6366F1;color:#fff;">📚 Môn tất cả</button>
           <button id="btnTimerSwitchAll" type="button" class="timer-next-btn is-locked" style="flex:1.25;height:38px;font-size:13px;">⏭ Chuyển bài tất cả</button>
         </div>
@@ -712,6 +732,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         <div class="row" style="flex-wrap:wrap;">
           <button id="btnRestoreAndLogin" type="button" style="flex:1.4;min-width:140px;height:36px;background:#059669;color:#fff;font-size:12.5px;">🚀 Khôi phục &amp; Tự ĐN</button>
           <button id="btnRestoreOnly" type="button" style="flex:1;min-width:96px;height:36px;font-size:12.5px;">📋 Chỉ nạp DS</button>
+          <button id="btnAccQuickProgress" type="button" style="height:36px;padding:0 10px;font-size:12px;background:#065F46;color:#ECFDF5;border:1px solid #10B981;">⚡ Đánh dấu xong</button>
           <button id="btnResetProgress" type="button" style="height:36px;padding:0 10px;font-size:12px;background:#334155;color:#E2E8F0;" title="Xóa tiến độ bài/môn đã nhớ để học lại từ đầu">🧹 Xóa tiến độ</button>
           <button id="btnClearLocalBackup" type="button" style="height:36px;padding:0 10px;font-size:12px;background:#3F1D24;color:#FECACA;">🗑 Xóa</button>
           <button id="btnRemoteSyncNow" type="button" style="display:none;flex-basis:100%;height:34px;font-size:12.5px;background:#1E3A8A;border:1px solid #3B82F6;color:#fff;">☁ Lưu Cloud ngay</button>
@@ -881,6 +902,31 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
     </div>
   </div>
 
+  <div id="quickProgressModal" class="modal-bg">
+    <div class="sheet">
+      <div class="row" style="justify-content:space-between;">
+        <h3>⚡ Cập nhật nhanh đã học xong</h3>
+        <button id="btnCloseQuickProgress" type="button" style="width:32px;height:32px;">✕</button>
+      </div>
+      <div style="font-size:11.5px;color:var(--muted);">Chạm để chọn/bỏ chọn nhanh học viên đã xong lượt hoặc môn đã học xong rồi bấm Lưu.</div>
+      <div class="row" style="justify-content:space-between;">
+        <span class="qp-section-title">👤 Học viên đã xong lượt</span>
+        <div class="row" style="gap:6px;">
+          <button id="btnQpAllAcc" type="button" style="height:24px;padding:0 8px;font-size:11px;">Chọn hết</button>
+          <button id="btnQpNoneAcc" type="button" style="height:24px;padding:0 8px;font-size:11px;">Bỏ chọn</button>
+        </div>
+      </div>
+      <div id="qpAccountsChips" class="qp-chips"></div>
+      <div class="row" style="justify-content:space-between;">
+        <span class="qp-section-title">📚 Môn đã học xong</span>
+      </div>
+      <div id="qpCoursesChips" class="qp-chips"></div>
+      <div class="row" style="margin-top:6px;">
+        <button id="btnSaveQuickProgress" type="button" style="flex:1;height:40px;background:#059669;color:#fff;">💾 Lưu &amp; Áp dụng ngay</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast"></div>
 
   <script>
@@ -931,6 +977,12 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       let pendingClearBackup = false;
       let pendingResetProgress = false;
       let lastBackupSignature = "";
+      let lastFinishRefreshAt = 0;
+      let qpSelectedAccIds = new Set();
+      let qpInitialAccIds = new Set();
+      let qpSelectedCoursePaths = new Set();
+      let qpInitialCoursePaths = new Set();
+      let qpAllCourseItems = [];
       const DEFAULT_PH_SUB = "Chạm trực tiếp vào màn hình để bấm. Vuốt dọc hoặc dùng nút ▲/▼ để cuộn.";
 
       const elTitle = document.getElementById("activeTitle");
@@ -1646,7 +1698,11 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           }
         }
         syncLessonNavButtons(acc);
+        let shouldImmediatePoll = false;
         for (const a of state.accounts) {
+          if (a.initialized && a.has_lesson_timer && !a.timer_finished && liveRemainingSec(a) === 0) {
+            shouldImmediatePoll = true;
+          }
           const pill = elPills.querySelector(`[data-pid="${a.id}"]`);
           if (!pill) continue;
           const doneRound = a.rotation_state === "completed" && !a.initialized;
@@ -1706,6 +1762,10 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
               nextBtn.classList.toggle("ready", canNext && !fin);
             }
           }
+        }
+        if (shouldImmediatePoll && (Date.now() - lastFinishRefreshAt > 2200)) {
+          lastFinishRefreshAt = Date.now();
+          loadState();
         }
       }
 
@@ -2200,6 +2260,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
               : (a.timer_note || a.page_title || "Chưa vào bài học"));
           const mmssDisplay = doneRound ? "✅ Xong lượt" : (fin ? "✅ 00:00" : formatMmSs(a));
           const mmssStyle = doneRound ? ' style="font-size:14px;"' : "";
+          const doneBtnCls = doneRound ? "timer-done-btn undo" : "timer-done-btn";
+          const doneBtnLbl = doneRound ? "↩ Học lại" : "✅ Xong";
           card.innerHTML = `
             <div class="timer-top">
               <span class="dot ${a.status || 'idle'}"></span>
@@ -2210,6 +2272,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
               <span class="timer-page">${escapeHtml(subText)}</span>
               <button class="timer-courses-btn" type="button" title="Chọn môn học">📚</button>
               <button class="${nextCls}" type="button" ${canNext ? "" : "disabled"}>Bài tiếp ⏭</button>
+              <button class="${doneBtnCls}" type="button" title="${doneRound ? "Bỏ đánh dấu xong lượt" : "Đánh dấu học viên này đã xong lượt"}">${doneBtnLbl}</button>
               <button class="timer-reset-btn" type="button">↻ Đồng bộ</button>
             </div>
             <div class="prog-track"><div class="prog-fill" style="width:${pct}%"></div></div>
@@ -2225,6 +2288,17 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           card.querySelector(".timer-next-btn").onclick = async (ev) => {
             ev.stopPropagation();
             await triggerLessonSwitch(a.id, "next", false);
+          };
+          card.querySelector(".timer-done-btn").onclick = async (ev) => {
+            ev.stopPropagation();
+            const payload = doneRound
+              ? { uncompleted_account_ids: [a.id], run_rotation_now: true }
+              : { completed_account_ids: [a.id], run_rotation_now: true };
+            const r = await apiPost("/api/rotation/quick_update", payload);
+            if (r && r.ok) {
+              showToast(doneRound ? ("↩ Đã bỏ đánh dấu xong: " + a.name) : ("✅ Đã đánh dấu xong lượt: " + a.name));
+              await loadState();
+            }
           };
           card.querySelector(".timer-reset-btn").onclick = async (ev) => {
             ev.stopPropagation();
@@ -3320,9 +3394,127 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         }
       } catch (_e) {}
       syncUpdateNotice(CLIENT_VERSION);
+      const elQuickProgressModal = document.getElementById("quickProgressModal");
+      const elQpAccountsChips = document.getElementById("qpAccountsChips");
+      const elQpCoursesChips = document.getElementById("qpCoursesChips");
+
+      function renderQuickProgressChips() {
+        if (elQpAccountsChips) {
+          elQpAccountsChips.innerHTML = "";
+          for (const a of (state.accounts || [])) {
+            const chip = document.createElement("button");
+            chip.type = "button";
+            const sel = qpSelectedAccIds.has(a.id);
+            chip.className = "qp-chip" + (sel ? " selected" : "");
+            chip.textContent = (sel ? "✅ " : "") + "#" + a.index + " " + a.name;
+            chip.onclick = () => {
+              if (qpSelectedAccIds.has(a.id)) qpSelectedAccIds.delete(a.id);
+              else qpSelectedAccIds.add(a.id);
+              renderQuickProgressChips();
+            };
+            elQpAccountsChips.appendChild(chip);
+          }
+        }
+        if (elQpCoursesChips) {
+          elQpCoursesChips.innerHTML = "";
+          if (!qpAllCourseItems.length) {
+            elQpCoursesChips.innerHTML = `<span style="font-size:12px;color:var(--muted);">Chưa tải danh sách môn — hãy mở «📚 Môn tất cả» một lần trước.</span>`;
+          } else {
+            for (const c of qpAllCourseItems) {
+              const chip = document.createElement("button");
+              chip.type = "button";
+              const sel = qpSelectedCoursePaths.has(c.path);
+              chip.className = "qp-chip" + (sel ? " selected" : "");
+              chip.textContent = (sel ? "✅ " : "") + c.title;
+              chip.onclick = () => {
+                if (qpSelectedCoursePaths.has(c.path)) qpSelectedCoursePaths.delete(c.path);
+                else qpSelectedCoursePaths.add(c.path);
+                renderQuickProgressChips();
+              };
+              elQpCoursesChips.appendChild(chip);
+            }
+          }
+        }
+      }
+
+      function openQuickProgressModal() {
+        qpSelectedAccIds = new Set();
+        qpInitialAccIds = new Set();
+        for (const a of (state.accounts || [])) {
+          if (a.rotation_state === "completed") {
+            qpSelectedAccIds.add(a.id);
+            qpInitialAccIds.add(a.id);
+          }
+        }
+        const cp = state.learning_checkpoint || {};
+        const ar = cp.auto_rotate || {};
+        const doneCourses = new Set((ar.completed_course_paths || []).map(x => String(x || "").toLowerCase()));
+        qpAllCourseItems = [];
+        qpSelectedCoursePaths = new Set();
+        qpInitialCoursePaths = new Set();
+        for (const c of collectAllCourses()) {
+          const path = canonicalCoursePath(c.url);
+          if (!path) continue;
+          qpAllCourseItems.push({ path, url: c.url, title: c.title });
+          if (doneCourses.has(path) || c.completed) {
+            qpSelectedCoursePaths.add(path);
+            qpInitialCoursePaths.add(path);
+          }
+        }
+        renderQuickProgressChips();
+        if (elQuickProgressModal) elQuickProgressModal.style.display = "flex";
+      }
+
+      const elBtnQuickProgress = document.getElementById("btnQuickProgress");
+      const elBtnAccQuickProgress = document.getElementById("btnAccQuickProgress");
+      if (elBtnQuickProgress) elBtnQuickProgress.onclick = openQuickProgressModal;
+      if (elBtnAccQuickProgress) elBtnAccQuickProgress.onclick = openQuickProgressModal;
+      const elBtnCloseQp = document.getElementById("btnCloseQuickProgress");
+      if (elBtnCloseQp && elQuickProgressModal) {
+        elBtnCloseQp.onclick = () => { elQuickProgressModal.style.display = "none"; };
+        elQuickProgressModal.addEventListener("click", e => {
+          if (e.target === elQuickProgressModal) elQuickProgressModal.style.display = "none";
+        });
+      }
+      const elBtnQpAllAcc = document.getElementById("btnQpAllAcc");
+      if (elBtnQpAllAcc) {
+        elBtnQpAllAcc.onclick = () => {
+          for (const a of (state.accounts || [])) qpSelectedAccIds.add(a.id);
+          renderQuickProgressChips();
+        };
+      }
+      const elBtnQpNoneAcc = document.getElementById("btnQpNoneAcc");
+      if (elBtnQpNoneAcc) {
+        elBtnQpNoneAcc.onclick = () => {
+          qpSelectedAccIds.clear();
+          renderQuickProgressChips();
+        };
+      }
+      const elBtnSaveQp = document.getElementById("btnSaveQuickProgress");
+      if (elBtnSaveQp) {
+        elBtnSaveQp.onclick = async () => {
+          const completedAccs = [...qpSelectedAccIds];
+          const uncompletedAccs = [...qpInitialAccIds].filter(id => !qpSelectedAccIds.has(id));
+          const completedCourses = [...qpSelectedCoursePaths];
+          const uncompletedCourses = [...qpInitialCoursePaths].filter(p => !qpSelectedCoursePaths.has(p));
+          const r = await apiPost("/api/rotation/quick_update", {
+            completed_account_ids: completedAccs,
+            uncompleted_account_ids: uncompletedAccs,
+            completed_course_urls: completedCourses,
+            uncompleted_course_urls: uncompletedCourses,
+            run_rotation_now: true
+          });
+          if (elQuickProgressModal) elQuickProgressModal.style.display = "none";
+          if (r && r.ok) {
+            showToast(`⚡ Đã cập nhật nhanh: ${completedAccs.length} HV xong lượt • ${completedCourses.length} môn xong`);
+            await loadState();
+          }
+        };
+      }
+
       loadState().then(() => scheduleNextFrame(40));
       setInterval(() => { if (!document.hidden) updateLiveClocksOnly(); }, 1000);
-      setInterval(() => { if (!document.hidden) loadState(); }, 4000);
+      setInterval(() => { if (!document.hidden) loadState(); }, 2000);
     })();
   </script>
 </body>

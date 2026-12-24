@@ -568,6 +568,23 @@ def create_app(
         res = mgr.reset_learning_progress() if hasattr(mgr, "reset_learning_progress") else {"ok": True}
         return _json(res, cookie_tok=cookie_tok)
 
+    @app.post("/api/rotation/quick_update")
+    async def api_rotation_quick_update(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        if not hasattr(mgr, "quick_update_progress"):
+            return _json({"ok": False, "error": "unsupported"}, status_code=400, cookie_tok=cookie_tok)
+        res = await mgr.quick_update_progress(
+            completed_account_ids=body.get("completed_account_ids") if isinstance(body.get("completed_account_ids"), list) else None,
+            uncompleted_account_ids=body.get("uncompleted_account_ids") if isinstance(body.get("uncompleted_account_ids"), list) else None,
+            completed_course_urls=body.get("completed_course_urls") if isinstance(body.get("completed_course_urls"), list) else None,
+            uncompleted_course_urls=body.get("uncompleted_course_urls") if isinstance(body.get("uncompleted_course_urls"), list) else None,
+            run_rotation_now=bool(body.get("run_rotation_now", True)),
+        )
+        return _json(res, cookie_tok=cookie_tok)
+
     @app.post("/api/lesson_switch")
     async def api_lesson_switch(request: Request) -> JSONResponse:
         ok, cookie_tok = _check_auth(request)

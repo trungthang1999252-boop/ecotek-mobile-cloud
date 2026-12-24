@@ -3304,7 +3304,14 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
                     _p.last_url = c1_ls1
                     return True
 
+                async def _fake_sleep(mode: str = "auto", close_browser_if_idle: bool = True, _p=p) -> tuple[bool, str]:
+                    _p.initialized = False
+                    _p.background_sleep = False
+                    _p.status = "sleeping"
+                    return (True, "deep")
+
                 p.ensure_initialized = _fake_ensure  # type: ignore[method-assign]
+                p.sleep_tab = _fake_sleep  # type: ignore[method-assign]
                 p.select_course = _fake_sel  # type: ignore[method-assign]
 
             step_res = await mgr2.run_auto_rotation_step(now_mono=200.0)
@@ -3389,6 +3396,111 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("learning_checkpoint", html)
             self.assertIn("/api/rotation/reset_progress", html)
             self.assertIn("✅ Xong lượt", html)
+            self.assertIn("/api/rotation/quick_update", html)
+            self.assertIn("quickProgressModal", html)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    async def test_quick_update_progress_marks_students_and_courses_and_rotates_immediately(self) -> None:
+        from fastapi.testclient import TestClient
+
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_qu_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            mgr.max_open_tabs = 2
+            mgr.auto_rotate_enabled = True
+            entries = [
+                ("HV 1", "052205000101"),
+                ("HV 2", "052205000102"),
+                ("HV 3", "052205000103"),
+            ]
+            await mgr.apply_cccd_batch(entries, remove_empty_placeholders=True, auto_login=False)
+            panes = [mgr._panes[acc.id] for acc in mgr.store.accounts]
+            c0_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-0"
+            c1_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-1"
+            ls1_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-1"
+
+            for idx, p in enumerate(panes):
+                p.state_file.parent.mkdir(parents=True, exist_ok=True)
+                p.state_file.write_text(
+                    json.dumps({"cookies": [{"name": "session_id", "value": f"QU{idx}"}]}),
+                    encoding="utf-8",
+                )
+                p.login_status = "logged_in"
+                p.course_list.update_from_payload(
+                    {
+                        "status": "ready",
+                        "logged_in": True,
+                        "courses": [
+                            {"title": "Môn 0", "url": c0_url, "lessons": []},
+                            {"title": "Môn 1", "url": c1_url, "lessons": []},
+                        ],
+                    }
+                )
+
+                async def _fake_ensure(initial_url: str | None = None, auto_sleep_idle: bool = True, _p=p) -> tuple[bool, str]:
+                    _p.initialized = True
+                    _p.status = "ready"
+                    _p.current_url = initial_url or ls1_url
+                    _p.last_url = _p.current_url
+                    return (True, "")
+
+                async def _fake_sleep(mode: str = "auto", close_browser_if_idle: bool = True, _p=p) -> tuple[bool, str]:
+                    _p.initialized = False
+                    _p.background_sleep = False
+                    _p.status = "sleeping"
+                    return (True, "deep")
+
+                p.ensure_initialized = _fake_ensure  # type: ignore[method-assign]
+                p.sleep_tab = _fake_sleep  # type: ignore[method-assign]
+
+            # HV1 & HV2 currently open, HV3 queued
+            panes[0].initialized = True
+            panes[0].current_url = ls1_url
+            panes[0].last_url = ls1_url
+            panes[1].initialized = True
+            panes[1].current_url = ls1_url
+            panes[1].last_url = ls1_url
+            mgr._rotation_active = True
+            mgr._rotation_action = "resume"
+            mgr._rotation_participants = [p.account_id for p in panes]
+            mgr._rotation_queue = [panes[2].account_id]
+
+            app = create_app(data_dir=tmp, access_token="tok_qu", manager=mgr)
+            client = TestClient(app)
+
+            # Quick-mark HV1 & Course 0 as completed -> HV1 sleeps, HV3 opens immediately, Course 0 skipped
+            r = client.post(
+                "/api/rotation/quick_update",
+                headers={"X-Auth-Token": "tok_qu"},
+                json={
+                    "completed_account_ids": [panes[0].account_id],
+                    "completed_course_urls": [c0_url],
+                    "run_rotation_now": True,
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            body = r.json()
+            self.assertTrue(body["ok"])
+            self.assertFalse(panes[0].initialized)
+            self.assertIn(panes[0].account_id, mgr._rotation_completed_ids)
+            self.assertTrue(panes[2].initialized)
+            nxt_c = mgr._pick_next_course_for_rotation([p.account_id for p in panes])
+            self.assertIsNotNone(nxt_c)
+            self.assertEqual(nxt_c["url"], c1_url)
+
+            # Undo HV1 completion via uncompleted_account_ids
+            r2 = client.post(
+                "/api/rotation/quick_update",
+                headers={"X-Auth-Token": "tok_qu"},
+                json={
+                    "uncompleted_account_ids": [panes[0].account_id],
+                    "run_rotation_now": False,
+                },
+            )
+            self.assertEqual(r2.status_code, 200)
+            self.assertNotIn(panes[0].account_id, mgr._rotation_completed_ids)
+            self.assertIn(panes[0].account_id, mgr._rotation_queue)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

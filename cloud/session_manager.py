@@ -801,6 +801,20 @@ class CloudBrowserPane:
                 self.lesson_timer.update_from_probe(raw)
             elif raw is not None:
                 self.lesson_timer.update_from_probe(parse_probe_result(json.dumps(raw)))
+            if (
+                self.lesson_timer.has_lesson
+                and not self.lesson_timer.paused
+                and self.lesson_timer.is_finished()
+            ):
+                fin_lp = canonical_course_path(self.current_url)
+                if (
+                    fin_lp
+                    and is_lesson_slide_url(self.current_url)
+                    and fin_lp not in self.completed_lesson_paths
+                ):
+                    self.completed_lesson_paths.add(fin_lp)
+                    self.resume_lesson_url = ""
+                    self._manager._save_rotation_state()
         except Exception:
             pass
         try:
@@ -825,6 +839,22 @@ class CloudBrowserPane:
                     self.login_status = "logged_in"
                     self.login_error = ""
 
+    def _absorb_ecotek_completed_flags(self) -> bool:
+        changed = False
+        for c in self.course_list.courses:
+            cp = canonical_course_path(c.url)
+            if c.completed and cp and cp not in self.completed_course_paths:
+                self.completed_course_paths.add(cp)
+                changed = True
+            for ls in c.lessons:
+                lp = canonical_course_path(ls.url)
+                if ls.completed and lp and lp not in self.completed_lesson_paths:
+                    self.completed_lesson_paths.add(lp)
+                    changed = True
+        if changed:
+            self._manager._save_rotation_state()
+        return changed
+
     async def _sync_courses_unlocked(self, force: bool = False) -> dict[str, Any]:
         page = self.page
         if not self.initialized or page is None or page.is_closed():
@@ -837,6 +867,7 @@ class CloudBrowserPane:
             )
             parsed = parse_courses_payload(raw)
             self.course_list.update_from_payload(parsed)
+            self._absorb_ecotek_completed_flags()
             return {
                 "ok": True,
                 "count": len(self.course_list.courses),
@@ -878,6 +909,7 @@ class CloudBrowserPane:
             lessons_raw,
             first_lesson_url=first_url,
         )
+        self._absorb_ecotek_completed_flags()
         match = self.course_list.find_matching_course(clean)
         lessons_out = [ls.to_dict() for ls in match.lessons] if match is not None else lessons_raw
         resolved_first = (
@@ -1488,7 +1520,7 @@ class CloudSessionManager:
         self.auto_rotate_enabled: bool = True
         self.auto_rotate_next_lesson: bool = True
         self.auto_rotate_next_course: bool = True
-        self.auto_rotate_finish_grace_sec: float = 8.0
+        self.auto_rotate_finish_grace_sec: float = 3.0
         self._rotation_active: bool = False
         self._rotation_action: str = ""
         self._rotation_target_url: str = ""
@@ -1854,17 +1886,22 @@ class CloudSessionManager:
         tick = 0
         while not self._stop_event.is_set():
             try:
-                await asyncio.sleep(3.5 if self.low_mem else 2.5)
+                await asyncio.sleep(2.0 if self.low_mem else 1.5)
                 if self._stop_event.is_set():
                     break
                 tick += 1
 
-                # Refresh active lesson timers & page metadata.
-                for pane in list(self._panes.values()):
-                    if self._stop_event.is_set():
-                        break
-                    if pane.initialized and pane.page is not None and not pane.page.is_closed():
-                        await pane._refresh_meta_and_timer()
+                # Refresh active lesson timers & page metadata in parallel.
+                active_panes = [
+                    pane
+                    for pane in list(self._panes.values())
+                    if pane.initialized and pane.page is not None and not pane.page.is_closed()
+                ]
+                if active_panes and not self._stop_event.is_set():
+                    await asyncio.gather(
+                        *(pane._refresh_meta_and_timer() for pane in active_panes),
+                        return_exceptions=True,
+                    )
 
                 if not self._stop_event.is_set():
                     await self.run_auto_rotation_step()
@@ -2271,6 +2308,96 @@ class CloudSessionManager:
             pass
         self.mark_remote_sync_dirty()
         return {"ok": True}
+
+    async def quick_update_progress(
+        self,
+        completed_account_ids: Optional[list[str]] = None,
+        uncompleted_account_ids: Optional[list[str]] = None,
+        completed_course_urls: Optional[list[str]] = None,
+        uncompleted_course_urls: Optional[list[str]] = None,
+        run_rotation_now: bool = True,
+    ) -> dict[str, Any]:
+        self._prune_rotation_ids()
+
+        def _norm_path(raw_u: object) -> str:
+            s = str(raw_u or "").strip()
+            cp = canonical_course_path(s)
+            if not cp and s.startswith("/"):
+                cp = (s.split("?", 1)[0].split("#", 1)[0].rstrip("/") or "/").lower()
+            return cp
+
+        for aid_raw in completed_account_ids or []:
+            aid = str(aid_raw or "").strip()
+            pane = self._panes.get(aid)
+            if pane is None:
+                continue
+            if pane.initialized:
+                await pane.sleep_tab(mode="deep", close_browser_if_idle=False)
+            self._rotation_completed_ids.add(aid)
+            self._rotation_queue = [q for q in self._rotation_queue if q != aid]
+            pane.resume_lesson_url = ""
+            if aid not in self._rotation_participants:
+                self._rotation_participants.append(aid)
+            u = pane.last_url or pane.current_url
+            if is_lesson_slide_url(u):
+                lp = canonical_course_path(u)
+                if lp:
+                    pane.completed_lesson_paths.add(lp)
+
+        for aid_raw in uncompleted_account_ids or []:
+            aid = str(aid_raw or "").strip()
+            pane = self._panes.get(aid)
+            if pane is None:
+                continue
+            self._rotation_completed_ids.discard(aid)
+            if (
+                self._rotation_active
+                and not pane.initialized
+                and aid not in self._rotation_queue
+                and self._is_course_eligible_pane(pane)
+            ):
+                self._rotation_queue.append(aid)
+
+        for u in completed_course_urls or []:
+            cp = _norm_path(u)
+            if not cp:
+                continue
+            self._completed_course_paths.add(cp)
+            if cp not in self._rotation_visited_course_paths:
+                self._rotation_visited_course_paths.append(cp)
+            for p in self._panes.values():
+                p.completed_course_paths.add(cp)
+
+        for u in uncompleted_course_urls or []:
+            cp = _norm_path(u)
+            if not cp:
+                continue
+            self._completed_course_paths.discard(cp)
+            self._rotation_visited_course_paths = [
+                x for x in self._rotation_visited_course_paths if x != cp
+            ]
+            for p in self._panes.values():
+                p.completed_course_paths.discard(cp)
+
+        self._rotation_total = max(
+            int(self._rotation_total or 0), len(self._rotation_participants)
+        )
+        self._save_rotation_state()
+
+        step_res: dict[str, Any] = {}
+        if (
+            run_rotation_now
+            and self.auto_rotate_enabled
+            and (self._rotation_active or self._rotation_queue)
+        ):
+            step_res = await self.run_auto_rotation_step()
+
+        return {
+            "ok": True,
+            "auto_rotate": self.get_rotation_state(),
+            "learning_checkpoint": self.export_learning_checkpoint(),
+            "step": step_res,
+        }
 
     def _prune_rotation_ids(self) -> None:
         valid_ids = set(self._panes.keys())
