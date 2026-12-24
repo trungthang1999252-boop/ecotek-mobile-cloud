@@ -37,4 +37,4 @@ USER user
 
 EXPOSE 7860
 
-CMD ["sh", "-c", "python cloud_app.py --host 0.0.0.0 --port ${PORT:-7860}"]
+CMD ["sh", "-c", "exec python cloud_app.py --host 0.0.0.0 --port ${PORT:-7860}"]

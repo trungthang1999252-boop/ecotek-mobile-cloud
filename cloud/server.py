@@ -159,8 +159,10 @@ def create_app(
     app.state.access_token = active_token
     ocr_lock = asyncio.Lock()
 
-    @app.get("/healthz")
-    async def healthz() -> JSONResponse:
+    @app.api_route("/healthz", methods=["GET", "HEAD"])
+    async def healthz(request: Request) -> Response:
+        if request.method == "HEAD":
+            return Response(status_code=200, headers=_NO_STORE_HEADERS)
         st = mgr.build_state() if hasattr(mgr, "build_state") else {}
         si = st.get("server_info") or {}
         return JSONResponse(
@@ -240,8 +242,10 @@ def create_app(
         )
         return resp
 
-    @app.get("/")
+    @app.api_route("/", methods=["GET", "HEAD"])
     async def root(request: Request) -> Response:
+        if request.method == "HEAD":
+            return Response(status_code=200, headers=_NO_STORE_HEADERS)
         ok, cookie_tok = _check_auth(request)
         if not ok:
             supplied_bad = bool((request.query_params.get("token") or "").strip())
@@ -520,6 +524,8 @@ def create_app(
             out_apply_all = bool(raw_res.get("apply_all", apply_all))
             default_open = 0 if reason in ("no_open_accounts", "account_not_found") else 1
             open_count = int(raw_res.get("open_count", default_open))
+            total_count = int(raw_res.get("total_count", open_count))
+            deep_slept_count = int(raw_res.get("deep_slept_count", 0))
             switched_count = int(raw_res.get("switched_count", 1 if clicked else 0))
             skipped_count = int(
                 raw_res.get("skipped_count", max(0, open_count - switched_count))
@@ -531,6 +537,8 @@ def create_app(
             out_dir = direction
             out_apply_all = bool(apply_all)
             open_count = 1
+            total_count = 1
+            deep_slept_count = 0
             switched_count = 1 if clicked else 0
             skipped_count = 0 if clicked else 1
         status_code = 404 if reason == "account_not_found" else 200
@@ -544,6 +552,8 @@ def create_app(
                 "apply_all": out_apply_all,
                 "switched_count": switched_count,
                 "open_count": open_count,
+                "total_count": total_count,
+                "deep_slept_count": deep_slept_count,
                 "skipped_count": skipped_count,
             },
             status_code=status_code,
@@ -594,7 +604,11 @@ def create_app(
             status_code = (
                 404
                 if err_code == "account_not_found"
-                else (200 if ok_flag else 400)
+                else (
+                    429
+                    if err_code in ("max_tabs_reached", "low_ram")
+                    else (200 if ok_flag else 400)
+                )
             )
             return _json(res, status_code=status_code, cookie_tok=cookie_tok)
         return _json(

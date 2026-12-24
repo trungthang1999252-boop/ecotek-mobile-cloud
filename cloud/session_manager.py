@@ -125,6 +125,18 @@ input[type="submit"] {
 """
 
 
+def _is_courses_index_url(url: str) -> bool:
+    clean = normalize_course_url(url)
+    if not clean:
+        return False
+    try:
+        path = (urlparse(clean).path or "/").rstrip("/").lower()
+    except Exception:
+        return False
+    courses_path = (urlparse(COURSES_URL).path or "/slides/all").rstrip("/").lower()
+    return path in (courses_path, "/slides")
+
+
 def _read_int_file(path: Path) -> Optional[int]:
     try:
         raw = path.read_text(encoding="utf-8").strip()
@@ -742,11 +754,40 @@ class CloudBrowserPane:
         async with self.lock:
             return await self._sync_courses_unlocked(force=True)
 
-    async def select_course(self, url: str) -> bool:
+    async def select_course(self, url: str, title: str = "") -> bool:
         clean = normalize_course_url(url)
         if not clean:
             return False
-        return await self.navigate("goto", clean)
+        ok = await self.navigate("goto", clean)
+        if not ok:
+            return False
+        cur_low = (self.current_url or "").strip().lower()
+        if "/web/login" in cur_low:
+            return False
+        if not _is_courses_index_url(clean):
+            if (
+                not cur_low
+                or cur_low == "about:blank"
+                or cur_low.rstrip("/") == DEFAULT_URL.rstrip("/").lower()
+                or _is_courses_index_url(self.current_url)
+            ):
+                self.current_url = clean
+                self.last_url = clean
+            match = self.course_list.find_matching_course(clean, title)
+            cur_course_path = (
+                (urlparse(self.course_list.current_course_url).path or "").rstrip("/").lower()
+                if self.course_list.current_course_url
+                else ""
+            )
+            clean_path = (urlparse(clean).path or "").rstrip("/").lower()
+            if cur_course_path != clean_path:
+                self.course_list.current_course_url = clean
+            resolved_title = str(title or "").strip() or (
+                match.title if match is not None else self.course_list.current_course_title
+            )
+            if resolved_title:
+                self.course_list.current_course_title = resolved_title
+        return True
 
     async def capture_jpeg(
         self, max_w: int = 0, quality: int = 75
@@ -912,6 +953,36 @@ class CloudBrowserPane:
             "label": str(res.get("label") or ""),
             "direction": str(res.get("direction") or norm),
         }
+
+    async def _wait_after_lesson_switch(self, prev_url: str) -> None:
+        if (
+            not self.initialized
+            or self.page is None
+            or self.page.is_closed()
+            or not hasattr(self.page, "wait_for_load_state")
+        ):
+            return
+        prev_clean = (prev_url or "").strip()
+        for _ in range(16):
+            if self.page is None or self.page.is_closed():
+                return
+            cur_u = (self.page.url or "").strip()
+            if cur_u and cur_u != prev_clean:
+                break
+            await asyncio.sleep(0.25)
+        try:
+            await self.page.wait_for_load_state("domcontentloaded", timeout=5000)
+        except Exception:
+            pass
+        try:
+            await self.page.wait_for_load_state("networkidle", timeout=2500)
+        except Exception:
+            pass
+        if self.page is not None and not self.page.is_closed():
+            self.current_url = self.page.url or self.current_url
+            if (self.current_url or "").startswith(("http://", "https://")):
+                self.last_url = self.current_url
+        await self._refresh_meta_and_timer()
 
     async def navigate(self, action: str, url: str = "") -> bool:
         act = (action or "").lower().strip()
@@ -1186,6 +1257,7 @@ class CloudSessionManager:
         self._browser_lock = asyncio.Lock()
         self._capacity_lock = asyncio.Lock()
         self._login_lock = asyncio.Lock()
+        self._course_lock = asyncio.Lock()
         self._bg_task: Optional[asyncio.Task] = None
         self._batch_login_task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
@@ -1221,10 +1293,15 @@ class CloudSessionManager:
     async def start(self) -> None:
         self._stop_event.clear()
         if self.remote_sync.enabled:
-            res = await self.remote_sync.pull_if_needed()
-            if res.get("restored"):
-                self.store.load()
-                self._sync_panes_from_store()
+            try:
+                res = await asyncio.wait_for(
+                    self.remote_sync.pull_if_needed(), timeout=12.0
+                )
+                if res.get("restored"):
+                    self.store.load()
+                    self._sync_panes_from_store()
+            except asyncio.TimeoutError:
+                logger.warning("RemoteStateSync startup pull timed out after 12s; continuing startup.")
         if self._bg_task is None or self._bg_task.done():
             self._bg_task = asyncio.create_task(self._bg_loop(), name="EcoTekCloudBgLoop")
 
@@ -1656,7 +1733,7 @@ class CloudSessionManager:
                     ),
                     **(
                         pane.course_list.to_dict()
-                        if is_init and pane is not None
+                        if pane is not None
                         else CourseListState().to_dict()
                     ),
                 }
@@ -1773,44 +1850,105 @@ class CloudSessionManager:
                 "apply_all": want_all,
                 "switched_count": 0,
                 "open_count": 0,
+                "total_count": 0,
+                "deep_slept_count": 0,
                 "skipped_count": 0,
                 "reason": "invalid_direction",
                 "label": "",
                 "direction": "",
             }
         if want_all:
-            open_panes: list[CloudBrowserPane] = []
-            seen_ids: set[str] = set()
-            for acc in self.store.accounts:
-                p = self._panes.get(acc.id)
-                if p is not None and p.initialized:
-                    open_panes.append(p)
+            async with self._course_lock:
+                open_panes: list[CloudBrowserPane] = []
+                saved_panes: list[CloudBrowserPane] = []
+                seen_ids: set[str] = set()
+                for acc in self.store.accounts:
+                    p = self._panes.get(acc.id)
+                    if p is None:
+                        continue
                     seen_ids.add(acc.id)
-            for aid, p in self._panes.items():
-                if aid not in seen_ids and p is not None and p.initialized:
-                    open_panes.append(p)
-            if not open_panes:
-                return summarize_batch_lesson_switch([], norm, open_count=0)
-            raw_results = await asyncio.gather(
-                *(p.switch_lesson(norm) for p in open_panes),
-                return_exceptions=True,
-            )
-            results: list[dict] = []
-            for item in raw_results:
-                if isinstance(item, dict):
-                    results.append(item)
-                else:
-                    results.append(
-                        {
+                    if p.initialized:
+                        open_panes.append(p)
+                    elif self._is_course_eligible_pane(p):
+                        saved_panes.append(p)
+                for aid, p in self._panes.items():
+                    if aid in seen_ids or p is None:
+                        continue
+                    if p.initialized:
+                        open_panes.append(p)
+                    elif self._is_course_eligible_pane(p):
+                        saved_panes.append(p)
+
+                ordered_panes = open_panes + saved_panes
+                if not ordered_panes:
+                    summary = summarize_batch_lesson_switch([], norm, open_count=0)
+                    summary["total_count"] = 0
+                    summary["deep_slept_count"] = 0
+                    return summary
+
+                need_yield = bool(saved_panes) or len(ordered_panes) > self.max_open_tabs
+                results: list[dict] = []
+                deep_slept_count = 0
+
+                for idx, pane in enumerate(ordered_panes):
+                    has_more = idx < (len(ordered_panes) - 1)
+                    was_init = pane.initialized
+                    was_bg_sleep = bool(was_init and pane.background_sleep)
+                    prev_url = pane.current_url
+
+                    if not was_init:
+                        ok_init, init_err = await pane.ensure_initialized(
+                            initial_url=pane.last_url or None
+                        )
+                        if not ok_init:
+                            results.append(
+                                {
+                                    "clicked": False,
+                                    "reason": init_err or "not_initialized",
+                                    "direction": norm,
+                                    "label": "",
+                                }
+                            )
+                            continue
+                        prev_url = pane.current_url
+
+                    try:
+                        res = await pane.switch_lesson(norm)
+                    except Exception:
+                        res = {
                             "clicked": False,
                             "reason": "script_error",
                             "direction": norm,
                             "label": "",
                         }
-                    )
-            return summarize_batch_lesson_switch(
-                results, norm, open_count=len(open_panes)
-            )
+                    results.append(res)
+                    clicked = bool(res.get("clicked", False))
+                    close_if_idle = (not has_more) and (not bool(self._batch_login_queue))
+
+                    if clicked:
+                        await pane._wait_after_lesson_switch(prev_url)
+                        if not (was_bg_sleep and not need_yield):
+                            ok_s, mode = await pane.sleep_tab(
+                                mode="deep", close_browser_if_idle=close_if_idle
+                            )
+                            if ok_s and mode == "deep":
+                                deep_slept_count += 1
+                    else:
+                        if not was_init:
+                            await pane.sleep_tab(
+                                mode="deep", close_browser_if_idle=close_if_idle
+                            )
+                        elif has_more and need_yield and not pane.lesson_timer.has_lesson:
+                            await pane.sleep_tab(
+                                mode="deep", close_browser_if_idle=False
+                            )
+
+                summary = summarize_batch_lesson_switch(
+                    results, norm, open_count=len(ordered_panes)
+                )
+                summary["total_count"] = len(ordered_panes)
+                summary["deep_slept_count"] = deep_slept_count
+                return summary
 
         pane = self._panes.get(target_id)
         if pane is None:
@@ -1835,6 +1973,23 @@ class CloudSessionManager:
             "skipped_count": 0 if clicked else 1,
         }
 
+    def _is_course_eligible_pane(self, pane: CloudBrowserPane) -> bool:
+        return bool(
+            pane.initialized
+            or pane.state_file.exists()
+            or pane.login_status == "logged_in"
+        )
+
+    async def _deep_sleep_after_course(
+        self, pane: CloudBrowserPane, close_browser_if_idle: bool = True
+    ) -> bool:
+        if not pane.initialized or pane.lesson_timer.has_lesson:
+            return False
+        ok_sleep, mode = await pane.sleep_tab(
+            mode="deep", close_browser_if_idle=close_browser_if_idle
+        )
+        return bool(ok_sleep and mode == "deep")
+
     async def refresh_courses(self, acc_id: str) -> dict[str, Any]:
         target_id = str(acc_id or "").strip()
         if not target_id or target_id.lower() == "all":
@@ -1848,20 +2003,48 @@ class CloudSessionManager:
             for aid, p in self._panes.items():
                 if aid not in seen_ids and p is not None and p.initialized:
                     open_panes.append(p)
-            if not open_panes:
+            if open_panes:
+                raw_results = await asyncio.gather(
+                    *(p.refresh_courses() for p in open_panes),
+                    return_exceptions=True,
+                )
+                count = sum(
+                    1 for res in raw_results if isinstance(res, dict) and res.get("ok")
+                )
+                return {"ok": True, "refreshed": count, "open_count": len(open_panes)}
+
+            cand: Optional[CloudBrowserPane] = None
+            active_pane = self._panes.get(self.store.active_account_id)
+            if active_pane is not None and self._is_course_eligible_pane(active_pane):
+                cand = active_pane
+            else:
+                for acc in self.store.accounts:
+                    p = self._panes.get(acc.id)
+                    if p is not None and self._is_course_eligible_pane(p):
+                        cand = p
+                        break
+            if cand is None:
                 return {"ok": True, "refreshed": 0, "open_count": 0}
-            raw_results = await asyncio.gather(
-                *(p.refresh_courses() for p in open_panes),
-                return_exceptions=True,
+            res = await cand.refresh_courses()
+            slept = await self._deep_sleep_after_course(
+                cand, close_browser_if_idle=not bool(self._batch_login_queue)
             )
-            count = sum(
-                1 for res in raw_results if isinstance(res, dict) and res.get("ok")
-            )
-            return {"ok": True, "refreshed": count, "open_count": len(open_panes)}
+            return {
+                "ok": bool(res.get("ok")),
+                "refreshed": 1 if res.get("ok") else 0,
+                "open_count": 0,
+                "deep_slept": slept,
+            }
+
         pane = self._panes.get(target_id)
         if pane is None:
             return {"ok": False, "error": "account_not_found"}
+        was_init = pane.initialized
         res = await pane.refresh_courses()
+        if not was_init:
+            await self._deep_sleep_after_course(
+                pane, close_browser_if_idle=not bool(self._batch_login_queue)
+            )
         res.setdefault("refreshed", 1 if res.get("ok") else 0)
         res.setdefault("open_count", 1 if pane.initialized else 0)
         return res
@@ -1874,52 +2057,99 @@ class CloudSessionManager:
             return {"ok": False, "error": "invalid_course_url"}
         target_id = str(acc_id or "").strip()
         want_all = bool(apply_all) or (target_id.lower() == "all")
-        if want_all:
-            open_panes: list[CloudBrowserPane] = []
-            seen_ids: set[str] = set()
-            for acc in self.store.accounts:
-                p = self._panes.get(acc.id)
-                if p is not None and p.initialized:
-                    open_panes.append(p)
+        async with self._course_lock:
+            if want_all:
+                open_panes: list[CloudBrowserPane] = []
+                saved_panes: list[CloudBrowserPane] = []
+                seen_ids: set[str] = set()
+                for acc in self.store.accounts:
+                    p = self._panes.get(acc.id)
+                    if p is None:
+                        continue
                     seen_ids.add(acc.id)
-            for aid, p in self._panes.items():
-                if aid not in seen_ids and p is not None and p.initialized:
-                    open_panes.append(p)
-            if not open_panes:
+                    if p.initialized:
+                        open_panes.append(p)
+                    elif self._is_course_eligible_pane(p):
+                        saved_panes.append(p)
+                for aid, p in self._panes.items():
+                    if aid in seen_ids or p is None:
+                        continue
+                    if p.initialized:
+                        open_panes.append(p)
+                    elif self._is_course_eligible_pane(p):
+                        saved_panes.append(p)
+
+                ordered_panes = open_panes + saved_panes
+                if not ordered_panes:
+                    return {
+                        "ok": True,
+                        "applied_count": 0,
+                        "open_count": 0,
+                        "total_count": 0,
+                        "deep_slept_count": 0,
+                        "apply_all": True,
+                        "url": clean,
+                    }
+
+                applied_count = 0
+                deep_slept_count = 0
+                is_index = _is_courses_index_url(clean)
+                for idx, pane in enumerate(ordered_panes):
+                    has_more = idx < (len(ordered_panes) - 1)
+                    match = pane.course_list.find_matching_course(clean, title)
+                    target = match.url if match is not None else clean
+                    eff_title = match.title if match is not None else title
+                    try:
+                        ok = bool(await pane.select_course(target, title=eff_title))
+                    except Exception:
+                        ok = False
+                    if ok:
+                        applied_count += 1
+                        if not is_index and await self._deep_sleep_after_course(
+                            pane,
+                            close_browser_if_idle=(
+                                not has_more and not bool(self._batch_login_queue)
+                            ),
+                        ):
+                            deep_slept_count += 1
+                    elif has_more:
+                        await self._deep_sleep_after_course(
+                            pane, close_browser_if_idle=False
+                        )
+
                 return {
                     "ok": True,
-                    "applied_count": 0,
-                    "open_count": 0,
+                    "applied_count": applied_count,
+                    "open_count": len(ordered_panes),
+                    "total_count": len(ordered_panes),
+                    "deep_slept_count": deep_slept_count,
                     "apply_all": True,
                     "url": clean,
                 }
-            targets: list[tuple[CloudBrowserPane, str]] = []
-            for pane in open_panes:
-                match = pane.course_list.find_matching_course(clean, title)
-                targets.append((pane, match.url if match is not None else clean))
-            raw_results = await asyncio.gather(
-                *(p.select_course(target) for p, target in targets),
-                return_exceptions=True,
-            )
-            applied_count = sum(1 for r in raw_results if r is True)
-            return {
-                "ok": True,
-                "applied_count": applied_count,
-                "open_count": len(open_panes),
-                "apply_all": True,
+
+            pane = self._panes.get(target_id)
+            if pane is None:
+                return {"ok": False, "error": "account_not_found"}
+            match = pane.course_list.find_matching_course(clean, title)
+            target = match.url if match is not None else clean
+            eff_title = match.title if match is not None else title
+            ok = await pane.select_course(target, title=eff_title)
+            deep_slept = False
+            if ok and not _is_courses_index_url(target):
+                deep_slept = await self._deep_sleep_after_course(
+                    pane, close_browser_if_idle=not bool(self._batch_login_queue)
+                )
+            resp: dict[str, Any] = {
+                "ok": ok,
+                "applied_count": 1 if ok else 0,
+                "open_count": 1 if pane.initialized else 0,
+                "deep_slept": deep_slept,
+                "apply_all": False,
                 "url": clean,
             }
-        pane = self._panes.get(target_id)
-        if pane is None:
-            return {"ok": False, "error": "account_not_found"}
-        ok = await pane.select_course(clean)
-        return {
-            "ok": ok,
-            "applied_count": 1 if ok else 0,
-            "open_count": 1 if pane.initialized else 0,
-            "apply_all": False,
-            "url": clean,
-        }
+            if not ok and pane.init_error in ("max_tabs_reached", "low_ram"):
+                resp["error"] = pane.init_error
+            return resp
 
     async def zoom_account(self, acc_id: str, delta: float) -> bool:
         acc = self.store.get_account(acc_id)

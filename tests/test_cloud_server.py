@@ -429,6 +429,13 @@ class TestCloudServer(unittest.TestCase):
         self.thread.join(timeout=5.0)
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
+    def test_head_probes_return_200(self) -> None:
+        for path in ("/healthz", "/"):
+            req = urllib.request.Request(f"{self.base}{path}", method="HEAD")
+            with urllib.request.urlopen(req, timeout=3) as r:
+                self.assertEqual(r.status, 200)
+                self.assertEqual(r.read(), b"")
+
     def test_auth_login_cookie_and_logout_flow(self) -> None:
         # Public endpoints work without token
         with urllib.request.urlopen(f"{self.base}/healthz", timeout=3) as r:
@@ -1576,6 +1583,287 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ok_cap)
         self.assertEqual(st_cap, "captcha")
         self.assertTrue(p4.initialized)
+
+    async def test_select_course_auto_deep_sleeps_tabs_and_cycles_saved_sessions(self) -> None:
+        from cloud.cloud_ui import render_cloud_html
+        from src.course_links import COURSES_URL
+
+        html_out = render_cloud_html("tok_test")
+        self.assertIn("courseTargetAccounts", html_out)
+        self.assertIn("ngủ sâu", html_out)
+
+        self.mgr.low_mem = True
+        self.mgr.max_open_tabs = 2
+
+        class _FakeBrowser:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def is_connected(self) -> bool:
+                return not self.closed
+
+            async def close(self) -> None:
+                self.closed = True
+
+        fake_browser = _FakeBrowser()
+        self.mgr._browser = fake_browser  # type: ignore[assignment]
+
+        course_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/phap-luat-gtdb-1"
+        panes = [self.mgr._panes[acc.id] for acc in self.mgr.store.accounts[:4]]
+        max_concurrent_open = 0
+        nav_order: list[str] = []
+
+        for idx, pane in enumerate(panes):
+            if idx < 2:
+                self._attach_fake_session(
+                    pane,
+                    url="https://hoclythuyetlaixe.eco-tek.com.vn/slides/all?my=1",
+                    tag=f"OPEN{idx}",
+                    remaining_sec=None,
+                    logged_in=True,
+                )
+            else:
+                pane.state_file.parent.mkdir(parents=True, exist_ok=True)
+                pane.state_file.write_text(
+                    json.dumps({"cookies": [{"name": "session_id", "value": f"SAVED{idx}"}]}),
+                    encoding="utf-8",
+                )
+                pane.login_status = "logged_in"
+
+            async def _fake_ensure(
+                initial_url: str | None = None,
+                auto_sleep_idle: bool = True,
+                _p=pane,
+                _idx=idx,
+            ) -> tuple[bool, str]:
+                nonlocal max_concurrent_open
+                ok_cap, cap_err = await self.mgr.ensure_tab_capacity(
+                    exclude_id=_p.account_id,
+                    auto_sleep_idle=auto_sleep_idle,
+                )
+                if not ok_cap:
+                    _p.init_error = cap_err
+                    return (False, cap_err)
+                target_u = initial_url or _p.last_url or self.mgr.default_url
+                self._attach_fake_session(
+                    _p,
+                    url=target_u,
+                    tag=f"W{_idx}",
+                    remaining_sec=None,
+                    logged_in=True,
+                )
+                max_concurrent_open = max(max_concurrent_open, self.mgr.open_tab_count())
+                return (True, "")
+
+            async def _fake_nav(
+                action: str,
+                url: str = "",
+                _p=pane,
+                _idx=idx,
+            ) -> bool:
+                nonlocal max_concurrent_open
+                if not _p.initialized:
+                    ok_init, _ = await _p.ensure_initialized(initial_url=url or None)
+                    if not ok_init:
+                        return False
+                nav_order.append(_p.account_id)
+                _p.current_url = url
+                _p.last_url = url
+                if _p.page is not None:
+                    _p.page._url = url
+                max_concurrent_open = max(max_concurrent_open, self.mgr.open_tab_count())
+                return True
+
+            async def _fake_refresh(_p=pane, _idx=idx) -> dict:
+                if not _p.initialized:
+                    ok_init, err = await _p.ensure_initialized()
+                    if not ok_init:
+                        return {"ok": False, "error": err}
+                _p.course_list.update_from_payload(
+                    {
+                        "status": "ready",
+                        "logged_in": True,
+                        "courses": [
+                            {
+                                "title": "Pháp luật GTĐB",
+                                "url": course_url,
+                                "progress_pct": 10,
+                                "completed": False,
+                            }
+                        ],
+                    }
+                )
+                return {"ok": True, "count": 1, "logged_in": True}
+
+            pane.ensure_initialized = _fake_ensure  # type: ignore[method-assign]
+            pane.navigate = _fake_nav  # type: ignore[method-assign]
+            pane.refresh_courses = _fake_refresh  # type: ignore[method-assign]
+
+        # 1. Batch "Mở môn tất cả" runs open tabs first, deep-sleeps each, and cycles saved tabs
+        res_all = await self.mgr.select_course("all", course_url, "Pháp luật GTĐB", apply_all=True)
+        self.assertTrue(res_all["ok"])
+        self.assertEqual(res_all["applied_count"], 4)
+        self.assertEqual(res_all["open_count"], 4)
+        self.assertEqual(res_all["total_count"], 4)
+        self.assertEqual(res_all["deep_slept_count"], 4)
+        self.assertLessEqual(max_concurrent_open, self.mgr.max_open_tabs)
+        self.assertEqual(nav_order[:2], [panes[0].account_id, panes[1].account_id])
+        self.assertTrue(fake_browser.closed)
+
+        for p in panes:
+            self.assertFalse(p.initialized)
+            self.assertTrue(p.state_file.exists())
+            self.assertEqual(p.last_url, course_url)
+            self.assertEqual(p.course_list.current_course_url, course_url)
+            self.assertEqual(p.course_list.current_course_title, "Pháp luật GTĐB")
+
+        state_after_all = self.mgr.build_state()
+        for acc_state in state_after_all["accounts"][:4]:
+            self.assertEqual(acc_state["current_course_url"], course_url)
+            self.assertEqual(acc_state["current_course_title"], "Pháp luật GTĐB")
+
+        # 2. Single-tab select_course opens course then auto deep-sleeps
+        fake_browser.closed = False
+        res_single = await self.mgr.select_course(
+            panes[0].account_id, course_url, "Pháp luật GTĐB", apply_all=False
+        )
+        self.assertTrue(res_single["ok"])
+        self.assertTrue(res_single["deep_slept"])
+        self.assertFalse(panes[0].initialized)
+        self.assertEqual(panes[0].last_url, course_url)
+        self.assertEqual(panes[0].course_list.current_course_url, course_url)
+
+        # 3. Single-tab opening COURSES_URL index keeps tab open (not deep-slept)
+        res_idx = await self.mgr.select_course(
+            panes[0].account_id, COURSES_URL, "Danh sách môn học", apply_all=False
+        )
+        self.assertTrue(res_idx["ok"])
+        self.assertFalse(res_idx["deep_slept"])
+        self.assertTrue(panes[0].initialized)
+
+        # Put panes[0] back to deep sleep and verify refresh_courses("all") wakes 1 saved tab & deep-sleeps it
+        await panes[0].sleep_tab(mode="deep")
+        self.assertEqual(self.mgr.open_tab_count(), 0)
+        res_ref = await self.mgr.refresh_courses("all")
+        self.assertTrue(res_ref["ok"])
+        self.assertEqual(res_ref["refreshed"], 1)
+        self.assertTrue(res_ref["deep_slept"])
+        self.assertEqual(self.mgr.open_tab_count(), 0)
+        state_after_ref = self.mgr.build_state()
+        self.assertTrue(any(len(a.get("courses") or []) > 0 for a in state_after_ref["accounts"]))
+
+    async def test_switch_lesson_all_auto_deep_sleeps_tabs_and_cycles_saved_sessions(self) -> None:
+        from cloud.cloud_ui import render_cloud_html
+
+        html_out = render_cloud_html("tok_test")
+        self.assertIn("chuyển xong tự ngủ sâu", html_out)
+
+        self.mgr.low_mem = True
+        self.mgr.max_open_tabs = 2
+
+        class _FakeBrowser:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def is_connected(self) -> bool:
+                return not self.closed
+
+            async def close(self) -> None:
+                self.closed = True
+
+        fake_browser = _FakeBrowser()
+        self.mgr._browser = fake_browser  # type: ignore[assignment]
+
+        lesson_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-101"
+        panes = [self.mgr._panes[acc.id] for acc in self.mgr.store.accounts[:4]]
+        max_concurrent_open = 0
+        switch_order: list[str] = []
+
+        for idx, pane in enumerate(panes):
+            if idx < 2:
+                self._attach_fake_session(
+                    pane,
+                    url=lesson_url,
+                    tag=f"OPEN{idx}",
+                    remaining_sec=0.0,
+                    logged_in=True,
+                )
+            else:
+                pane.state_file.parent.mkdir(parents=True, exist_ok=True)
+                pane.state_file.write_text(
+                    json.dumps({"cookies": [{"name": "session_id", "value": f"SAVED{idx}"}]}),
+                    encoding="utf-8",
+                )
+                pane.login_status = "logged_in"
+                pane.last_url = lesson_url
+
+            async def _fake_ensure(
+                initial_url: str | None = None,
+                auto_sleep_idle: bool = True,
+                _p=pane,
+                _idx=idx,
+            ) -> tuple[bool, str]:
+                nonlocal max_concurrent_open
+                ok_cap, cap_err = await self.mgr.ensure_tab_capacity(
+                    exclude_id=_p.account_id,
+                    auto_sleep_idle=auto_sleep_idle,
+                )
+                if not ok_cap:
+                    _p.init_error = cap_err
+                    return (False, cap_err)
+                target_u = initial_url or _p.last_url or lesson_url
+                self._attach_fake_session(
+                    _p,
+                    url=target_u,
+                    tag=f"W{_idx}",
+                    remaining_sec=0.0,
+                    logged_in=True,
+                )
+                max_concurrent_open = max(max_concurrent_open, self.mgr.open_tab_count())
+                return (True, "")
+
+            async def _fake_switch(direction: str, _p=pane) -> dict:
+                nonlocal max_concurrent_open
+                switch_order.append(_p.account_id)
+                max_concurrent_open = max(max_concurrent_open, self.mgr.open_tab_count())
+                return {"ok": True, "clicked": True, "reason": "ok", "label": "Bài tiếp", "direction": direction}
+
+            pane.ensure_initialized = _fake_ensure  # type: ignore[method-assign]
+            pane.switch_lesson = _fake_switch  # type: ignore[method-assign]
+
+        # 1. Batch "Chuyển bài tất cả": open tabs first, deep-sleep after switch, cycle saved tabs
+        res = await self.mgr.switch_lesson("all", "next", apply_all=True)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["clicked"])
+        self.assertEqual(res["switched_count"], 4)
+        self.assertEqual(res["open_count"], 4)
+        self.assertEqual(res["total_count"], 4)
+        self.assertEqual(res["deep_slept_count"], 4)
+        self.assertLessEqual(max_concurrent_open, self.mgr.max_open_tabs)
+        self.assertEqual(switch_order[:2], [panes[0].account_id, panes[1].account_id])
+        self.assertTrue(fake_browser.closed)
+        self.assertEqual(self.mgr.open_tab_count(), 0)
+        for p in panes:
+            self.assertFalse(p.initialized)
+            self.assertTrue(p.state_file.exists())
+
+        # 2. Woken deep-sleeping tab that fails to switch (disabled) is deep-slept back and not leaked
+        fake_browser.closed = False
+        self.mgr._browser = fake_browser  # type: ignore[assignment]
+
+        async def _fake_disabled(direction: str) -> dict:
+            return {"ok": False, "clicked": False, "reason": "disabled", "label": "Bài tiếp", "direction": direction}
+
+        for p in panes:
+            p.switch_lesson = _fake_disabled  # type: ignore[method-assign]
+
+        res_dis = await self.mgr.switch_lesson("all", "next", apply_all=True)
+        self.assertFalse(res_dis["ok"])
+        self.assertFalse(res_dis["clicked"])
+        self.assertEqual(res_dis["reason"], "disabled")
+        self.assertEqual(res_dis["deep_slept_count"], 0)
+        self.assertEqual(self.mgr.open_tab_count(), 0)
+        self.assertTrue(fake_browser.closed)
 
     async def test_low_mem_default_max_tabs_and_ram_pressure_guard(self) -> None:
         tmp_low = Path(tempfile.mkdtemp(prefix="ecotek_lowmem_"))

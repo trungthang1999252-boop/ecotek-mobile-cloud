@@ -1086,6 +1086,9 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       function syncLessonNavButtons(acc) {
         const openAccs = Array.isArray(state.accounts) ? state.accounts.filter(a => a.initialized) : [];
         const openCount = openAccs.length;
+        const allTargets = courseTargetAccounts();
+        const targetCount = allTargets.length;
+        const deepSleepingCount = allTargets.filter(a => !a.initialized).length;
         const readyPrev = openAccs.filter(a => a.can_prev_lesson).length;
         const readyNextAccs = openAccs.filter(a => a.can_next_lesson);
         const readyNext = readyNextAccs.length;
@@ -1094,76 +1097,89 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         const canPrev = readyPrev > 0;
         const canNext = readyNext > 0;
         const fin = doneReadyNext > 0;
+        const prevClickable = canPrev || deepSleepingCount > 0;
+        const nextClickable = canNext || deepSleepingCount > 0;
 
         if (elBtnCoursesAll && elCoursesAllSub) {
-          elBtnCoursesAll.classList.toggle("is-empty", openCount === 0);
+          elBtnCoursesAll.classList.toggle("is-empty", targetCount === 0);
           const uniqueCrs = collectUniqueCourses(acc);
-          if (openCount === 0) {
-            elCoursesAllSub.textContent = "Chưa mở tab nào";
+          if (targetCount === 0) {
+            elCoursesAllSub.textContent = "Chưa có tab ĐN";
           } else if (uniqueCrs.length > 0) {
-            elCoursesAllSub.textContent = openCount + " tab • " + uniqueCrs.length + " môn";
+            elCoursesAllSub.textContent = targetCount + " tab • " + uniqueCrs.length + " môn";
           } else {
-            elCoursesAllSub.textContent = openCount + " tab đang mở";
+            elCoursesAllSub.textContent = targetCount + " tab sẵn sàng";
           }
         }
 
-        elBtnLessonPrev.classList.toggle("ready", canPrev);
-        elBtnLessonPrev.classList.toggle("is-locked", !canPrev);
-        elBtnLessonPrev.setAttribute("aria-disabled", canPrev ? "false" : "true");
+        elBtnLessonPrev.classList.toggle("ready", prevClickable);
+        elBtnLessonPrev.classList.toggle("is-locked", !prevClickable);
+        elBtnLessonPrev.setAttribute("aria-disabled", prevClickable ? "false" : "true");
         if (elLessonPrevSub) {
-          elLessonPrevSub.textContent = canPrev ? (readyPrev + "/" + openCount) : "Trước";
+          elLessonPrevSub.textContent = canPrev ? (readyPrev + "/" + targetCount) : "Trước";
         }
         elBtnLessonPrev.title = canPrev
-          ? ("Chuyển bài trước cho TẤT CẢ TK đang mở (" + readyPrev + "/" + openCount + " sẵn sàng)")
-          : "Chuyển bài trước cho tất cả các tab";
+          ? ("Chuyển bài trước cho TẤT CẢ TK (" + readyPrev + "/" + targetCount + " sẵn sàng)")
+          : (deepSleepingCount > 0 ? ("Chuyển bài trước lần lượt cho " + targetCount + " tab (gồm " + deepSleepingCount + " ngủ sâu)") : "Chuyển bài trước cho tất cả các tab");
 
         elBtnLessonNext.classList.toggle("done", canNext && fin);
-        elBtnLessonNext.classList.toggle("ready", canNext && !fin);
-        elBtnLessonNext.classList.toggle("is-locked", !canNext);
-        elBtnLessonNext.setAttribute("aria-disabled", canNext ? "false" : "true");
+        elBtnLessonNext.classList.toggle("ready", nextClickable && !(canNext && fin));
+        elBtnLessonNext.classList.toggle("is-locked", !nextClickable);
+        elBtnLessonNext.setAttribute("aria-disabled", nextClickable ? "false" : "true");
         if (elLessonNextMain) {
           elLessonNextMain.textContent = lessonSwitchBusy ? "⏳ Đang chuyển..." : "⏭ Chuyển bài tất cả";
         }
         if (elLessonNextSub) {
-          if (openCount === 0) {
-            elLessonNextSub.textContent = "Chưa mở tab nào";
+          if (targetCount === 0) {
+            elLessonNextSub.textContent = "Chưa có tab ĐN";
           } else if (canNext && fin) {
-            elLessonNextSub.textContent = readyNext + "/" + openCount + " sẵn sàng ✓";
+            elLessonNextSub.textContent = readyNext + "/" + targetCount + " sẵn sàng ✓";
           } else if (canNext) {
-            elLessonNextSub.textContent = readyNext + "/" + openCount + " tab sẵn sàng";
+            elLessonNextSub.textContent = readyNext + "/" + targetCount + " tab sẵn sàng";
+          } else if (openCount === 0 && deepSleepingCount > 0) {
+            elLessonNextSub.textContent = targetCount + " tab ngủ sâu • Chạm chuyển";
           } else if (hasAnyNext) {
-            elLessonNextSub.textContent = "0/" + openCount + " • Đang đếm giờ";
+            elLessonNextSub.textContent = "0/" + openCount + " đang đếm" + (deepSleepingCount > 0 ? " • " + deepSleepingCount + " ngủ sâu" : "");
+          } else if (deepSleepingCount > 0) {
+            elLessonNextSub.textContent = targetCount + " tab (" + deepSleepingCount + " ngủ sâu)";
           } else {
             elLessonNextSub.textContent = openCount + " tab • Chưa vào bài";
           }
         }
         elBtnLessonNext.title = canNext
-          ? ("Chuyển bài tiếp cho TẤT CẢ TK đang mở (" + readyNext + "/" + openCount + " sẵn sàng)")
-          : (hasAnyNext ? "Các tab đang đếm giờ (bấm để kiểm tra lại)" : "Chuyển bài tiếp cho tất cả các tab");
+          ? ("Chuyển bài tiếp cho TẤT CẢ TK (" + readyNext + "/" + targetCount + " sẵn sàng)")
+          : (deepSleepingCount > 0 ? ("Chuyển bài tiếp lần lượt cho " + targetCount + " tab (chuyển xong tự ngủ sâu)") : (hasAnyNext ? "Các tab đang đếm giờ (bấm để kiểm tra lại)" : "Chuyển bài tiếp cho tất cả các tab"));
 
         if (elBtnTimerSwitchAll) {
           elBtnTimerSwitchAll.classList.toggle("done", canNext && fin);
-          elBtnTimerSwitchAll.classList.toggle("ready", canNext && !fin);
-          elBtnTimerSwitchAll.classList.toggle("is-locked", !canNext);
-          elBtnTimerSwitchAll.setAttribute("aria-disabled", canNext ? "false" : "true");
-          elBtnTimerSwitchAll.textContent = canNext
-            ? ("⏭ Chuyển bài tất cả (" + readyNext + "/" + openCount + ")")
-            : ("⏭ Chuyển bài tất cả" + (openCount > 0 ? " (0/" + openCount + ")" : ""));
+          elBtnTimerSwitchAll.classList.toggle("ready", nextClickable && !(canNext && fin));
+          elBtnTimerSwitchAll.classList.toggle("is-locked", !nextClickable);
+          elBtnTimerSwitchAll.setAttribute("aria-disabled", nextClickable ? "false" : "true");
+          if (canNext) {
+            elBtnTimerSwitchAll.textContent = "⏭ Chuyển bài tất cả (" + readyNext + "/" + targetCount + ")";
+          } else if (openCount === 0 && deepSleepingCount > 0) {
+            elBtnTimerSwitchAll.textContent = "⏭ Chuyển bài tất cả (" + deepSleepingCount + " ngủ sâu)";
+          } else {
+            elBtnTimerSwitchAll.textContent = "⏭ Chuyển bài tất cả" + (targetCount > 0 ? " (0/" + targetCount + ")" : "");
+          }
         }
       }
 
       async function triggerLessonSwitch(accId, direction, applyAll = true) {
         const sendAll = !!applyAll || !accId || accId === "all";
         if (!sendAll && !accId) return;
-        const openCount = Array.isArray(state.accounts) ? state.accounts.filter(a => a.initialized).length : 0;
-        if (sendAll && openCount === 0) {
-          showToast("Chưa có tab nào đang mở — bấm ⚡ Mở tất cả");
+        const targetCount = courseTargetAccounts().length;
+        if (sendAll && targetCount === 0) {
+          showToast("Chưa có tab nào đã đăng nhập — hãy Tự ĐN hoặc mở tab");
           return;
         }
         if (lessonSwitchBusy) return;
         lessonSwitchBusy = true;
         syncLessonNavButtons(activeAccount());
         markActive(1500);
+        if (sendAll) {
+          showToast((direction === "prev" ? "⏳ Đang chuyển bài trước lần lượt cho " : "⏳ Đang chuyển bài tiếp lần lượt cho ") + targetCount + " tab (chuyển xong tự ngủ sâu)...");
+        }
         try {
           const res = await apiPost("/api/lesson_switch", {
             account_id: sendAll ? "all" : accId,
@@ -1174,25 +1190,27 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           if (res.clicked) {
             if (res.apply_all) {
               const cnt = Number(res.switched_count || 0);
-              const tot = Number(res.open_count || cnt);
-              showToast((direction === "prev" ? "✅ Đã chuyển bài trước cho " : "✅ Đã chuyển bài tiếp cho ") + cnt + "/" + tot + " tab đang mở");
+              const tot = Number(res.total_count || res.open_count || targetCount || cnt);
+              const slept = Number(res.deep_slept_count || 0);
+              const sleepNote = slept > 0 ? (" & ngủ sâu " + slept + " tab (nhường slot)") : "";
+              showToast((direction === "prev" ? "✅ Đã chuyển bài trước cho " : "✅ Đã chuyển bài tiếp cho ") + cnt + "/" + tot + " tab" + sleepNote);
             } else {
               showToast(direction === "prev" ? "✅ Đã chuyển về bài trước" : "✅ Đã chuyển bài tiếp theo");
             }
             requestImmediateRefresh();
-            setTimeout(loadState, 350);
+            await loadState();
           } else {
-            const tot = Number(res.open_count || openCount);
+            const tot = Number(res.total_count || res.open_count || targetCount);
             const reasonMap = {
-              no_open_accounts: "Chưa có tab nào đang mở — bấm ⚡ Mở tất cả",
+              no_open_accounts: "Chưa có tab nào đã đăng nhập — hãy Tự ĐN hoặc mở tab",
               disabled: res.apply_all ? ("⏳ Chưa tab nào hết giờ (0/" + tot + " tab mở khóa nút chuyển bài)") : "Nút chuyển bài đang khóa (chờ hết giờ)",
-              not_found: res.apply_all ? "Chưa phát hiện nút chuyển bài trên các tab đang mở" : "Không tìm thấy nút chuyển bài trên trang",
+              not_found: res.apply_all ? "Chưa phát hiện nút chuyển bài trên các tab" : "Không tìm thấy nút chuyển bài trên trang",
               hidden: "Nút chuyển bài đang ẩn trên trang",
               not_initialized: "Tài khoản chưa mở trình duyệt",
               busy: "Đang xử lý thao tác chuyển bài"
             };
             showToast(reasonMap[res.reason] || ("Chưa chuyển được bài (" + (res.reason || "lỗi") + ")"));
-            setTimeout(loadState, 250);
+            await loadState();
           }
         } finally {
           lessonSwitchBusy = false;
@@ -1202,6 +1220,12 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
 
       function accountById(accId) {
         return state.accounts.find(a => a.id === accId) || null;
+      }
+
+      function courseTargetAccounts() {
+        return Array.isArray(state.accounts)
+          ? state.accounts.filter(a => a.initialized || a.has_saved_session || a.login_status === "logged_in")
+          : [];
       }
 
       function canonicalCoursePath(rawUrl) {
@@ -1230,7 +1254,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           }
         }
         for (const a of (state.accounts || [])) {
-          if (!a.initialized) continue;
+          if (!(a.initialized || a.has_saved_session || a.login_status === "logged_in")) continue;
           const curP = canonicalCoursePath(a.current_course_url);
           if (curP && byPath.has(curP)) {
             byPath.get(curP).activeCount += 1;
@@ -1247,41 +1271,41 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
 
       function renderCoursesModal() {
         const acc = accountById(courseTargetAccId) || activeAccount();
-        const openAccs = Array.isArray(state.accounts) ? state.accounts.filter(a => a.initialized) : [];
-        const openCount = openAccs.length;
+        const targetAccs = courseTargetAccounts();
+        const targetCount = targetAccs.length;
 
         if (elBtnCourseScopeAll && elBtnCourseScopeSingle) {
           elBtnCourseScopeAll.classList.toggle("active", coursesApplyAll);
           elBtnCourseScopeSingle.classList.toggle("active", !coursesApplyAll);
-          elBtnCourseScopeAll.textContent = "🌐 Tất cả tab (" + openCount + ")";
+          elBtnCourseScopeAll.textContent = "🌐 Tất cả tab (" + targetCount + ")";
           elBtnCourseScopeSingle.textContent = acc ? ("👤 Chỉ #" + acc.index + " " + acc.name) : "👤 Chỉ tab này";
         }
         elCoursesModalTitle.textContent = coursesApplyAll
-          ? ("📚 Mở môn cho TẤT CẢ (" + openCount + " tab)")
+          ? ("📚 Mở môn cho TẤT CẢ (" + targetCount + " tab)")
           : (acc ? ("📚 Môn học — #" + acc.index + " " + acc.name) : "📚 Chọn môn học");
         if (elCoursesScopeHint) {
           elCoursesScopeHint.textContent = coursesApplyAll
-            ? (openCount > 0
-              ? ("Chạm 1 môn bên dưới để mở đồng loạt cho " + openCount + " tab đang mở.")
-              : "Chưa có tab nào đang mở — bấm nút xanh bên dưới để mở tất cả tab trước.")
-            : "Chỉ mở môn cho tài khoản đang chọn (chuyển sang tab «Tất cả tab» để mở đồng loạt).";
+            ? (targetCount > 0
+              ? ("Chạm 1 môn để mở lần lượt cho " + targetCount + " tab (mỗi tab mở xong tự ngủ sâu nhường slot).")
+              : "Chưa có tab nào đã đăng nhập — hãy Tự ĐN hoặc mở tất cả tab trước.")
+            : "Mở môn cho tài khoản đang chọn (mở xong tự ngủ sâu nếu chưa vào bài để nhường slot).";
         }
         if (elCoursesQuickOpenWrap) {
-          elCoursesQuickOpenWrap.style.display = (coursesApplyAll && openCount === 0) ? "block" : "none";
+          elCoursesQuickOpenWrap.style.display = (coursesApplyAll && targetCount === 0) ? "block" : "none";
         }
 
         elCourseListBox.innerHTML = "";
         if (coursesApplyAll) {
-          if (openCount === 0) {
-            elCourseListBox.innerHTML = `<div class="guide">Chưa có tab nào đang mở để nhận môn học. Hãy bấm <b>⚡ Mở sẵn tất cả tài khoản ngay</b> ở trên.</div>`;
+          if (targetCount === 0) {
+            elCourseListBox.innerHTML = `<div class="guide">Chưa có tab nào đã đăng nhập để mở môn học. Hãy bấm <b>🔑 Tự ĐN</b> hoặc <b>⚡ Mở sẵn tất cả tài khoản ngay</b> ở trên.</div>`;
             return;
           }
           const courses = collectUniqueCourses(acc);
           if (!courses.length) {
-            const anyLoading = openAccs.some(a => a.courses_loading);
-            const allLoggedOut = openAccs.every(a => a.courses_logged_in === false);
+            const anyLoading = targetAccs.some(a => a.courses_loading);
+            const allLoggedOut = targetAccs.every(a => a.courses_logged_in === false);
             const msg = allLoggedOut
-              ? "🔒 Các tab đang mở chưa đăng nhập EcoTek."
+              ? "🔒 Các tab chưa đăng nhập EcoTek."
               : (anyLoading
                 ? "⏳ Đang tải danh sách môn học từ các tab..."
                 : "Chưa tải được danh sách môn — bấm «↻ Tải lại môn» hoặc «📋 Trang danh sách môn».");
@@ -1291,10 +1315,10 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           for (const c of courses) {
             const btn = document.createElement("button");
             btn.type = "button";
-            btn.className = "course-item" + (c.activeCount === openCount && openCount > 0 ? " current" : "");
+            btn.className = "course-item" + (c.activeCount === targetCount && targetCount > 0 ? " current" : "");
             const subTxt = c.activeCount > 0
-              ? ("Đang mở: " + c.activeCount + "/" + openCount + " tab")
-              : ("Áp dụng cho " + openCount + " tab đang mở");
+              ? ("Đã mở: " + c.activeCount + "/" + targetCount + " tab")
+              : ("Mở lần lượt " + targetCount + " tab & tự ngủ sâu");
             btn.innerHTML = `
               <div class="course-main">
                 <span class="course-title">${escapeHtml(c.title)}</span>
@@ -1316,7 +1340,10 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           elCourseListBox.innerHTML = `<div class="guide">🔒 Hãy đăng nhập EcoTek trên tài khoản này để xem danh sách môn học.</div>`;
           return;
         }
-        const courses = Array.isArray(acc.courses) ? acc.courses : [];
+        let courses = Array.isArray(acc.courses) ? acc.courses : [];
+        if (!courses.length && (acc.has_saved_session || acc.login_status === "logged_in")) {
+          courses = collectUniqueCourses(acc);
+        }
         if (!courses.length) {
           const msg = acc.courses_loading
             ? "⏳ Đang tải danh sách môn học từ EcoTek..."
@@ -1352,12 +1379,12 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         renderCoursesModal();
         elCoursesModal.style.display = "flex";
         if (coursesApplyAll) {
-          const openAccs = Array.isArray(state.accounts) ? state.accounts.filter(a => a.initialized) : [];
-          if (openAccs.length > 0 && !collectUniqueCourses(target).length) {
+          const targetAccs = courseTargetAccounts();
+          if (targetAccs.length > 0 && !collectUniqueCourses(target).length) {
             await apiPost("/api/courses/refresh", { account_id: "all" });
             await loadState();
           }
-        } else if (target && (!Array.isArray(target.courses) || !target.courses.length)) {
+        } else if (target && (!Array.isArray(target.courses) || !target.courses.length) && !collectUniqueCourses(target).length) {
           await apiPost("/api/courses/refresh", { account_id: target.id });
           await loadState();
         }
@@ -1365,14 +1392,14 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
 
       async function selectCourse(accId, url, title, applyAll) {
         const sendAll = !!applyAll || accId === "all";
-        const openCount = Array.isArray(state.accounts) ? state.accounts.filter(a => a.initialized).length : 0;
-        if (sendAll && openCount === 0) {
-          showToast("Chưa có tab nào đang mở — hãy bấm ⚡ Mở tất cả");
+        const targetCount = courseTargetAccounts().length;
+        if (sendAll && targetCount === 0) {
+          showToast("Chưa có tab nào đã đăng nhập — hãy Tự ĐN hoặc mở tab");
           return;
         }
         elCoursesModal.style.display = "none";
         if (sendAll) {
-          showToast("⏳ Đang mở «" + (title || "môn học") + "» cho " + openCount + " tab...");
+          showToast("⏳ Đang mở «" + (title || "môn học") + "» cho " + targetCount + " tab (mở xong tự ngủ sâu)...");
         }
         const res = await apiPost("/api/courses/select", {
           account_id: sendAll ? "all" : accId,
@@ -1383,15 +1410,21 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         if (res && res.ok) {
           if (sendAll) {
             const cnt = Number(res.applied_count || 0);
-            const tot = Number(res.open_count || openCount || cnt);
-            showToast(cnt > 0
-              ? ("✅ Đã mở «" + (title || "môn học") + "» cho " + cnt + "/" + tot + " tab")
-              : "Chưa có tab nào mở được môn học này");
+            const tot = Number(res.total_count || res.open_count || targetCount || cnt);
+            const slept = Number(res.deep_slept_count || 0);
+            if (cnt > 0) {
+              const sleepNote = slept > 0 ? (" & ngủ sâu " + slept + " tab (nhường slot)") : "";
+              showToast("✅ Đã mở «" + (title || "môn học") + "» cho " + cnt + "/" + tot + " tab" + sleepNote);
+            } else {
+              showToast("Chưa có tab nào mở được môn học này");
+            }
           } else {
-            showToast("✅ Đang mở: " + (title || "môn học"));
+            showToast(res.deep_slept
+              ? ("✅ Đã mở «" + (title || "môn học") + "» & ngủ sâu (nhường slot)")
+              : ("✅ Đang mở: " + (title || "môn học")));
           }
           requestImmediateRefresh();
-          setTimeout(loadState, 350);
+          await loadState();
         }
       }
 
@@ -1887,6 +1920,9 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           const loginErrHtml = (a.login_status === "error" && a.login_error)
             ? `<div style="font-size:11.5px;color:#FCA5A5;margin-top:2px;">⚠ ${escapeHtml(a.login_error)}</div>`
             : "";
+          const courseHtml = a.current_course_title
+            ? `<div style="font-size:11.5px;color:#93C5FD;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📚 ${escapeHtml(a.current_course_title)}</div>`
+            : "";
           card.innerHTML = `
             <div class="row" style="justify-content:space-between;">
               <div class="title-wrap">
@@ -1896,6 +1932,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
               ${loginBadge(a)}
             </div>
             <div style="font-size:12px;color:var(--muted);">CCCD / Ghi chú: <b style="color:#CBD5E1;">${escapeHtml(sub)}</b> ${a.has_lesson_timer ? " • ⏱ " + formatMmSs(a) : ""}</div>
+            ${courseHtml}
             ${loginErrHtml}
             <div class="acc-actions">
               <button data-act="open" type="button" style="background:var(--primary);color:#fff;">▶ Mở học</button>
