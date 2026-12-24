@@ -503,11 +503,9 @@ class TestCloudServer(unittest.TestCase):
             self.assertIn("EcoTek Cloud", pwa_html)
             self.assertIn("btnApplyCccdLogin", pwa_html)
             self.assertIn("ecotek_cloud_accounts_backup_v1", pwa_html)
-            self.assertIn("restoreBanner", pwa_html)
-            self.assertIn("backupPanelCard", pwa_html)
+            self.assertIn("autoRestoredAttempted", pwa_html)
             self.assertIn("restoreFromLocalBackup", pwa_html)
             self.assertIn("low_ram", pwa_html)
-            self.assertIn("btnRemoteSyncNow", pwa_html)
 
         # /api/sync/push requires auth and returns disabled/not_supported cleanly when off
         sync_req = urllib.request.Request(
@@ -664,9 +662,7 @@ class TestCloudServer(unittest.TestCase):
         with urllib.request.urlopen(f"{self.base}/?token={self.token}", timeout=3) as r:
             html_text = r.read().decode("utf-8")
             self.assertEqual(r.status, 200)
-            self.assertIn("btnLessonPrev", html_text)
             self.assertIn("btnLessonNext", html_text)
-            self.assertIn("btnTimerSwitchAll", html_text)
             self.assertIn("/api/lesson_switch", html_text)
             self.assertIn("apply_all", html_text)
 
@@ -746,14 +742,10 @@ class TestCloudServer(unittest.TestCase):
             html_text = r.read().decode("utf-8")
             self.assertEqual(r.status, 200)
             for marker in (
-                "btnCourses",
                 "coursesModal",
                 "batchActionBar",
                 "btnCoursesAll",
-                "btnLessonPrev",
                 "btnLessonNext",
-                "btnTimerCoursesAll",
-                "btnTimerSwitchAll",
                 "btnCourseScopeAll",
                 "btnCourseScopeSingle",
                 "collectUniqueCourses",
@@ -877,7 +869,6 @@ class TestCloudServer(unittest.TestCase):
         with urllib.request.urlopen(f"{self.base}/?token={self.token}", timeout=3) as r:
             html_text = r.read().decode("utf-8")
             self.assertEqual(r.status, 200)
-            self.assertIn("btnDeepSleepActive", html_text)
             self.assertIn("phClock", html_text)
             self.assertIn("/wake", html_text)
             self.assertIn("Ngủ chạy ngầm", html_text)
@@ -2733,9 +2724,9 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
         from cloud.server import create_app
 
         html_out = render_cloud_html("tok_test")
-        self.assertIn("btnAutoRotate", html_out)
-        self.assertIn("btnAutoNextRound", html_out)
-        self.assertIn("btnAutoNextCourse", html_out)
+        self.assertNotIn("btnAutoRotate", html_out)
+        self.assertNotIn("btnAutoNextRound", html_out)
+        self.assertNotIn("btnAutoNextCourse", html_out)
         self.assertIn("btnStartRotateNow", html_out)
         self.assertIn("rotationStatusLine", html_out)
         self.assertIn("/api/auto_rotate", html_out)
@@ -3402,6 +3393,62 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("ecotek_auto_upd_ver", html)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_streamlined_ui_hides_auto_and_redundant_controls(self) -> None:
+        import re
+        from cloud.cloud_ui import render_cloud_html
+
+        html_out = render_cloud_html("tok_test", "v_streamlined")
+        removed_markers = (
+            "updateBanner",
+            "restoreBanner",
+            "backupPanelCard",
+            "btnAutoRotate",
+            "btnAutoNextRound",
+            "btnAutoNextCourse",
+            "btnAutoSort",
+            "btnResetAllTimers",
+            "btnTimerPreload",
+            "btnTimerCoursesAll",
+            "btnTimerSwitchAll",
+            "btnLessonPrev",
+            "btnMute",
+            "btnMuteAll",
+            "btnSolo",
+            "btnFwd",
+            "btnHome",
+            "btnPreloadAll",
+            "btnSleepIdle",
+            "btnAccSleepIdle",
+            "btnDeepSleepActive",
+            "btnUpdateApp",
+            "btnPrev",
+            "btnNext",
+            "btnLongest",
+            "data-rem=",
+            "collectAllCourses",
+        )
+        for marker in removed_markers:
+            self.assertNotIn(marker, html_out)
+
+        kept_markers = (
+            "autoRestoredAttempted",
+            "autoUpdateScheduled",
+            "ecotek_auto_upd_ver",
+            "restoreFromLocalBackup",
+            "auto_start_learning",
+            "applyAppUpdate",
+            "collectUniqueCourses",
+            "btnResetProgress",
+            "btnClearLocalBackup",
+            "btnEditLogoutSession",
+        )
+        for marker in kept_markers:
+            self.assertIn(marker, html_out)
+
+        ids = set(re.findall(r'\bid="([^"]+)"', html_out))
+        refs = set(re.findall(r'getElementById\("([^"]+)"\)', html_out))
+        self.assertEqual(sorted(refs - ids), [])
 
     async def test_quick_update_progress_marks_students_and_courses_and_rotates_immediately(self) -> None:
         from fastapi.testclient import TestClient
