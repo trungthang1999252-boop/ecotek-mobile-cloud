@@ -132,6 +132,41 @@ input[type="submit"] {
 """
 
 
+_LOW_MEM_BLOCKED_HOSTS = (
+    "youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "googlevideo.com",
+    "ytimg.com",
+    "ggpht.com",
+    "doubleclick.net",
+    "googlesyndication.com",
+    "google-analytics.com",
+    "googletagmanager.com",
+    "googleadservices.com",
+    "facebook.net",
+    "vimeo.com",
+    "vimeocdn.com",
+)
+
+
+def should_abort_low_mem_request(url: str, resource_type: str = "") -> bool:
+    """Return True if a request should be aborted on low-mem hosts to save RAM."""
+    rtype = str(resource_type or "").strip().lower()
+    if rtype in ("media", "font"):
+        return True
+    raw = str(url or "").strip().lower()
+    if not raw or raw.startswith(("data:", "blob:", "about:")):
+        return False
+    try:
+        host = (urlparse(raw).hostname or "").strip(".").lower()
+    except Exception:
+        return False
+    if not host or host in ("127.0.0.1", "localhost") or host.endswith(".eco-tek.com.vn") or host == "eco-tek.com.vn":
+        return False
+    return any(host == dom or host.endswith("." + dom) for dom in _LOW_MEM_BLOCKED_HOSTS)
+
+
 def _is_courses_index_url(url: str) -> bool:
     clean = normalize_course_url(url)
     if not clean:
@@ -520,6 +555,11 @@ class CloudBrowserPane:
                 if storage_arg:
                     ctx_kwargs["storage_state"] = storage_arg
                 ctx = await browser.new_context(**ctx_kwargs)
+                if self._manager.low_mem:
+                    try:
+                        await ctx.route("**/*", self._manager._low_mem_route_handler)
+                    except Exception:
+                        pass
                 page = await ctx.new_page()
                 page.set_default_timeout(15000)
 
@@ -1540,6 +1580,22 @@ class CloudSessionManager:
                     pass
                 self._playwright = None
 
+    async def _low_mem_route_handler(self, route: Any) -> None:
+        try:
+            req = route.request
+            if should_abort_low_mem_request(
+                getattr(req, "url", ""),
+                getattr(req, "resource_type", ""),
+            ):
+                await route.abort()
+                return
+        except Exception:
+            pass
+        try:
+            await route.continue_()
+        except Exception:
+            pass
+
     async def ensure_browser(self) -> Browser:
         async with self._browser_lock:
             if self._browser is not None and self._browser.is_connected():
@@ -1574,7 +1630,8 @@ class CloudSessionManager:
                         "--disable-component-update",
                         "--disable-features=BackForwardCache,Translate,MediaRouter",
                         "--disk-cache-size=4194304",
-                        "--media-cache-size=2097152",
+                        "--media-cache-size=1048576",
+                        "--disable-canvas-aa",
                         "--disable-gpu-compositing",
                     ]
                 )
@@ -1676,8 +1733,8 @@ class CloudSessionManager:
         if not self.low_mem or ram_limit_mb <= 0:
             return False
         if hard:
-            return ram_used_mb >= int(ram_limit_mb * 0.85) or (ram_limit_mb - ram_used_mb) < 70
-        return ram_used_mb >= int(ram_limit_mb * 0.74) or (ram_limit_mb - ram_used_mb) < 120
+            return ram_used_mb >= int(ram_limit_mb * 0.88) or (ram_limit_mb - ram_used_mb) < 60
+        return ram_used_mb >= int(ram_limit_mb * 0.78) or (ram_limit_mb - ram_used_mb) < 100
 
     async def reclaim_ram_if_critical(self) -> int:
         if not self.low_mem:
@@ -2198,17 +2255,6 @@ class CloudSessionManager:
                     ok = False
                 if ok:
                     self._rotation_round_progressed = True
-                    if (
-                        self._rotation_enter_first_lesson
-                        and not self._rotation_shared_first_url
-                        and is_course_channel_url(target)
-                    ):
-                        m_after = pane.course_list.find_matching_course(target, eff_title)
-                        if m_after is not None and m_after.first_lesson_url:
-                            self._rotation_shared_first_url = m_after.first_lesson_url
-                            self._rotation_shared_lessons = [
-                                ls.to_dict() for ls in m_after.lessons
-                            ]
 
             cur_low = (pane.current_url or "").strip().lower()
             if not ok or "/web/login" in cur_low:
@@ -2216,6 +2262,9 @@ class CloudSessionManager:
                     await pane.sleep_tab(
                         mode="deep", close_browser_if_idle=False
                     )
+                if not ok and pane.init_error in ("low_ram", "max_tabs_reached"):
+                    self._rotation_queue.insert(0, next_id)
+                    break
                 continue
 
             active_pane = self._panes.get(self.store.active_account_id)

@@ -2676,6 +2676,54 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(fake_browser.closed)
         self.assertTrue(self.mgr.get_rotation_state()["finished_all"])
 
+    async def test_low_mem_route_filter_blocks_youtube_media_keeps_ecotek_and_requeues_on_low_ram(
+        self,
+    ) -> None:
+        from cloud.session_manager import should_abort_low_mem_request
+
+        # Blocked heavy third-party embeds & media/fonts
+        self.assertTrue(should_abort_low_mem_request("https://www.youtube.com/embed/abc123", "document"))
+        self.assertTrue(should_abort_low_mem_request("https://rr1---sn-abc.googlevideo.com/videoplayback", "xhr"))
+        self.assertTrue(should_abort_low_mem_request("https://i.ytimg.com/vi/abc123/hqdefault.jpg", "image"))
+        self.assertTrue(should_abort_low_mem_request("https://hoclythuyetlaixe.eco-tek.com.vn/web/content/video.mp4", "media"))
+        self.assertTrue(should_abort_low_mem_request("https://fonts.gstatic.com/s/roboto/v30/font.woff2", "font"))
+
+        # Allowed EcoTek documents, scripts, XHRs, images & CAPTCHA
+        self.assertFalse(should_abort_low_mem_request("https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-101", "document"))
+        self.assertFalse(should_abort_low_mem_request("https://hoclythuyetlaixe.eco-tek.com.vn/slide/countdown-start/", "xhr"))
+        self.assertFalse(should_abort_low_mem_request("https://hoclythuyetlaixe.eco-tek.com.vn/web/assets/123/app.js", "script"))
+        self.assertFalse(should_abort_low_mem_request("https://www.google.com/recaptcha/api.js", "script"))
+
+        # Requeue on low_ram during rotation so waiting accounts don't get skipped
+        self.mgr.low_mem = True
+        self.mgr.max_open_tabs = 2
+        self.mgr.auto_rotate_enabled = True
+        p1, p2 = self.mgr._panes[self.mgr.store.accounts[0].id], self.mgr._panes[self.mgr.store.accounts[1].id]
+        p2.state_file.parent.mkdir(parents=True, exist_ok=True)
+        p2.state_file.write_text(json.dumps({"cookies": [{"name": "sid", "value": "P2"}]}), encoding="utf-8")
+        p2.login_status = "logged_in"
+        self._attach_fake_session(
+            p1,
+            url="https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-101",
+            tag="P1",
+            remaining_sec=120.0,
+            logged_in=True,
+        )
+
+        async def _fail_low_ram(url: str, title: str = "", enter_first_lesson: bool = True) -> bool:
+            p2.init_error = "low_ram"
+            return False
+
+        p2.select_course = _fail_low_ram  # type: ignore[method-assign]
+        self.mgr._rotation_active = True
+        self.mgr._rotation_action = "select_course"
+        self.mgr._rotation_target_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/phap-luat-gtdb-1"
+        self.mgr._rotation_participants = [p1.account_id, p2.account_id]
+        self.mgr._rotation_queue = [p2.account_id]
+        step = await self.mgr.run_auto_rotation_step(now_mono=time.monotonic())
+        self.assertEqual(step["rotated_in"], 0)
+        self.assertEqual(self.mgr._rotation_queue, [p2.account_id])
+
     async def test_auto_rotate_api_endpoint_and_ui_controls(self) -> None:
         import socket
         import threading
