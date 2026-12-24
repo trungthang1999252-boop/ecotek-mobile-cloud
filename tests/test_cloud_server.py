@@ -3398,6 +3398,8 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("✅ Xong lượt", html)
             self.assertIn("/api/rotation/quick_update", html)
             self.assertIn("quickProgressModal", html)
+            self.assertIn("auto_start_learning", html)
+            self.assertIn("ecotek_auto_upd_ver", html)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -3501,6 +3503,75 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r2.status_code, 200)
             self.assertNotIn(panes[0].account_id, mgr._rotation_completed_ids)
             self.assertIn(panes[0].account_id, mgr._rotation_queue)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    async def test_autopilot_starts_first_uncompleted_course_after_batch_login(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_ap_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            mgr.low_mem = False
+            mgr.max_open_tabs = 2
+            mgr.auto_rotate_enabled = True
+            entries = [
+                ("HV 1", "052205000201"),
+                ("HV 2", "052205000202"),
+                ("HV 3", "052205000203"),
+            ]
+            # Pre-create accounts so we can attach fake start_auto_login & select_course
+            await mgr.apply_cccd_batch(entries, remove_empty_placeholders=True, auto_login=False)
+            c0_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-da-xong-0"
+            c1_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-ke-tiep-1"
+            ls1_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-201"
+            selected_courses: list[tuple[str, str]] = []
+
+            for p in mgr._panes.values():
+                async def _fake_login(cccd: str, _p=p) -> str:
+                    _p.login_status = "logged_in"
+                    _p.initialized = False
+                    return "logged_in"
+
+                async def _fake_refresh(_p=p) -> dict:
+                    _p.course_list.update_from_payload(
+                        {
+                            "status": "ready",
+                            "logged_in": True,
+                            "courses": [
+                                {"title": "Môn 0", "url": c0_url, "completed": True, "lessons": []},
+                                {"title": "Môn 1", "url": c1_url, "completed": False, "lessons": [{"title": "Bài 1", "url": ls1_url, "completed": False}]},
+                            ],
+                        }
+                    )
+                    _p._absorb_ecotek_completed_flags()
+                    return {"ok": True, "count": 2, "logged_in": True}
+
+                async def _fake_select_course(url: str, title: str = "", enter_first_lesson: bool = True, _p=p) -> bool:
+                    selected_courses.append((_p.account_id, url))
+                    _p.initialized = True
+                    _p.status = "ready"
+                    _p.current_url = ls1_url
+                    _p.last_url = ls1_url
+                    return True
+
+                p.start_auto_login = _fake_login  # type: ignore[method-assign]
+                p.refresh_courses = _fake_refresh  # type: ignore[method-assign]
+                p.select_course = _fake_select_course  # type: ignore[method-assign]
+
+            res = await mgr.apply_cccd_batch(
+                entries,
+                remove_empty_placeholders=True,
+                auto_login=True,
+                auto_start_learning=True,
+            )
+            self.assertEqual(len(res["queued_login_ids"]), 3)
+            self.assertIsNotNone(mgr._batch_login_task)
+            await mgr._batch_login_task
+
+            # Auto-pilot must have refreshed courses, skipped completed Course 0, and started Course 1!
+            self.assertEqual(len(selected_courses), 2)
+            self.assertTrue(all(u == c1_url for _, u in selected_courses))
+            self.assertTrue(mgr._rotation_active)
+            self.assertEqual(len(mgr._rotation_queue), 1)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

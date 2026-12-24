@@ -1547,6 +1547,7 @@ class CloudSessionManager:
         self.rotation_state_file: Path = self.data_dir / "rotation_state.json"
         self._completed_course_paths: set[str] = set()
         self._pending_resume_after_login: bool = False
+        self._pending_autopilot_after_login: bool = False
         self._panes: dict[str, CloudBrowserPane] = {}
         self._batch_login_queue: list[tuple[str, str]] = []
         self._sync_panes_from_store()
@@ -1966,10 +1967,17 @@ class CloudSessionManager:
                 await asyncio.sleep(delay)
         if not self._stop_event.is_set() and self._pending_resume_after_login:
             self._pending_resume_after_login = False
+            self._pending_autopilot_after_login = False
             try:
                 await self.run_auto_rotation_step()
             except Exception as exc:
                 logger.debug("Auto-resume after batch login warning: %s", exc)
+        elif not self._stop_event.is_set() and self._pending_autopilot_after_login:
+            self._pending_autopilot_after_login = False
+            try:
+                await self.auto_pilot_start_if_idle()
+            except Exception as exc:
+                logger.debug("Auto-pilot after batch login warning: %s", exc)
 
     def _ordered_accounts(self) -> list[AccountItem]:
         if not self.store.auto_sort_by_timer:
@@ -3950,12 +3958,40 @@ class CloudSessionManager:
                 )
         return (status in ("logged_in", "logging_in"), status)
 
+    async def auto_pilot_start_if_idle(self) -> dict[str, Any]:
+        if self._rotation_active or self._rotation_queue:
+            return await self.run_auto_rotation_step()
+        eligible = [
+            self._panes[acc.id]
+            for acc in self.store.accounts
+            if acc.id in self._panes and self._is_course_eligible_pane(self._panes[acc.id])
+        ]
+        if not eligible:
+            return {"ok": False, "reason": "no_eligible_accounts"}
+        has_catalog = any(bool(p.course_list.courses) for p in eligible)
+        if not has_catalog:
+            try:
+                await self.refresh_courses(eligible[0].account_id)
+            except Exception:
+                pass
+        nxt = self._pick_next_course_for_rotation([p.account_id for p in eligible])
+        if nxt is None:
+            return {"ok": True, "finished_all": True}
+        return await self.select_course(
+            "all",
+            nxt["url"],
+            title=nxt["title"],
+            apply_all=True,
+            enter_first_lesson=True,
+        )
+
     async def apply_cccd_batch(
         self,
         entries: list[tuple[str, str]],
         remove_empty_placeholders: bool = False,
         move_to_front: bool = True,
         auto_login: bool = True,
+        auto_start_learning: bool = False,
     ) -> dict[str, Any]:
         # Clean up any removed placeholder session files.
         before_ids = {acc.id for acc in self.store.accounts}
@@ -3994,6 +4030,8 @@ class CloudSessionManager:
                 self._batch_login_queue.append((acc.id, cccd))
                 queued_ids.append(acc.id)
             if queued_ids:
+                if auto_start_learning:
+                    self._pending_autopilot_after_login = True
                 self._ensure_batch_login_worker()
 
         return {

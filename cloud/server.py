@@ -1060,25 +1060,35 @@ def create_app(
         if not pairs:
             return _json({"ok": False, "error": "empty_entries"}, status_code=400)
 
-        res = await mgr.apply_cccd_batch(
-            entries=pairs,
-            remove_empty_placeholders=bool(body.get("remove_empty_placeholders", False)),
-            move_to_front=bool(body.get("move_to_front", True)),
-            auto_login=bool(body.get("auto_login", True)),
-        )
+        auto_login_flag = bool(body.get("auto_login", True))
+        auto_start_learning = bool(body.get("auto_start_learning", False))
+        try:
+            res = await mgr.apply_cccd_batch(
+                entries=pairs,
+                remove_empty_placeholders=bool(body.get("remove_empty_placeholders", False)),
+                move_to_front=bool(body.get("move_to_front", True)),
+                auto_login=auto_login_flag,
+                auto_start_learning=auto_start_learning,
+            )
+        except TypeError:
+            res = await mgr.apply_cccd_batch(
+                entries=pairs,
+                remove_empty_placeholders=bool(body.get("remove_empty_placeholders", False)),
+                move_to_front=bool(body.get("move_to_front", True)),
+                auto_login=auto_login_flag,
+            )
         checkpoint = body.get("checkpoint")
+        cp_res: dict[str, Any] = {}
         if isinstance(checkpoint, dict) and checkpoint and hasattr(mgr, "restore_learning_checkpoint"):
-            auto_login_flag = bool(body.get("auto_login", True))
             cp_res = mgr.restore_learning_checkpoint(
                 checkpoint, resume_after_login=auto_login_flag
             )
-            if (
-                auto_login_flag
-                and not res.get("queued_login_ids")
-                and cp_res.get("queued_count", 0) > 0
-            ):
-                await mgr.run_auto_rotation_step()
             res["checkpoint_restored"] = cp_res
+        if auto_login_flag and not res.get("queued_login_ids"):
+            if cp_res.get("queued_count", 0) > 0:
+                await mgr.run_auto_rotation_step()
+            elif auto_start_learning and hasattr(mgr, "auto_pilot_start_if_idle"):
+                res["autopilot"] = await mgr.auto_pilot_start_if_idle()
         return _json(res, cookie_tok=cookie_tok)
 
     return app

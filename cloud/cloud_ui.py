@@ -978,6 +978,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       let pendingResetProgress = false;
       let lastBackupSignature = "";
       let lastFinishRefreshAt = 0;
+      let autoRestoredAttempted = false;
+      let autoUpdateScheduled = false;
       let qpSelectedAccIds = new Set();
       let qpInitialAccIds = new Set();
       let qpSelectedCoursePaths = new Set();
@@ -1180,6 +1182,14 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           saveLocalBackupFromState(state.accounts, state.learning_checkpoint);
           syncUpdateNotice(state.ui_version);
           renderUI();
+          if (!autoRestoredAttempted && !restoreBusy && isDefaultPlaceholderAccounts(state.accounts)) {
+            const bk = loadLocalBackup();
+            if (bk && bk.entries && bk.entries.length > 0) {
+              autoRestoredAttempted = true;
+              showToast("🤖 Cloud vừa khởi động lại — đang tự khôi phục, đăng nhập & học tiếp...");
+              restoreFromLocalBackup(true);
+            }
+          }
           if (!autoWokeOnce) {
             autoWokeOnce = true;
             const isLowMemHost = Boolean(state.server_info && state.server_info.low_mem);
@@ -1976,6 +1986,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
               remove_empty_placeholders: true,
               move_to_front: true,
               auto_login: !!autoLogin,
+              auto_start_learning: !!autoLogin,
               checkpoint: backup.checkpoint || null
             });
             if (resp && resp.ok) {
@@ -3201,6 +3212,14 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           }
           elAppVersionMeta.innerHTML = `Hiện tại: <code>${escapeHtml(CLIENT_VERSION)}</code> → Mới: <code>${escapeHtml(srv)}</code>`;
           if (bannerDismissedFor !== srv) elUpdateBanner.style.display = "flex";
+          try {
+            if (!updatingApp && !autoUpdateScheduled && sessionStorage.getItem("ecotek_auto_upd_ver") !== srv) {
+              autoUpdateScheduled = true;
+              sessionStorage.setItem("ecotek_auto_upd_ver", srv);
+              showToast(`✨ Đang tự cập nhật lên bản mới (${srv})...`);
+              setTimeout(() => applyAppUpdate(), 1200);
+            }
+          } catch (_e) {}
         } else {
           elUpdateBanner.style.display = "none";
           if (!updatingApp) {
