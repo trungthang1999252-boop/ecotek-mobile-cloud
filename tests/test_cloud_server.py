@@ -1757,37 +1757,47 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
             pane.navigate = _fake_nav  # type: ignore[method-assign]
             pane.refresh_courses = _fake_refresh  # type: ignore[method-assign]
 
-        # 1. Batch "Mở môn tất cả" runs open tabs first, deep-sleeps each, and cycles saved tabs
+        # 1. Batch "Mở môn tất cả" keeps up to max_open_tabs alive (active ready, secondary background-sleeping)
+        self.mgr.store.set_active_account(panes[0].account_id, save=False)
         res_all = await self.mgr.select_course("all", course_url, "Pháp luật GTĐB", apply_all=True)
         self.assertTrue(res_all["ok"])
-        self.assertEqual(res_all["applied_count"], 4)
-        self.assertEqual(res_all["open_count"], 4)
+        self.assertEqual(res_all["applied_count"], 2)
+        self.assertEqual(res_all["open_count"], 2)
         self.assertEqual(res_all["total_count"], 4)
-        self.assertEqual(res_all["deep_slept_count"], 4)
+        self.assertEqual(res_all["running_count"], 2)
+        self.assertEqual(res_all["background_slept_count"], 1)
+        self.assertEqual(res_all["deep_slept_count"], 0)
+        self.assertEqual(res_all["waiting_slot_count"], 2)
+        self.assertEqual(res_all["max_open_tabs"], 2)
         self.assertLessEqual(max_concurrent_open, self.mgr.max_open_tabs)
         self.assertEqual(nav_order[:2], [panes[0].account_id, panes[1].account_id])
-        self.assertTrue(fake_browser.closed)
+        self.assertFalse(fake_browser.closed)
 
-        for p in panes:
-            self.assertFalse(p.initialized)
-            self.assertTrue(p.state_file.exists())
+        self.assertTrue(panes[0].initialized)
+        self.assertFalse(panes[0].background_sleep)
+        self.assertTrue(panes[1].initialized)
+        self.assertTrue(panes[1].background_sleep)
+        for p in panes[:2]:
             self.assertEqual(p.last_url, course_url)
             self.assertEqual(p.course_list.current_course_url, course_url)
             self.assertEqual(p.course_list.current_course_title, "Pháp luật GTĐB")
+        for p in panes[2:]:
+            self.assertFalse(p.initialized)
+            self.assertTrue(p.state_file.exists())
 
         state_after_all = self.mgr.build_state()
-        for acc_state in state_after_all["accounts"][:4]:
+        for acc_state in state_after_all["accounts"][:2]:
             self.assertEqual(acc_state["current_course_url"], course_url)
             self.assertEqual(acc_state["current_course_title"], "Pháp luật GTĐB")
 
-        # 2. Single-tab select_course opens course then auto deep-sleeps
-        fake_browser.closed = False
+        # 2. Single-tab select_course keeps tab open (never deep-sleeps)
         res_single = await self.mgr.select_course(
             panes[0].account_id, course_url, "Pháp luật GTĐB", apply_all=False
         )
         self.assertTrue(res_single["ok"])
-        self.assertTrue(res_single["deep_slept"])
-        self.assertFalse(panes[0].initialized)
+        self.assertFalse(res_single["deep_slept"])
+        self.assertTrue(panes[0].initialized)
+        self.assertFalse(panes[0].background_sleep)
         self.assertEqual(panes[0].last_url, course_url)
         self.assertEqual(panes[0].course_list.current_course_url, course_url)
 
@@ -1799,8 +1809,9 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res_idx["deep_slept"])
         self.assertTrue(panes[0].initialized)
 
-        # Put panes[0] back to deep sleep and verify refresh_courses("all") wakes 1 saved tab & deep-sleeps it
+        # Put panes[0] and panes[1] back to deep sleep and verify refresh_courses("all") wakes 1 saved tab & deep-sleeps it
         await panes[0].sleep_tab(mode="deep")
+        await panes[1].sleep_tab(mode="deep")
         self.assertEqual(self.mgr.open_tab_count(), 0)
         res_ref = await self.mgr.refresh_courses("all")
         self.assertTrue(res_ref["ok"])
@@ -1921,7 +1932,8 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
         from cloud.cloud_ui import render_cloud_html
 
         html_out = render_cloud_html("tok_test")
-        self.assertIn("chuyển xong tự ngủ sâu", html_out)
+        self.assertIn("giữ chạy giờ", html_out)
+        self.assertNotIn("chuyển xong tự ngủ sâu", html_out)
 
         self.mgr.low_mem = True
         self.mgr.max_open_tabs = 2
@@ -1996,23 +2008,33 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
             pane.ensure_initialized = _fake_ensure  # type: ignore[method-assign]
             pane.switch_lesson = _fake_switch  # type: ignore[method-assign]
 
-        # 1. Batch "Chuyển bài tất cả": open tabs first, deep-sleep after switch, cycle saved tabs
+        # 1. Batch "Chuyển bài tất cả": switches up to max_open_tabs and keeps them running (active ready, secondary background)
+        self.mgr.store.set_active_account(panes[0].account_id, save=False)
         res = await self.mgr.switch_lesson("all", "next", apply_all=True)
         self.assertTrue(res["ok"])
         self.assertTrue(res["clicked"])
-        self.assertEqual(res["switched_count"], 4)
-        self.assertEqual(res["open_count"], 4)
+        self.assertEqual(res["switched_count"], 2)
+        self.assertEqual(res["open_count"], 2)
         self.assertEqual(res["total_count"], 4)
-        self.assertEqual(res["deep_slept_count"], 4)
+        self.assertEqual(res["background_slept_count"], 1)
+        self.assertEqual(res["deep_slept_count"], 0)
+        self.assertEqual(res["waiting_slot_count"], 2)
+        self.assertEqual(res["max_open_tabs"], 2)
         self.assertLessEqual(max_concurrent_open, self.mgr.max_open_tabs)
         self.assertEqual(switch_order[:2], [panes[0].account_id, panes[1].account_id])
-        self.assertTrue(fake_browser.closed)
-        self.assertEqual(self.mgr.open_tab_count(), 0)
-        for p in panes:
+        self.assertFalse(fake_browser.closed)
+        self.assertEqual(self.mgr.open_tab_count(), 2)
+        self.assertTrue(panes[0].initialized)
+        self.assertFalse(panes[0].background_sleep)
+        self.assertTrue(panes[1].initialized)
+        self.assertTrue(panes[1].background_sleep)
+        for p in panes[2:]:
             self.assertFalse(p.initialized)
             self.assertTrue(p.state_file.exists())
 
-        # 2. Woken deep-sleeping tab that fails to switch (disabled) is deep-slept back and not leaked
+        # 2. Put all panes to deep sleep, then waking a saved tab that fails to switch (disabled) deep-sleeps it back without leak
+        await panes[0].sleep_tab(mode="deep")
+        await panes[1].sleep_tab(mode="deep")
         fake_browser.closed = False
         self.mgr._browser = fake_browser  # type: ignore[assignment]
 
@@ -2029,6 +2051,40 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res_dis["deep_slept_count"], 0)
         self.assertEqual(self.mgr.open_tab_count(), 0)
         self.assertTrue(fake_browser.closed)
+
+    async def test_active_lesson_slide_url_protected_from_auto_deep_sleep(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ecotek_slide_guard_"))
+        try:
+            with (
+                mock.patch.dict("os.environ", {"ECOTEK_LOW_MEM": "1"}, clear=False),
+                mock.patch("cloud.session_manager.detect_memory_limits", return_value=(470, 512)),
+            ):
+                os.environ.pop("ECOTEK_MAX_OPEN_TABS", None)
+                mgr = CloudSessionManager(tmp_dir)
+                acc1, acc2 = mgr.store.accounts[0], mgr.store.accounts[1]
+                mgr.store.set_active_account(acc2.id, save=False)
+                p1 = mgr._panes[acc1.id]
+                # Even before lesson_timer.has_lesson is probed, a tab on /slides/slide/... is protected
+                self._attach_fake_session(
+                    p1,
+                    url="https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-101",
+                    tag="SL1",
+                    remaining_sec=None,
+                    logged_in=True,
+                )
+                self.assertFalse(p1.lesson_timer.has_lesson)
+                self.assertTrue(p1.is_active_learning_session())
+
+                reclaimed = await mgr.reclaim_ram_if_critical()
+                self.assertEqual(reclaimed, 0)
+                self.assertTrue(p1.initialized)
+
+                prep = await mgr.prepare_for_ocr()
+                self.assertFalse(prep["ok"])
+                self.assertEqual(prep["slept_tabs"], 0)
+                self.assertTrue(p1.initialized)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     async def test_low_mem_default_max_tabs_and_ram_pressure_guard(self) -> None:
         tmp_low = Path(tempfile.mkdtemp(prefix="ecotek_lowmem_"))

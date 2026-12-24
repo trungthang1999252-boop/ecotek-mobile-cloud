@@ -1193,7 +1193,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         }
         elBtnLessonNext.title = canNext
           ? ("Chuyển bài tiếp cho TẤT CẢ TK (" + readyNext + "/" + targetCount + " sẵn sàng)")
-          : (deepSleepingCount > 0 ? ("Chuyển bài tiếp lần lượt cho " + targetCount + " tab (chuyển xong tự ngủ sâu)") : (hasAnyNext ? "Các tab đang đếm giờ (bấm để kiểm tra lại)" : "Chuyển bài tiếp cho tất cả các tab"));
+          : (deepSleepingCount > 0 ? ("Chuyển bài tiếp & giữ chạy giờ cho các tab (tối đa theo giới hạn RAM)") : (hasAnyNext ? "Các tab đang đếm giờ (bấm để kiểm tra lại)" : "Chuyển bài tiếp cho tất cả các tab"));
 
         if (elBtnTimerSwitchAll) {
           elBtnTimerSwitchAll.classList.toggle("done", canNext && fin);
@@ -1223,7 +1223,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         syncLessonNavButtons(activeAccount());
         markActive(1500);
         if (sendAll) {
-          showToast((direction === "prev" ? "⏳ Đang chuyển bài trước lần lượt cho " : "⏳ Đang chuyển bài tiếp lần lượt cho ") + targetCount + " tab (chuyển xong tự ngủ sâu)...");
+          showToast((direction === "prev" ? "⏳ Đang chuyển bài trước cho " : "⏳ Đang chuyển bài tiếp cho ") + targetCount + " tab & giữ chạy giờ...");
         }
         try {
           const res = await apiPost("/api/lesson_switch", {
@@ -1236,9 +1236,12 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             if (res.apply_all) {
               const cnt = Number(res.switched_count || 0);
               const tot = Number(res.total_count || res.open_count || targetCount || cnt);
-              const slept = Number(res.deep_slept_count || 0);
-              const sleepNote = slept > 0 ? (" & ngủ sâu " + slept + " tab (nhường slot)") : "";
-              showToast((direction === "prev" ? "✅ Đã chuyển bài trước cho " : "✅ Đã chuyển bài tiếp cho ") + cnt + "/" + tot + " tab" + sleepNote);
+              const bgSlept = Number(res.background_slept_count || 0);
+              const waitSlots = Number(res.waiting_slot_count || 0);
+              const maxT = Number(res.max_open_tabs || (state.server_info && state.server_info.max_open_tabs) || 0);
+              const bgNote = bgSlept > 0 ? (" • " + bgSlept + " tab ngủ chạy ngầm đếm giờ") : "";
+              const waitNote = waitSlots > 0 ? (" • Còn " + waitSlots + " tab ngủ sâu chờ lượt (tối đa " + maxT + " tab/lượt)") : "";
+              showToast((direction === "prev" ? "✅ Đã chuyển bài trước cho " : "✅ Đã chuyển bài tiếp cho ") + cnt + "/" + tot + " tab" + bgNote + waitNote);
             } else {
               showToast(direction === "prev" ? "✅ Đã chuyển về bài trước" : "✅ Đã chuyển bài tiếp theo");
             }
@@ -1339,9 +1342,10 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           ? ("📚 Mở môn cho TẤT CẢ (" + targetCount + " tab)")
           : (acc ? ("📚 Môn học — #" + acc.index + " " + acc.name) : "📚 Chọn môn học");
         if (elCoursesScopeHint) {
+          const maxT = Number((state.server_info && state.server_info.max_open_tabs) || 2);
           elCoursesScopeHint.textContent = coursesApplyAll
             ? (targetCount > 0
-              ? ("Chạm môn để vào bài đầu tiên cho " + targetCount + " tab (mở xong tự ngủ sâu) • bấm «▾ Bài nhỏ» để chọn bài riêng.")
+              ? ("Chạm môn để vào bài đầu tiên & giữ chạy giờ (💤 ngủ chạy ngầm cho tab phụ; tối đa " + maxT + " tab/lượt theo RAM) • bấm «▾ Bài nhỏ» để chọn bài riêng.")
               : "Chưa có tab nào đã đăng nhập — hãy Tự ĐN hoặc mở tất cả tab trước.")
             : "Chạm môn để mặc định vào bài đầu tiên • bấm «▾ Bài nhỏ» để chọn bài cụ thể.";
         }
@@ -1570,7 +1574,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         }
         elCoursesModal.style.display = "none";
         if (sendAll) {
-          showToast("⏳ Đang mở «" + (title || "môn học") + "» cho " + targetCount + " tab (mở xong tự ngủ sâu)...");
+          showToast("⏳ Đang mở «" + (title || "môn học") + "» & giữ chạy giờ bài học...");
         }
         const res = await apiPost("/api/courses/select", {
           account_id: sendAll ? "all" : accId,
@@ -1583,19 +1587,20 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           if (sendAll) {
             const cnt = Number(res.applied_count || 0);
             const tot = Number(res.total_count || res.open_count || targetCount || cnt);
-            const slept = Number(res.deep_slept_count || 0);
+            const bgSlept = Number(res.background_slept_count || 0);
+            const waitSlots = Number(res.waiting_slot_count || 0);
+            const maxT = Number(res.max_open_tabs || (state.server_info && state.server_info.max_open_tabs) || 0);
             if (cnt > 0) {
-              const sleepNote = slept > 0 ? (" & ngủ sâu " + slept + " tab (nhường slot)") : "";
+              const bgNote = bgSlept > 0 ? (" • " + bgSlept + " tab ngủ chạy ngầm đếm giờ") : "";
+              const waitNote = waitSlots > 0 ? (" • Còn " + waitSlots + " tab ngủ sâu chờ lượt (giới hạn RAM tối đa " + maxT + " tab/lượt)") : "";
               const lsNote = res.entered_lesson_title ? (" • " + res.entered_lesson_title) : "";
-              showToast("✅ Đã mở «" + (title || "môn học") + "»" + lsNote + " cho " + cnt + "/" + tot + " tab" + sleepNote);
+              showToast("✅ Đang chạy giờ «" + (title || "môn học") + "»" + lsNote + " cho " + cnt + "/" + tot + " tab" + bgNote + waitNote);
             } else {
               showToast("Chưa có tab nào mở được môn học này");
             }
           } else {
             const lsNote = res.entered_lesson_title ? (" • " + res.entered_lesson_title) : "";
-            showToast(res.deep_slept
-              ? ("✅ Đã mở «" + (title || "môn học") + "»" + lsNote + " & ngủ sâu (nhường slot)")
-              : ("✅ Đang mở: " + (title || "môn học") + lsNote));
+            showToast("✅ Đang mở & chạy giờ: " + (title || "môn học") + lsNote);
           }
           requestImmediateRefresh();
           await loadState();
@@ -1680,7 +1685,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         const upM = Math.floor(up / 60);
         const sleepStr = sleeping > 0 ? ` (<span style="color:#7DD3FC;">${sleeping} ngủ ngầm</span>)` : "";
         const tip = si.low_mem
-          ? `<div style="color:#FDE047;margin-top:4px;">⚡ Gói Free tiết kiệm RAM: mở tối đa ${maxT} tab cùng lúc; các tab ngủ sâu vẫn giữ đăng nhập.</div>`
+          ? `<div style="color:#FDE047;margin-top:4px;">⚡ Gói Free tiết kiệm RAM: chạy tối đa ${maxT} tab đếm giờ cùng lúc (💤 ngủ chạy ngầm vẫn đếm giờ; ⏹ ngủ sâu chỉ giữ cookie, KHÔNG chạy giờ).</div>`
           : "";
         let syncLine = "";
         if (si.remote_sync_enabled) {
@@ -1891,7 +1896,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             if (loadedFrameAccId === acc.id) loadedFrameAccId = "";
             elPh.style.display = "flex";
             elPhText.textContent = acc.has_saved_session
-              ? "⏹ Tài khoản đang ngủ sâu (đã lưu cookie)."
+              ? "⏹ Tài khoản đang ngủ sâu (đã lưu cookie • KHÔNG chạy giờ học). Bấm Mở để tiếp tục đếm giờ."
               : "Tài khoản này chưa mở.";
             elPhClock.style.display = "none";
             elPhSubNote.textContent = DEFAULT_PH_SUB;
@@ -2003,7 +2008,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             badge.innerHTML = `<div>💤 Ngủ chạy ngầm</div><div class="grid-sleep-clock" style="color:${clkColor};">${escapeHtml(clkTxt)}</div>`;
           } else if (!a.initialized) {
             badge.style.display = "flex";
-            badge.textContent = a.has_saved_session ? "⏹ Ngủ sâu — chạm để mở" : "Chưa mở — chạm để mở";
+            badge.textContent = a.has_saved_session ? "⏹ Ngủ sâu (không chạy giờ) — chạm mở" : "Chưa mở — chạm để mở";
           } else {
             badge.style.display = "none";
           }
@@ -2031,7 +2036,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           const subText = a.sleeping
             ? ("💤 Ngủ chạy ngầm • " + (a.timer_note || a.page_title || "Đã đăng nhập"))
             : (!a.initialized
-              ? (a.has_saved_session ? "⏹ Ngủ sâu (đã lưu cookie)" : "Chưa mở")
+              ? (a.has_saved_session ? "⏹ Ngủ sâu (đã lưu cookie • không chạy giờ)" : "Chưa mở")
               : (a.timer_note || a.page_title || "Chưa vào bài học"));
           card.innerHTML = `
             <div class="timer-top">

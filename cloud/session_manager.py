@@ -421,6 +421,14 @@ class CloudBrowserPane:
             return True
         return False
 
+    def is_active_learning_session(self) -> bool:
+        """Return True if this live pane is actively in a lesson or running countdown."""
+        if not self.initialized or self.page is None or self.page.is_closed():
+            return False
+        if self.lesson_timer.has_lesson:
+            return True
+        return is_lesson_slide_url(self.current_url)
+
     async def _detect_logged_in_dom_unlocked(self) -> bool:
         """Lightweight read-only DOM check for logged-in markers on non-login pages."""
         page = self.page
@@ -1560,7 +1568,7 @@ class CloudSessionManager:
         had_browser = self._browser is not None
         slept_tabs = 0
         for pane in list(self._panes.values()):
-            if pane.initialized and not pane.lesson_timer.has_lesson:
+            if pane.initialized and not pane.is_active_learning_session():
                 ok, mode = await pane.sleep_tab(mode="deep")
                 if ok and mode == "deep":
                     slept_tabs += 1
@@ -1620,7 +1628,7 @@ class CloudSessionManager:
             for p in self._panes.values()
             if p.initialized
             and p.account_id != self.store.active_account_id
-            and not p.lesson_timer.has_lesson
+            and not p.is_active_learning_session()
         ]
         if not candidates:
             return 0
@@ -1666,7 +1674,7 @@ class CloudSessionManager:
                 p
                 for p in open_panes
                 if p.account_id != self.store.active_account_id
-                and not p.lesson_timer.has_lesson
+                and not p.is_active_learning_session()
             ]
             pool.sort(
                 key=lambda p: (
@@ -1758,7 +1766,7 @@ class CloudSessionManager:
                         if (
                             status == "logged_in"
                             and pane.initialized
-                            and not pane.lesson_timer.has_lesson
+                            and not pane.is_active_learning_session()
                         ):
                             await pane.sleep_tab(
                                 mode="deep", close_browser_if_idle=not has_more
@@ -1767,7 +1775,7 @@ class CloudSessionManager:
                             status == "error"
                             and has_more
                             and pane.initialized
-                            and not pane.lesson_timer.has_lesson
+                            and not pane.is_active_learning_session()
                         ):
                             await pane.sleep_tab(
                                 mode="deep", close_browser_if_idle=False
@@ -1979,7 +1987,10 @@ class CloudSessionManager:
                 "switched_count": 0,
                 "open_count": 0,
                 "total_count": 0,
+                "background_slept_count": 0,
                 "deep_slept_count": 0,
+                "waiting_slot_count": 0,
+                "max_open_tabs": self.max_open_tabs,
                 "skipped_count": 0,
                 "reason": "invalid_direction",
                 "label": "",
@@ -2007,19 +2018,26 @@ class CloudSessionManager:
                     elif self._is_course_eligible_pane(p):
                         saved_panes.append(p)
 
+                open_panes.sort(
+                    key=lambda p: 0 if p.account_id == self.store.active_account_id else 1
+                )
                 ordered_panes = open_panes + saved_panes
                 if not ordered_panes:
                     summary = summarize_batch_lesson_switch([], norm, open_count=0)
                     summary["total_count"] = 0
+                    summary["background_slept_count"] = 0
                     summary["deep_slept_count"] = 0
+                    summary["waiting_slot_count"] = 0
+                    summary["max_open_tabs"] = self.max_open_tabs
                     return summary
 
-                need_yield = bool(saved_panes) or len(ordered_panes) > self.max_open_tabs
+                run_panes = ordered_panes[: self.max_open_tabs]
+                waiting_panes = ordered_panes[self.max_open_tabs :]
                 results: list[dict] = []
-                deep_slept_count = 0
+                background_slept_count = 0
 
-                for idx, pane in enumerate(ordered_panes):
-                    has_more = idx < (len(ordered_panes) - 1)
+                for idx, pane in enumerate(run_panes):
+                    has_more = idx < (len(run_panes) - 1)
                     was_init = pane.initialized
                     was_bg_sleep = bool(was_init and pane.background_sleep)
                     prev_url = pane.current_url
@@ -2055,27 +2073,29 @@ class CloudSessionManager:
 
                     if clicked:
                         await pane._wait_after_lesson_switch(prev_url)
-                        if not (was_bg_sleep and not need_yield):
+                        if (
+                            pane.account_id != self.store.active_account_id
+                            or was_bg_sleep
+                        ):
                             ok_s, mode = await pane.sleep_tab(
-                                mode="deep", close_browser_if_idle=close_if_idle
+                                mode="background", close_browser_if_idle=False
                             )
-                            if ok_s and mode == "deep":
-                                deep_slept_count += 1
+                            if ok_s and mode == "background":
+                                background_slept_count += 1
                     else:
                         if not was_init:
                             await pane.sleep_tab(
                                 mode="deep", close_browser_if_idle=close_if_idle
                             )
-                        elif has_more and need_yield and not pane.lesson_timer.has_lesson:
-                            await pane.sleep_tab(
-                                mode="deep", close_browser_if_idle=False
-                            )
 
                 summary = summarize_batch_lesson_switch(
-                    results, norm, open_count=len(ordered_panes)
+                    results, norm, open_count=len(run_panes)
                 )
                 summary["total_count"] = len(ordered_panes)
-                summary["deep_slept_count"] = deep_slept_count
+                summary["background_slept_count"] = background_slept_count
+                summary["deep_slept_count"] = 0
+                summary["waiting_slot_count"] = len(waiting_panes)
+                summary["max_open_tabs"] = self.max_open_tabs
                 return summary
 
         pane = self._panes.get(target_id)
@@ -2116,7 +2136,7 @@ class CloudSessionManager:
     ) -> bool:
         if not pane.initialized:
             return False
-        if pane.lesson_timer.has_lesson and not force_yield:
+        if pane.is_active_learning_session() and not force_yield:
             return False
         if (
             force_yield
@@ -2285,6 +2305,9 @@ class CloudSessionManager:
                     elif self._is_course_eligible_pane(p):
                         saved_panes.append(p)
 
+                open_panes.sort(
+                    key=lambda p: 0 if p.account_id == self.store.active_account_id else 1
+                )
                 ordered_panes = open_panes + saved_panes
                 if not ordered_panes:
                     return {
@@ -2292,7 +2315,11 @@ class CloudSessionManager:
                         "applied_count": 0,
                         "open_count": 0,
                         "total_count": 0,
+                        "running_count": 0,
+                        "background_slept_count": 0,
                         "deep_slept_count": 0,
+                        "waiting_slot_count": 0,
+                        "max_open_tabs": self.max_open_tabs,
                         "entered_lesson_count": 0,
                         "entered_lesson_title": "",
                         "enter_first_lesson": bool(enter_first_lesson),
@@ -2310,14 +2337,14 @@ class CloudSessionManager:
                             shared_lessons = [ls.to_dict() for ls in m.lessons]
                             break
 
-                need_yield = bool(saved_panes) or len(ordered_panes) > self.max_open_tabs
+                run_panes = ordered_panes[: self.max_open_tabs]
+                waiting_panes = ordered_panes[self.max_open_tabs :]
                 applied_count = 0
-                deep_slept_count = 0
+                background_slept_count = 0
                 entered_lesson_count = 0
                 entered_lesson_title = ""
                 is_index = _is_courses_index_url(clean)
-                for idx, pane in enumerate(ordered_panes):
-                    has_more = idx < (len(ordered_panes) - 1)
+                for idx, pane in enumerate(run_panes):
                     match = pane.course_list.find_matching_course(clean, title)
                     target = match.url if match is not None else clean
                     eff_title = match.title if match is not None else title
@@ -2361,25 +2388,26 @@ class CloudSessionManager:
                             if m_after is not None and m_after.first_lesson_url:
                                 shared_first_url = m_after.first_lesson_url
                                 shared_lessons = [ls.to_dict() for ls in m_after.lessons]
-                        if not is_index and await self._deep_sleep_after_course(
-                            pane,
-                            close_browser_if_idle=(
-                                not has_more and not bool(self._batch_login_queue)
-                            ),
-                            force_yield=need_yield,
+                        if (
+                            not is_index
+                            and pane.account_id != self.store.active_account_id
                         ):
-                            deep_slept_count += 1
-                    elif has_more:
-                        await self._deep_sleep_after_course(
-                            pane, close_browser_if_idle=False, force_yield=need_yield
-                        )
+                            ok_bg, mode_bg = await pane.sleep_tab(
+                                mode="background", close_browser_if_idle=False
+                            )
+                            if ok_bg and mode_bg == "background":
+                                background_slept_count += 1
 
                 return {
                     "ok": True,
                     "applied_count": applied_count,
-                    "open_count": len(ordered_panes),
+                    "open_count": len(run_panes),
                     "total_count": len(ordered_panes),
-                    "deep_slept_count": deep_slept_count,
+                    "running_count": applied_count,
+                    "background_slept_count": background_slept_count,
+                    "deep_slept_count": 0,
+                    "waiting_slot_count": len(waiting_panes),
+                    "max_open_tabs": self.max_open_tabs,
                     "entered_lesson_count": entered_lesson_count,
                     "entered_lesson_title": entered_lesson_title,
                     "enter_first_lesson": bool(enter_first_lesson),
@@ -2390,24 +2418,26 @@ class CloudSessionManager:
             pane = self._panes.get(target_id)
             if pane is None:
                 return {"ok": False, "error": "account_not_found"}
+            was_bg_sleep = bool(pane.initialized and pane.background_sleep)
             match = pane.course_list.find_matching_course(clean, title)
             target = match.url if match is not None else clean
             eff_title = match.title if match is not None else title
             ok = await pane.select_course(
                 target, title=eff_title, enter_first_lesson=bool(enter_first_lesson)
             )
-            deep_slept = False
-            if ok and not _is_courses_index_url(target):
-                deep_slept = await self._deep_sleep_after_course(
-                    pane,
-                    close_browser_if_idle=not bool(self._batch_login_queue),
-                    force_yield=False,
-                )
+            if (
+                ok
+                and not _is_courses_index_url(target)
+                and was_bg_sleep
+                and pane.account_id != self.store.active_account_id
+            ):
+                await pane.sleep_tab(mode="background", close_browser_if_idle=False)
             resp: dict[str, Any] = {
                 "ok": ok,
                 "applied_count": 1 if ok else 0,
                 "open_count": 1 if pane.initialized else 0,
-                "deep_slept": deep_slept,
+                "deep_slept": False,
+                "background_slept": bool(pane.initialized and pane.background_sleep),
                 "entered_lesson_url": pane.course_list.current_lesson_url,
                 "entered_lesson_title": pane.course_list.current_lesson_title,
                 "enter_first_lesson": bool(enter_first_lesson),
@@ -2621,7 +2651,7 @@ class CloudSessionManager:
             if (
                 status == "logged_in"
                 and pane.initialized
-                and not pane.lesson_timer.has_lesson
+                and not pane.is_active_learning_session()
             ):
                 await pane.sleep_tab(
                     mode="deep", close_browser_if_idle=not bool(self._batch_login_queue)

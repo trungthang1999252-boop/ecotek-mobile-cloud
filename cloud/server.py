@@ -525,7 +525,12 @@ def create_app(
             default_open = 0 if reason in ("no_open_accounts", "account_not_found") else 1
             open_count = int(raw_res.get("open_count", default_open))
             total_count = int(raw_res.get("total_count", open_count))
+            background_slept_count = int(raw_res.get("background_slept_count", 0))
             deep_slept_count = int(raw_res.get("deep_slept_count", 0))
+            waiting_slot_count = int(raw_res.get("waiting_slot_count", 0))
+            max_open_tabs = int(
+                raw_res.get("max_open_tabs", getattr(mgr, "max_open_tabs", 0))
+            )
             switched_count = int(raw_res.get("switched_count", 1 if clicked else 0))
             skipped_count = int(
                 raw_res.get("skipped_count", max(0, open_count - switched_count))
@@ -538,7 +543,10 @@ def create_app(
             out_apply_all = bool(apply_all)
             open_count = 1
             total_count = 1
+            background_slept_count = 0
             deep_slept_count = 0
+            waiting_slot_count = 0
+            max_open_tabs = int(getattr(mgr, "max_open_tabs", 0))
             switched_count = 1 if clicked else 0
             skipped_count = 0 if clicked else 1
         status_code = 404 if reason == "account_not_found" else 200
@@ -553,7 +561,10 @@ def create_app(
                 "switched_count": switched_count,
                 "open_count": open_count,
                 "total_count": total_count,
+                "background_slept_count": background_slept_count,
                 "deep_slept_count": deep_slept_count,
+                "waiting_slot_count": waiting_slot_count,
+                "max_open_tabs": max_open_tabs,
                 "skipped_count": skipped_count,
             },
             status_code=status_code,
