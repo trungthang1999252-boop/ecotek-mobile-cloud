@@ -1627,6 +1627,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       function loginBadge(a) {
         if (a.login_status === "captcha") return `<span class="badge err">Cần CAPTCHA</span>`;
         if (a.login_status === "logging_in") return `<span class="badge warn">Đang ĐN...</span>`;
+        if (a.login_status === "queued") return `<span class="badge info">⏳ Chờ ĐN</span>`;
         if (a.login_status === "error") return `<span class="badge err">Lỗi ĐN</span>`;
         if (a.sleeping) return `<span class="badge sleep">💤 Ngủ chạy ngầm</span>`;
         if (a.login_status === "logged_in") return `<span class="badge ok">Đã ĐN</span>`;
@@ -1645,6 +1646,9 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           const sleepBtnHtml = a.sleeping
             ? `<button data-act="deep_sleep" type="button">⏹ Ngủ sâu</button>`
             : `<button data-act="sleep" type="button">💤 Ngủ</button>`;
+          const loginErrHtml = (a.login_status === "error" && a.login_error)
+            ? `<div style="font-size:11.5px;color:#FCA5A5;margin-top:2px;">⚠ ${escapeHtml(a.login_error)}</div>`
+            : "";
           card.innerHTML = `
             <div class="row" style="justify-content:space-between;">
               <div class="title-wrap">
@@ -1654,6 +1658,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
               ${loginBadge(a)}
             </div>
             <div style="font-size:12px;color:var(--muted);">CCCD / Ghi chú: <b style="color:#CBD5E1;">${escapeHtml(sub)}</b> ${a.has_lesson_timer ? " • ⏱ " + formatMmSs(a) : ""}</div>
+            ${loginErrHtml}
             <div class="acc-actions">
               <button data-act="open" type="button" style="background:var(--primary);color:#fff;">▶ Mở học</button>
               <button data-act="login" type="button">🔑 Tự ĐN</button>
@@ -1678,7 +1683,16 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
               return;
             }
             showToast("Đang tự đăng nhập " + a.name + "...");
-            await apiPost(`/api/accounts/${encodeURIComponent(a.id)}/login`, { cccd: a.cccd });
+            const res = await apiPost(`/api/accounts/${encodeURIComponent(a.id)}/login`, { cccd: a.cccd });
+            if (res) {
+              if (res.login_status === "logged_in") {
+                showToast("✅ Đã đăng nhập " + a.name);
+              } else if (res.login_status === "captcha") {
+                showToast("🔒 Cần xác minh CAPTCHA cho " + a.name);
+              } else if (res.login_status === "error") {
+                showToast("❌ " + (res.login_error || ("Lỗi ĐN " + a.name)));
+              }
+            }
             await loadState();
           };
           const btnSleep = card.querySelector('[data-act="sleep"]');

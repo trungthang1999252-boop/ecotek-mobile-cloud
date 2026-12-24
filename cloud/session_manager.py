@@ -79,6 +79,15 @@ _AUTO_LOGIN_JS_TMPL = r"""((cccd) => {
   return { status: 'submitted' };
 })"""
 
+_LOGIN_STATE_PROBE_JS = r"""() => {
+  const hasCaptcha = Boolean(document.querySelector('iframe[src*="captcha"], .g-recaptcha, .cf-turnstile, .h-captcha'));
+  const errEl = document.querySelector('form.oe_login_form .alert-danger, form[action*="/web/login"] .alert-danger, p.alert.alert-danger, .alert.alert-danger');
+  const errText = errEl ? String(errEl.innerText || errEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+  const hasForm = Boolean(document.querySelector('form.oe_login_form, form[action*="/web/login"], input#login, input[name="login"]'));
+  const loggedIn = !hasForm && Boolean(document.querySelector('a[href*="/web/session/logout"], .o_user_menu, .ect_countdown'));
+  return { hasCaptcha, errText, hasForm, loggedIn, readyState: document.readyState || '' };
+}"""
+
 _WEB_BOOST_STYLE_ID = "__ecotek_btn_boost__"
 _WEB_BOOST_CSS = """
 button:not([disabled]),
@@ -240,7 +249,8 @@ class CloudBrowserPane:
         self.page_title: str = ""
         self.current_url: str = DEFAULT_URL
         self.last_url: str = ""
-        self.login_status: str = ""  # "" | logging_in | logged_in | captcha | error
+        self.login_status: str = ""  # "" | queued | logging_in | logged_in | captcha | error
+        self.login_error: str = ""
         self.can_go_back: bool = False
         self.can_go_forward: bool = False
         self.last_activity_mono: float = time.monotonic()
@@ -635,6 +645,7 @@ class CloudBrowserPane:
             self.course_list.clear()
             self.scroll_pin.clear()
             self.login_status = ""
+            self.login_error = ""
             self.background_sleep = False
             self.last_url = ""
             self.invalidate_frame_cache()
@@ -685,6 +696,16 @@ class CloudBrowserPane:
             pass
         if not self.background_sleep:
             await self._sync_courses_unlocked(force=False)
+        cur_low = (self.current_url or "").strip().lower()
+        if cur_low and cur_low != "about:blank" and "/web/login" not in cur_low:
+            if (
+                self.lesson_timer.has_lesson
+                or (self.course_list.fetched_once and self.course_list.logged_in)
+                or await self._detect_logged_in_dom_unlocked()
+            ):
+                if self.login_status in ("", "error", "logging_in", "queued"):
+                    self.login_status = "logged_in"
+                    self.login_error = ""
 
     async def _sync_courses_unlocked(self, force: bool = False) -> dict[str, Any]:
         page = self.page
@@ -955,65 +976,160 @@ class CloudBrowserPane:
         digits = "".join(ch for ch in str(cccd or "") if ch.isdigit())
         if len(digits) != 12:
             self.login_status = "error"
+            self.login_error = "Số CCCD chưa đủ 12 chữ số"
             return "error"
 
         if self.initialized and self.background_sleep:
             await self.wake_tab()
 
         self.login_status = "logging_in"
-        ok, _ = await self.ensure_initialized(initial_url=self._manager.login_url)
+        self.login_error = ""
+        ok, cap_err = await self.ensure_initialized(initial_url=self._manager.login_url)
         if not ok or self.page is None:
             self.login_status = "error"
+            self.login_error = (
+                "Đạt giới hạn tab đang học — hãy ngủ sâu bớt tab rồi bấm Tự ĐN"
+                if cap_err == "max_tabs_reached"
+                else f"Không mở được phiên trình duyệt ({cap_err or 'lỗi mạng'})"
+            )
             return "error"
 
         async with self.lock:
             page = self.page
             if page is None or page.is_closed():
                 self.login_status = "error"
+                self.login_error = "Phiên trình duyệt đã đóng"
                 return "error"
             try:
-                if "/web/login" not in (page.url or "").lower():
-                    await page.goto(
-                        self._manager.login_url,
-                        wait_until="domcontentloaded",
-                        timeout=20000,
+                cur_url = (page.url or "").strip()
+                cur_low = cur_url.lower()
+                if cur_low and cur_low != "about:blank" and "/web/login" not in cur_low:
+                    if await self._detect_logged_in_dom_unlocked():
+                        self.current_url = cur_url
+                        self.login_status = "logged_in"
+                        self.login_error = ""
+                        self.invalidate_frame_cache()
+                        await self._save_storage_state_unlocked()
+                        return "logged_in"
+
+                # Ensure /web/login is loaded (with 1 transient retry before submit).
+                need_goto = (not cur_low) or (cur_low == "about:blank") or ("/web/login" not in cur_low)
+                if not need_goto:
+                    try:
+                        probe_pre = await page.evaluate(_LOGIN_STATE_PROBE_JS)
+                        if isinstance(probe_pre, dict) and not probe_pre.get("hasForm"):
+                            need_goto = True
+                    except Exception:
+                        need_goto = True
+
+                if need_goto:
+                    nav_ok = False
+                    last_nav_err: Optional[Exception] = None
+                    for attempt in range(2):
+                        try:
+                            await page.goto(
+                                self._manager.login_url,
+                                wait_until="domcontentloaded",
+                                timeout=30000,
+                            )
+                            nav_ok = True
+                            break
+                        except Exception as nav_exc:
+                            last_nav_err = nav_exc
+                            if attempt == 0:
+                                await asyncio.sleep(1.0)
+                    if not nav_ok and last_nav_err is not None:
+                        raise last_nav_err
+
+                post_goto_low = (page.url or "").strip().lower()
+                if post_goto_low and post_goto_low != "about:blank" and "/web/login" not in post_goto_low:
+                    self.current_url = page.url or self.current_url
+                    self.page_title = await page.title()
+                    self.login_status = "logged_in"
+                    self.login_error = ""
+                    self.invalidate_frame_cache()
+                    await self._save_storage_state_unlocked()
+                    return "logged_in"
+
+                try:
+                    await page.wait_for_selector(
+                        'input#login, input[name="login"], a[href*="/web/session/logout"], .o_user_menu',
+                        timeout=8000,
                     )
+                except Exception:
+                    pass
+
                 res = await page.evaluate(_AUTO_LOGIN_JS_TMPL, digits)
                 res_status = str((res or {}).get("status") or "error")
                 if res_status == "captcha":
                     self.login_status = "captcha"
+                    self.login_error = "Trang yêu cầu xác minh CAPTCHA"
                     self.invalidate_frame_cache()
                     return "captcha"
                 if res_status == "no_form":
-                    if "/web/login" not in (page.url or "").lower():
+                    cur_low = (page.url or "").strip().lower()
+                    if cur_low and cur_low != "about:blank" and "/web/login" not in cur_low:
+                        self.current_url = page.url or self.current_url
                         self.login_status = "logged_in"
+                        self.login_error = ""
                         await self._save_storage_state_unlocked()
                     else:
                         self.login_status = "error"
+                        self.login_error = "Không tải được biểu mẫu đăng nhập EcoTek (bấm Tự ĐN để thử lại)"
                     self.invalidate_frame_cache()
                     return self.login_status
 
                 if res_status == "submitted":
-                    for _ in range(12):
+                    for step in range(40):
                         await asyncio.sleep(0.5)
-                        cur = (page.url or "").lower()
-                        if "/web/login" not in cur:
+                        cur = (page.url or "").strip().lower()
+                        if cur and cur != "about:blank" and "/web/login" not in cur:
                             self.current_url = page.url or self.current_url
                             self.page_title = await page.title()
                             self.login_status = "logged_in"
+                            self.login_error = ""
                             self.invalidate_frame_cache()
                             await self._save_storage_state_unlocked()
                             return "logged_in"
+                        if step >= 2:
+                            try:
+                                probe = await page.evaluate(_LOGIN_STATE_PROBE_JS)
+                            except Exception:
+                                probe = None
+                            if isinstance(probe, dict):
+                                if probe.get("hasCaptcha"):
+                                    self.login_status = "captcha"
+                                    self.login_error = "Trang yêu cầu xác minh CAPTCHA"
+                                    self.invalidate_frame_cache()
+                                    return "captcha"
+                                if probe.get("loggedIn"):
+                                    self.current_url = page.url or self.current_url
+                                    self.page_title = await page.title()
+                                    self.login_status = "logged_in"
+                                    self.login_error = ""
+                                    self.invalidate_frame_cache()
+                                    await self._save_storage_state_unlocked()
+                                    return "logged_in"
+                                err_text = str(probe.get("errText") or "").strip()
+                                if err_text:
+                                    self.current_url = page.url or self.current_url
+                                    self.login_status = "error"
+                                    self.login_error = f"EcoTek báo lỗi: {err_text[:120]}"
+                                    self.invalidate_frame_cache()
+                                    return "error"
                     self.current_url = page.url or self.current_url
                     self.login_status = "error"
+                    self.login_error = "EcoTek phản hồi chậm hoặc sai CCCD/mật khẩu (bấm Tự ĐN để thử lại)"
                     self.invalidate_frame_cache()
                     return "error"
 
                 self.login_status = "error"
+                self.login_error = "Không gửi được biểu mẫu đăng nhập"
                 return "error"
             except Exception as exc:
                 logger.warning("Auto-login error for %s: %s", self.profile_name, exc)
                 self.login_status = "error"
+                self.login_error = f"Lỗi tải trang đăng nhập ({str(exc)[:100]})"
                 return "error"
 
 
@@ -1057,7 +1173,9 @@ class CloudSessionManager:
         self._browser: Optional[Browser] = None
         self._browser_lock = asyncio.Lock()
         self._capacity_lock = asyncio.Lock()
+        self._login_lock = asyncio.Lock()
         self._bg_task: Optional[asyncio.Task] = None
+        self._batch_login_task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
 
         self._panes: dict[str, CloudBrowserPane] = {}
@@ -1082,13 +1200,16 @@ class CloudSessionManager:
 
     async def stop(self) -> None:
         self._stop_event.set()
-        if self._bg_task is not None and not self._bg_task.done():
-            self._bg_task.cancel()
-            try:
-                await self._bg_task
-            except asyncio.CancelledError:
-                pass
+        self._batch_login_queue.clear()
+        for task in (self._bg_task, self._batch_login_task):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         self._bg_task = None
+        self._batch_login_task = None
 
         for pane in list(self._panes.values()):
             try:
@@ -1294,17 +1415,29 @@ class CloudSessionManager:
                     for pane in list(self._panes.values()):
                         if pane.initialized:
                             await pane.save_storage_state()
-
-                # Process 1 queued batch login per tick (~1.5-2.5s staggered).
-                if self._batch_login_queue:
-                    acc_id, cccd = self._batch_login_queue.pop(0)
-                    pane = self._panes.get(acc_id)
-                    if pane is not None:
-                        await pane.start_auto_login(cccd)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 logger.debug("Background loop warning: %s", exc)
+
+    def _ensure_batch_login_worker(self) -> None:
+        if self._batch_login_task is not None and not self._batch_login_task.done():
+            return
+        self._batch_login_task = asyncio.create_task(
+            self._run_batch_login_worker(), name="EcoTekCloudBatchLogin"
+        )
+
+    async def _run_batch_login_worker(self) -> None:
+        delay = 1.2 if self.low_mem else 0.8
+        while self._batch_login_queue and not self._stop_event.is_set():
+            acc_id, cccd = self._batch_login_queue.pop(0)
+            pane = self._panes.get(acc_id)
+            if pane is not None:
+                async with self._login_lock:
+                    if not self._stop_event.is_set():
+                        await pane.start_auto_login(cccd)
+            if self._batch_login_queue and not self._stop_event.is_set():
+                await asyncio.sleep(delay)
 
     def _ordered_accounts(self) -> list[AccountItem]:
         if not self.store.auto_sort_by_timer:
@@ -1362,6 +1495,7 @@ class CloudSessionManager:
                     "zoom": acc.zoom,
                     "status": pane.status if pane is not None else "idle",
                     "login_status": pane.login_status if pane is not None else "",
+                    "login_error": pane.login_error if pane is not None else "",
                     "page_title": pane.page_title if pane is not None else "",
                     "current_url": pane.current_url if pane is not None else self.default_url,
                     "muted": pane.muted if pane is not None else acc.muted,
@@ -1833,7 +1967,11 @@ class CloudSessionManager:
             acc.note = digits
         self.store.save()
         pane.sync_metadata(acc)
-        status = await pane.start_auto_login(digits)
+        self._batch_login_queue = [
+            item for item in self._batch_login_queue if item[0] != acc_id
+        ]
+        async with self._login_lock:
+            status = await pane.start_auto_login(digits)
         return (status in ("logged_in", "logging_in"), status)
 
     async def apply_cccd_batch(
@@ -1863,18 +2001,22 @@ class CloudSessionManager:
 
         queued_ids: list[str] = []
         if auto_login and batch_accounts:
-            # Start the first account immediately if within tab limits, queue the rest staggered.
-            for idx, acc in enumerate(batch_accounts):
+            batch_id_set = {acc.id for acc in batch_accounts}
+            self._batch_login_queue = [
+                item for item in self._batch_login_queue if item[0] not in batch_id_set
+            ]
+            for acc in batch_accounts:
                 cccd = acc.effective_cccd
                 if len(cccd) != 12:
                     continue
-                if idx == 0:
-                    pane = self._panes.get(acc.id)
-                    if pane is not None:
-                        asyncio.create_task(pane.start_auto_login(cccd))
-                else:
-                    self._batch_login_queue.append((acc.id, cccd))
+                pane = self._panes.get(acc.id)
+                if pane is not None:
+                    pane.login_status = "queued"
+                    pane.login_error = ""
+                self._batch_login_queue.append((acc.id, cccd))
                 queued_ids.append(acc.id)
+            if queued_ids:
+                self._ensure_batch_login_worker()
 
         return {
             "ok": True,

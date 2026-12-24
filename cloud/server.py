@@ -723,8 +723,10 @@ def create_app(
             return _json({"error": "unauthorized"}, status_code=401)
         body = await _read_json_body(request)
         success, login_status = await mgr.login_account(acc_id, str(body.get("cccd") or ""))
+        pane = getattr(mgr, "_panes", {}).get(acc_id)
+        login_err = str(getattr(pane, "login_error", "") or "") if pane is not None else ""
         return _json(
-            {"ok": bool(success), "login_status": login_status},
+            {"ok": bool(success), "login_status": login_status, "login_error": login_err},
             status_code=200 if login_status != "account_not_found" else 404,
             cookie_tok=cookie_tok,
         )

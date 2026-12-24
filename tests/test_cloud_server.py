@@ -1306,6 +1306,160 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    async def test_auto_login_slow_redirect_alert_error_max_tabs_and_self_heal(self) -> None:
+        from cloud.cloud_ui import render_cloud_html
+
+        html_out = render_cloud_html("tok_test")
+        self.assertIn("⏳ Chờ ĐN", html_out)
+        self.assertIn("login_error", html_out)
+
+        acc1, acc2, acc3 = (
+            self.mgr.store.accounts[0],
+            self.mgr.store.accounts[1],
+            self.mgr.store.accounts[2],
+        )
+        p1 = self.mgr._panes[acc1.id]
+        p2 = self.mgr._panes[acc2.id]
+        p3 = self.mgr._panes[acc3.id]
+
+        # 1. Slow EcoTek redirect (> 1s) -> succeeds as logged_in with empty login_error
+        ctx1, page1 = self._attach_fake_session(
+            p1,
+            url="https://hoclythuyetlaixe.eco-tek.com.vn/web/login",
+            tag="SLOW",
+            remaining_sec=None,
+            logged_in=False,
+        )
+        eval_calls = {"n": 0}
+
+        async def _slow_eval(script: str, arg=None):
+            eval_calls["n"] += 1
+            if "setVal" in script:
+                return {"status": "submitted"}
+            if "errText" in script:
+                if eval_calls["n"] >= 4:
+                    page1.url = "https://hoclythuyetlaixe.eco-tek.com.vn/"
+                    return {"hasCaptcha": False, "errText": "", "hasForm": False, "loggedIn": True}
+                return {"hasCaptcha": False, "errText": "", "hasForm": True, "loggedIn": False}
+            return None
+
+        async def _noop_wait(*_a, **_kw):
+            return None
+
+        async def _noop_goto(url: str, **_kw):
+            page1.url = url
+
+        page1.evaluate = _slow_eval  # type: ignore[method-assign]
+        page1.wait_for_selector = _noop_wait  # type: ignore[attr-defined]
+        page1.goto = _noop_goto  # type: ignore[method-assign]
+
+        st1 = await p1.start_auto_login("038095001234")
+        self.assertEqual(st1, "logged_in")
+        self.assertEqual(p1.login_status, "logged_in")
+        self.assertEqual(p1.login_error, "")
+
+        # 2. EcoTek .alert-danger error banner -> returns error immediately with exact reason
+        _, page2 = self._attach_fake_session(
+            p2,
+            url="https://hoclythuyetlaixe.eco-tek.com.vn/web/login",
+            tag="ERR",
+            remaining_sec=None,
+            logged_in=False,
+        )
+
+        async def _err_eval(script: str, arg=None):
+            if "setVal" in script:
+                return {"status": "submitted"}
+            if "errText" in script:
+                return {
+                    "hasCaptcha": False,
+                    "errText": "Sai tên đăng nhập hoặc mật khẩu",
+                    "hasForm": True,
+                    "loggedIn": False,
+                }
+            return None
+
+        page2.evaluate = _err_eval  # type: ignore[method-assign]
+        page2.wait_for_selector = _noop_wait  # type: ignore[attr-defined]
+        page2.goto = _noop_goto  # type: ignore[method-assign]
+
+        st2 = await p2.start_auto_login("037181002755")
+        self.assertEqual(st2, "error")
+        self.assertEqual(p2.login_status, "error")
+        self.assertIn("Sai tên đăng nhập hoặc mật khẩu", p2.login_error)
+
+        # 3. Self-healing: when page2 later lands on logged-in page, _refresh_meta_and_timer_unlocked clears stale error
+        page2.url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/all"
+        p2.current_url = page2.url
+        p2.lesson_timer.update_from_probe({"found": True, "remaining_sec": 120.0, "total_sec": 180.0, "paused": False})
+
+        async def _healed_eval(script: str, arg=None):
+            if "o_user_menu" in script:
+                return True
+            if "courses" in script or "slides" in script:
+                return {"logged_in": True, "courses": []}
+            return None
+
+        page2.evaluate = _healed_eval  # type: ignore[method-assign]
+        await p2._refresh_meta_and_timer_unlocked()
+        self.assertEqual(p2.login_status, "logged_in")
+        self.assertEqual(p2.login_error, "")
+
+        # 4. max_tabs_reached -> clear Vietnamese error message
+        async def _reject_cap(*_a, **_kw):
+            return (False, "max_tabs_reached")
+
+        p3.ensure_initialized = _reject_cap  # type: ignore[method-assign]
+        st3 = await p3.start_auto_login("051303003776")
+        self.assertEqual(st3, "error")
+        self.assertIn("Đạt giới hạn tab", p3.login_error)
+
+    async def test_apply_cccd_batch_queues_and_runs_sequentially(self) -> None:
+        active_concurrent = 0
+        max_concurrent = 0
+        order: list[str] = []
+
+        for acc in self.mgr.store.accounts[:3]:
+            pane = self.mgr._panes[acc.id]
+
+            async def _fake_login(cccd: str, _acc_id=acc.id) -> str:
+                nonlocal active_concurrent, max_concurrent
+                active_concurrent += 1
+                max_concurrent = max(max_concurrent, active_concurrent)
+                order.append(_acc_id)
+                await asyncio.sleep(0.05)
+                active_concurrent -= 1
+                pane_ref = self.mgr._panes[_acc_id]
+                pane_ref.login_status = "logged_in"
+                pane_ref.login_error = ""
+                return "logged_in"
+
+            pane.start_auto_login = _fake_login  # type: ignore[method-assign]
+
+        res = await self.mgr.apply_cccd_batch(
+            entries=[
+                ("HV 1", "038095001234"),
+                ("HV 2", "037181002755"),
+                ("HV 3", "051303003776"),
+            ],
+            remove_empty_placeholders=False,
+            move_to_front=True,
+            auto_login=True,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["queued_login_ids"]), 3)
+        # Immediately after queuing, items are marked queued (until worker completes them)
+        for aid in res["queued_login_ids"]:
+            self.assertIn(self.mgr._panes[aid].login_status, ("queued", "logging_in", "logged_in"))
+
+        if self.mgr._batch_login_task is not None:
+            await asyncio.wait_for(self.mgr._batch_login_task, timeout=10.0)
+
+        self.assertEqual(max_concurrent, 1)
+        self.assertEqual(len(order), 3)
+        for aid in res["queued_login_ids"]:
+            self.assertEqual(self.mgr._panes[aid].login_status, "logged_in")
+
 
 if __name__ == "__main__":
     unittest.main()
