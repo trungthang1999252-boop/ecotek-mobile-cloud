@@ -530,11 +530,13 @@ def create_app(
         else:
             enabled_arg = body["enabled"] if "enabled" in body else None
             next_arg = body["auto_next_lesson"] if "auto_next_lesson" in body else None
-            if enabled_arg is None and next_arg is None:
+            course_arg = body["auto_next_course"] if "auto_next_course" in body else None
+            if enabled_arg is None and next_arg is None and course_arg is None:
                 enabled_arg = True
             rot = mgr.set_auto_rotate(
                 enabled=bool(enabled_arg) if enabled_arg is not None else None,
                 auto_next_lesson=bool(next_arg) if next_arg is not None else None,
+                auto_next_course=bool(course_arg) if course_arg is not None else None,
             )
         payload: dict[str, Any] = {"ok": True, "auto_rotate": rot}
         if step_res:

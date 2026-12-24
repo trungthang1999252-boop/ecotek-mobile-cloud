@@ -1434,6 +1434,7 @@ class CloudSessionManager:
 
         self.auto_rotate_enabled: bool = True
         self.auto_rotate_next_lesson: bool = True
+        self.auto_rotate_next_course: bool = True
         self.auto_rotate_finish_grace_sec: float = 8.0
         self._rotation_active: bool = False
         self._rotation_action: str = ""
@@ -1450,6 +1451,10 @@ class CloudSessionManager:
         self._rotation_round: int = 0
         self._rotation_round_progressed: bool = False
         self._rotation_finished_all: bool = False
+        self._rotation_current_course_url: str = ""
+        self._rotation_current_course_title: str = ""
+        self._rotation_visited_course_paths: list[str] = []
+        self._rotation_course_index: int = 0
 
         self.remote_sync = RemoteStateSync.from_env(
             self.data_dir, secret=sync_secret or self.store.mobile_token
@@ -1873,8 +1878,13 @@ class CloudSessionManager:
         return {
             "enabled": bool(self.auto_rotate_enabled),
             "auto_next_lesson": bool(self.auto_rotate_next_lesson),
+            "auto_next_course": bool(self.auto_rotate_next_course),
             "active": bool(self._rotation_active),
             "round": int(self._rotation_round),
+            "course_index": int(self._rotation_course_index),
+            "current_course_url": str(self._rotation_current_course_url),
+            "current_course_title": str(self._rotation_current_course_title),
+            "visited_courses_count": len(self._rotation_visited_course_paths),
             "finished_all": bool(self._rotation_finished_all),
             "action": str(self._rotation_action),
             "target_url": str(self._rotation_target_url),
@@ -1893,15 +1903,22 @@ class CloudSessionManager:
         self,
         enabled: Optional[bool] = None,
         auto_next_lesson: Optional[bool] = None,
+        auto_next_course: Optional[bool] = None,
     ) -> dict[str, Any]:
         if enabled is not None:
             self.auto_rotate_enabled = bool(enabled)
         if auto_next_lesson is not None:
             self.auto_rotate_next_lesson = bool(auto_next_lesson)
+        if auto_next_course is not None:
+            self.auto_rotate_next_course = bool(auto_next_course)
         if not self.auto_rotate_enabled:
             self._rotation_active = False
             self._rotation_queue.clear()
             self._rotation_participants.clear()
+            self._rotation_visited_course_paths.clear()
+            self._rotation_course_index = 0
+            self._rotation_current_course_url = ""
+            self._rotation_current_course_title = ""
             self._rotation_finished_all = False
         return self.get_rotation_state()
 
@@ -1909,6 +1926,10 @@ class CloudSessionManager:
         self._rotation_active = False
         self._rotation_queue.clear()
         self._rotation_participants.clear()
+        self._rotation_visited_course_paths.clear()
+        self._rotation_course_index = 0
+        self._rotation_current_course_url = ""
+        self._rotation_current_course_title = ""
         self._rotation_finished_all = False
         return self.get_rotation_state()
 
@@ -1943,16 +1964,136 @@ class CloudSessionManager:
 
         if not self._rotation_target_url:
             self._rotation_action = "resume"
+        all_p = open_panes + saved_panes
         self._rotation_active = True
-        self._rotation_participants = [p.account_id for p in (open_panes + saved_panes)]
+        self._rotation_participants = [p.account_id for p in all_p]
         self._rotation_queue = [p.account_id for p in saved_panes]
         self._rotation_completed_ids = set()
-        self._rotation_total = len(open_panes) + len(saved_panes)
+        self._rotation_total = len(all_p)
         self._rotation_round = 1
         self._rotation_round_progressed = True
         self._rotation_finished_all = False
+        cur_c_url = ""
+        cur_c_title = ""
+        for p in all_p:
+            if p.course_list.current_course_url and is_course_channel_url(
+                p.course_list.current_course_url
+            ):
+                cur_c_url = p.course_list.current_course_url
+                cur_c_title = p.course_list.current_course_title
+                break
+        if cur_c_url:
+            self._rotation_current_course_url = cur_c_url
+            self._rotation_current_course_title = cur_c_title
+            cp = canonical_course_path(cur_c_url)
+            self._rotation_visited_course_paths = [cp] if cp else []
+            self._rotation_course_index = 1
         await self.run_auto_rotation_step()
         return self.get_rotation_state()
+
+    def _pick_next_course_for_rotation(
+        self, participant_ids: list[str]
+    ) -> Optional[dict[str, Any]]:
+        ordered_panes: list[CloudBrowserPane] = []
+        seen_p: set[str] = set()
+        for aid in participant_ids:
+            p = self._panes.get(aid)
+            if p is not None and aid not in seen_p:
+                ordered_panes.append(p)
+                seen_p.add(aid)
+        for aid, p in self._panes.items():
+            if p is not None and aid not in seen_p:
+                ordered_panes.append(p)
+                seen_p.add(aid)
+
+        catalog: list[dict[str, Any]] = []
+        by_path: dict[str, dict[str, Any]] = {}
+        for p in ordered_panes:
+            for c in p.course_list.courses:
+                if not is_course_channel_url(c.url):
+                    continue
+                cp = canonical_course_path(c.url)
+                if not cp:
+                    continue
+                ex = by_path.get(cp)
+                if ex is None:
+                    entry = {
+                        "path": cp,
+                        "url": c.url,
+                        "title": c.title,
+                        "completed": bool(c.completed),
+                        "lessons": [ls.to_dict() for ls in c.lessons],
+                        "first_lesson_url": c.first_lesson_url,
+                    }
+                    by_path[cp] = entry
+                    catalog.append(entry)
+                else:
+                    if not ex["lessons"] and c.lessons:
+                        ex["lessons"] = [ls.to_dict() for ls in c.lessons]
+                        ex["first_lesson_url"] = c.first_lesson_url
+                    if c.completed:
+                        ex["completed"] = True
+
+        if not catalog:
+            return None
+
+        visited = set(self._rotation_visited_course_paths)
+        cur_p = canonical_course_path(self._rotation_current_course_url)
+        start_idx = 0
+        if cur_p:
+            for idx, item in enumerate(catalog):
+                if item["path"] == cur_p:
+                    start_idx = idx + 1
+                    break
+
+        reordered = catalog[start_idx:] + catalog[:start_idx]
+        for item in reordered:
+            if item["path"] in visited or item["completed"]:
+                continue
+            return {
+                "url": item["url"],
+                "title": item["title"],
+                "lessons": item["lessons"],
+                "first_lesson_url": item["first_lesson_url"],
+            }
+        return None
+
+    async def _try_advance_next_course_unlocked(
+        self, now: float
+    ) -> tuple[bool, int]:
+        if not self.auto_rotate_next_course:
+            return (False, 0)
+        next_participants = [
+            aid
+            for aid in self._rotation_participants
+            if aid in self._panes and self._is_course_eligible_pane(self._panes[aid])
+        ]
+        if not next_participants:
+            return (False, 0)
+        nxt = self._pick_next_course_for_rotation(next_participants)
+        if nxt is None:
+            return (False, 0)
+
+        cp = canonical_course_path(nxt["url"])
+        if cp and cp not in self._rotation_visited_course_paths:
+            self._rotation_visited_course_paths.append(cp)
+        self._rotation_course_index = max(1, self._rotation_course_index + 1)
+        self._rotation_current_course_url = nxt["url"]
+        self._rotation_current_course_title = nxt["title"]
+        self._rotation_action = "select_course"
+        self._rotation_target_url = nxt["url"]
+        self._rotation_target_title = nxt["title"]
+        self._rotation_enter_first_lesson = True
+        self._rotation_shared_lessons = list(nxt["lessons"])
+        self._rotation_shared_first_url = nxt["first_lesson_url"]
+        self._rotation_queue = list(next_participants)
+        self._rotation_completed_ids = set()
+        self._rotation_total = len(next_participants)
+        self._rotation_round = 1
+        self._rotation_round_progressed = False
+
+        opened = await self._fill_rotation_slots_unlocked(now)
+        return (True, opened)
 
     async def _fill_rotation_slots_unlocked(self, now: float) -> int:
         rotated_in = 0
@@ -2006,6 +2147,17 @@ class CloudSessionManager:
                     ok = False
                 if ok:
                     self._rotation_round_progressed = True
+                    if (
+                        self._rotation_enter_first_lesson
+                        and not self._rotation_shared_first_url
+                        and is_course_channel_url(target)
+                    ):
+                        m_after = pane.course_list.find_matching_course(target, eff_title)
+                        if m_after is not None and m_after.first_lesson_url:
+                            self._rotation_shared_first_url = m_after.first_lesson_url
+                            self._rotation_shared_lessons = [
+                                ls.to_dict() for ls in m_after.lessons
+                            ]
             elif self._rotation_action == "switch_lesson":
                 prev_url = pane.last_url or pane.current_url
                 try:
@@ -2046,6 +2198,17 @@ class CloudSessionManager:
                     ok = False
                 if ok:
                     self._rotation_round_progressed = True
+                    if (
+                        self._rotation_enter_first_lesson
+                        and not self._rotation_shared_first_url
+                        and is_course_channel_url(target)
+                    ):
+                        m_after = pane.course_list.find_matching_course(target, eff_title)
+                        if m_after is not None and m_after.first_lesson_url:
+                            self._rotation_shared_first_url = m_after.first_lesson_url
+                            self._rotation_shared_lessons = [
+                                ls.to_dict() for ls in m_after.lessons
+                            ]
 
             cur_low = (pane.current_url or "").strip().lower()
             if not ok or "/web/login" in cur_low:
@@ -2076,7 +2239,9 @@ class CloudSessionManager:
                 "rotated_in": 0,
                 "active": False,
                 "round": self._rotation_round,
+                "course_index": self._rotation_course_index,
                 "advanced_round": False,
+                "advanced_course": False,
             }
         if self._course_lock.locked() or self._login_lock.locked():
             return {
@@ -2084,7 +2249,9 @@ class CloudSessionManager:
                 "rotated_in": 0,
                 "active": self._rotation_active,
                 "round": self._rotation_round,
+                "course_index": self._rotation_course_index,
                 "advanced_round": False,
+                "advanced_course": False,
             }
 
         async with self._rotation_lock:
@@ -2093,6 +2260,7 @@ class CloudSessionManager:
             rotated_out = 0
             rotated_in = 0
             advanced_round = False
+            advanced_course = False
 
             # Phase A: Deep-sleep tabs that finished their lesson + grace period.
             for pane in list(self._panes.values()):
@@ -2119,7 +2287,7 @@ class CloudSessionManager:
             # Phase B: Fill open tab slots up to max_open_tabs from rotation queue.
             rotated_in += await self._fill_rotation_slots_unlocked(now)
 
-            # Phase C: Advance to next lesson round if current round finished, else stop cleanly.
+            # Phase C: Advance to next lesson round, or next course, or stop cleanly.
             if (
                 self._rotation_active
                 and not self._rotation_queue
@@ -2148,20 +2316,18 @@ class CloudSessionManager:
                         self._rotation_round_progressed = False
                         advanced_round = True
                         rotated_in += await self._fill_rotation_slots_unlocked(now)
-                        if not self._rotation_queue and self.open_tab_count() == 0:
-                            self._rotation_active = False
-                            self._rotation_finished_all = True
-                            if self.low_mem:
-                                await self.close_idle_browser()
-                    else:
-                        self._rotation_active = False
-                        if self.low_mem:
-                            await self.close_idle_browser()
-                else:
+
+                if not self._rotation_queue and self.open_tab_count() == 0:
+                    adv_c, opened_c = await self._try_advance_next_course_unlocked(now)
+                    if adv_c and opened_c > 0:
+                        advanced_course = True
+                        rotated_in += opened_c
+
+                if not self._rotation_queue and self.open_tab_count() == 0:
                     self._rotation_active = False
                     self._rotation_finished_all = bool(
                         self.auto_rotate_next_lesson
-                        and not self._rotation_round_progressed
+                        or self.auto_rotate_next_course
                     )
                     if self.low_mem:
                         await self.close_idle_browser()
@@ -2171,7 +2337,9 @@ class CloudSessionManager:
                 "rotated_in": rotated_in,
                 "active": self._rotation_active,
                 "round": self._rotation_round,
+                "course_index": self._rotation_course_index,
                 "advanced_round": advanced_round,
+                "advanced_course": advanced_course,
             }
 
     def build_state(self) -> dict[str, Any]:
@@ -2487,7 +2655,7 @@ class CloudSessionManager:
                     results, norm, open_count=len(run_panes)
                 )
                 if self.auto_rotate_enabled and summary.get("clicked") and (
-                    waiting_panes or self.auto_rotate_next_lesson
+                    waiting_panes or self.auto_rotate_next_lesson or self.auto_rotate_next_course
                 ):
                     self._rotation_active = True
                     self._rotation_action = "switch_lesson"
@@ -2501,10 +2669,30 @@ class CloudSessionManager:
                     self._rotation_round = 1
                     self._rotation_round_progressed = True
                     self._rotation_finished_all = False
+                    cur_c_url = ""
+                    cur_c_title = ""
+                    for p in run_panes:
+                        if p.course_list.current_course_url and is_course_channel_url(
+                            p.course_list.current_course_url
+                        ):
+                            cur_c_url = p.course_list.current_course_url
+                            cur_c_title = p.course_list.current_course_title
+                            break
+                    if cur_c_url:
+                        self._rotation_current_course_url = cur_c_url
+                        self._rotation_current_course_title = cur_c_title
+                        cp = canonical_course_path(cur_c_url)
+                        if cp and cp not in self._rotation_visited_course_paths:
+                            self._rotation_visited_course_paths.append(cp)
+                        self._rotation_course_index = max(1, self._rotation_course_index)
                 elif not self.auto_rotate_enabled:
                     self._rotation_active = False
                     self._rotation_queue = []
                     self._rotation_participants = []
+                    self._rotation_visited_course_paths = []
+                    self._rotation_course_index = 0
+                    self._rotation_current_course_url = ""
+                    self._rotation_current_course_title = ""
                     self._rotation_completed_ids = set()
                     self._rotation_total = 0
                     self._rotation_round = 0
@@ -2819,7 +3007,7 @@ class CloudSessionManager:
                                 background_slept_count += 1
 
                 if not is_index and self.auto_rotate_enabled and (
-                    waiting_panes or self.auto_rotate_next_lesson
+                    waiting_panes or self.auto_rotate_next_lesson or self.auto_rotate_next_course
                 ):
                     self._rotation_active = True
                     self._rotation_action = "select_course"
@@ -2835,10 +3023,29 @@ class CloudSessionManager:
                     self._rotation_round = 1
                     self._rotation_round_progressed = True
                     self._rotation_finished_all = False
+                    cur_c_url = clean if is_course_channel_url(clean) else ""
+                    cur_c_title = title
+                    if not cur_c_url:
+                        for p in run_panes:
+                            if p.course_list.current_course_url and is_course_channel_url(
+                                p.course_list.current_course_url
+                            ):
+                                cur_c_url = p.course_list.current_course_url
+                                cur_c_title = p.course_list.current_course_title or cur_c_title
+                                break
+                    self._rotation_current_course_url = cur_c_url
+                    self._rotation_current_course_title = cur_c_title
+                    cp = canonical_course_path(cur_c_url)
+                    self._rotation_visited_course_paths = [cp] if cp else []
+                    self._rotation_course_index = 1 if cp else 0
                 elif is_index or not self.auto_rotate_enabled:
                     self._rotation_active = False
                     self._rotation_queue = []
                     self._rotation_participants = []
+                    self._rotation_visited_course_paths = []
+                    self._rotation_course_index = 0
+                    self._rotation_current_course_url = ""
+                    self._rotation_current_course_title = ""
                     self._rotation_completed_ids = set()
                     self._rotation_total = 0
                     self._rotation_round = 0

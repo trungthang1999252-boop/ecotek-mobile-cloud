@@ -686,7 +686,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           <button id="btnStartRotateNow" type="button" style="flex:1;height:34px;font-size:12.5px;">▶ Xoay vòng ngay</button>
         </div>
         <div class="row">
-          <button id="btnAutoNextRound" type="button" style="flex:1;height:34px;font-size:12.5px;">⏭ Tự qua bài tiếp: BẬT</button>
+          <button id="btnAutoNextRound" type="button" style="flex:1;height:34px;font-size:12px;">⏭ Tự qua bài: BẬT</button>
+          <button id="btnAutoNextCourse" type="button" style="flex:1;height:34px;font-size:12px;">📚 Tự qua môn: BẬT</button>
         </div>
         <div id="rotationStatusLine" style="display:none;font-size:11.5px;color:#7DD3FC;line-height:1.4;"></div>
         <div class="row">
@@ -1983,6 +1984,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         const elAutoRotate = document.getElementById("btnAutoRotate");
         const elStartRotateNow = document.getElementById("btnStartRotateNow");
         const elAutoNextRound = document.getElementById("btnAutoNextRound");
+        const elAutoNextCourse = document.getElementById("btnAutoNextCourse");
         const elRotLine = document.getElementById("rotationStatusLine");
         const rot = state.auto_rotate || {};
         if (elAutoRotate) {
@@ -1993,7 +1995,12 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         if (elAutoNextRound) {
           const nOn = rot.auto_next_lesson !== false;
           elAutoNextRound.classList.toggle("active", nOn);
-          elAutoNextRound.textContent = nOn ? "⏭ Tự qua bài tiếp: BẬT" : "⏭ Tự qua bài tiếp: TẮT";
+          elAutoNextRound.textContent = nOn ? "⏭ Tự qua bài: BẬT" : "⏭ Tự qua bài: TẮT";
+        }
+        if (elAutoNextCourse) {
+          const cOn = rot.auto_next_course !== false;
+          elAutoNextCourse.classList.toggle("active", cOn);
+          elAutoNextCourse.textContent = cOn ? "📚 Tự qua môn: BẬT" : "📚 Tự qua môn: TẮT";
         }
         if (elStartRotateNow) {
           const rActive = !!rot.active;
@@ -2006,15 +2013,19 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           const rCnt = Number(rot.running_count || 0);
           const tCnt = Number(rot.total_count || 0);
           const rnd = Number(rot.round || 1);
+          const cIdx = Number(rot.course_index || 0);
+          const cTitle = String(rot.current_course_title || "").trim();
+          const courseLabel = cIdx > 0
+            ? (`Môn #${cIdx}` + (cTitle ? ` (${cTitle})` : "") + " • ")
+            : "";
           if (rot.active) {
             elRotLine.style.display = "block";
             elRotLine.style.color = "#7DD3FC";
-            const nextNote = rot.auto_next_lesson !== false ? " • Tự qua bài tiếp" : "";
-            elRotLine.textContent = `🔄 Vòng bài #${rnd}: chạy ${rCnt} • chờ ${qCnt} • xong ${cCnt}${tCnt > 0 ? "/" + tCnt : ""}${nextNote}`;
+            elRotLine.textContent = `🔄 ${courseLabel}Bài #${rnd}: chạy ${rCnt} • chờ ${qCnt} • xong ${cCnt}${tCnt > 0 ? "/" + tCnt : ""}`;
           } else if (rot.finished_all) {
             elRotLine.style.display = "block";
             elRotLine.style.color = "#4ADE80";
-            elRotLine.textContent = `🏁 Đã học xong tất cả các bài (${rnd} vòng) • Tất cả tab đã ngủ sâu`;
+            elRotLine.textContent = `🏁 Đã học xong tất cả các môn & bài • Tất cả tab đã ngủ sâu`;
           } else if (cCnt > 0 && tCnt > 0 && qCnt === 0 && rCnt === 0) {
             elRotLine.style.display = "block";
             elRotLine.style.color = "#4ADE80";
@@ -2959,6 +2970,16 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           await apiPost("/api/auto_rotate", { auto_next_lesson: nextVal });
           await loadState();
           showToast(nextVal ? "⏭ Đã bật: Xong tất cả tab tự qua bài tiếp" : "Đã tắt tự qua bài tiếp theo");
+        };
+      }
+      const elBtnAutoNextCourse = document.getElementById("btnAutoNextCourse");
+      if (elBtnAutoNextCourse) {
+        elBtnAutoNextCourse.onclick = async () => {
+          const curC = !state.auto_rotate || state.auto_rotate.auto_next_course !== false;
+          const nextVal = !curC;
+          await apiPost("/api/auto_rotate", { auto_next_course: nextVal });
+          await loadState();
+          showToast(nextVal ? "📚 Đã bật: Xong môn tự qua môn tiếp theo" : "Đã tắt tự qua môn tiếp theo");
         };
       }
       const elBtnStartRotateNow = document.getElementById("btnStartRotateNow");
