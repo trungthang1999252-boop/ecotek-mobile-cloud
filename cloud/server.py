@@ -512,6 +512,29 @@ def create_app(
             cookie_tok=cookie_tok,
         )
 
+    @app.post("/api/auto_rotate")
+    async def api_auto_rotate(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        action = str(body.get("action") or "").strip().lower()
+        step_res: dict[str, Any] = {}
+        if action == "start":
+            rot = await mgr.start_auto_rotation_now()
+        elif action == "stop":
+            rot = mgr.stop_auto_rotation()
+        elif action == "step":
+            step_res = await mgr.run_auto_rotation_step()
+            rot = mgr.get_rotation_state()
+        else:
+            enabled = bool(body.get("enabled", True))
+            rot = mgr.set_auto_rotate(enabled)
+        payload: dict[str, Any] = {"ok": True, "auto_rotate": rot}
+        if step_res:
+            payload["step"] = step_res
+        return _json(payload, cookie_tok=cookie_tok)
+
     @app.post("/api/lesson_switch")
     async def api_lesson_switch(request: Request) -> JSONResponse:
         ok, cookie_tok = _check_auth(request)
@@ -544,6 +567,7 @@ def create_app(
             max_open_tabs = int(
                 raw_res.get("max_open_tabs", getattr(mgr, "max_open_tabs", 0))
             )
+            auto_rotate_active = bool(raw_res.get("auto_rotate_active", False))
             switched_count = int(raw_res.get("switched_count", 1 if clicked else 0))
             skipped_count = int(
                 raw_res.get("skipped_count", max(0, open_count - switched_count))
@@ -560,6 +584,7 @@ def create_app(
             deep_slept_count = 0
             waiting_slot_count = 0
             max_open_tabs = int(getattr(mgr, "max_open_tabs", 0))
+            auto_rotate_active = False
             switched_count = 1 if clicked else 0
             skipped_count = 0 if clicked else 1
         status_code = 404 if reason == "account_not_found" else 200
@@ -578,6 +603,7 @@ def create_app(
                 "deep_slept_count": deep_slept_count,
                 "waiting_slot_count": waiting_slot_count,
                 "max_open_tabs": max_open_tabs,
+                "auto_rotate_active": auto_rotate_active,
                 "skipped_count": skipped_count,
             },
             status_code=status_code,

@@ -1427,9 +1427,24 @@ class CloudSessionManager:
         self._capacity_lock = asyncio.Lock()
         self._login_lock = asyncio.Lock()
         self._course_lock = asyncio.Lock()
+        self._rotation_lock = asyncio.Lock()
         self._bg_task: Optional[asyncio.Task] = None
         self._batch_login_task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
+
+        self.auto_rotate_enabled: bool = True
+        self.auto_rotate_finish_grace_sec: float = 8.0
+        self._rotation_active: bool = False
+        self._rotation_action: str = ""
+        self._rotation_target_url: str = ""
+        self._rotation_target_title: str = ""
+        self._rotation_enter_first_lesson: bool = True
+        self._rotation_shared_lessons: list[dict] = []
+        self._rotation_shared_first_url: str = ""
+        self._rotation_direction: str = "next"
+        self._rotation_queue: list[str] = []
+        self._rotation_completed_ids: set[str] = set()
+        self._rotation_total: int = 0
 
         self.remote_sync = RemoteStateSync.from_env(
             self.data_dir, secret=sync_secret or self.store.mobile_token
@@ -1765,6 +1780,9 @@ class CloudSessionManager:
                     if pane.initialized and pane.page is not None and not pane.page.is_closed():
                         await pane._refresh_meta_and_timer()
 
+                if not self._stop_event.is_set():
+                    await self.run_auto_rotation_step()
+
                 if self.low_mem and tick % 2 == 0:
                     await self.reclaim_ram_if_critical()
 
@@ -1835,10 +1853,236 @@ class CloudSessionManager:
 
         return sort_accounts_by_countdown(self.store.accounts, _lookup)
 
+    def _prune_rotation_ids(self) -> None:
+        valid_ids = set(self._panes.keys())
+        self._rotation_queue = [aid for aid in self._rotation_queue if aid in valid_ids]
+        self._rotation_completed_ids = {
+            aid for aid in self._rotation_completed_ids if aid in valid_ids
+        }
+
+    def get_rotation_state(self) -> dict[str, Any]:
+        self._prune_rotation_ids()
+        return {
+            "enabled": bool(self.auto_rotate_enabled),
+            "active": bool(self._rotation_active),
+            "action": str(self._rotation_action),
+            "target_url": str(self._rotation_target_url),
+            "target_title": str(self._rotation_target_title),
+            "queue_ids": list(self._rotation_queue),
+            "queued_count": len(self._rotation_queue),
+            "completed_ids": sorted(self._rotation_completed_ids),
+            "completed_count": len(self._rotation_completed_ids),
+            "running_count": self.open_tab_count(),
+            "total_count": int(self._rotation_total),
+            "max_open_tabs": int(self.max_open_tabs),
+        }
+
+    def set_auto_rotate(self, enabled: bool) -> dict[str, Any]:
+        self.auto_rotate_enabled = bool(enabled)
+        if not self.auto_rotate_enabled:
+            self._rotation_active = False
+            self._rotation_queue.clear()
+        return self.get_rotation_state()
+
+    def stop_auto_rotation(self) -> dict[str, Any]:
+        self._rotation_active = False
+        self._rotation_queue.clear()
+        return self.get_rotation_state()
+
+    async def start_auto_rotation_now(self) -> dict[str, Any]:
+        self.auto_rotate_enabled = True
+        self._prune_rotation_ids()
+        open_panes: list[CloudBrowserPane] = []
+        saved_panes: list[CloudBrowserPane] = []
+        seen_ids: set[str] = set()
+        for acc in self.store.accounts:
+            p = self._panes.get(acc.id)
+            if p is None:
+                continue
+            seen_ids.add(acc.id)
+            if p.initialized:
+                open_panes.append(p)
+            elif self._is_course_eligible_pane(p):
+                saved_panes.append(p)
+        for aid, p in self._panes.items():
+            if aid in seen_ids or p is None:
+                continue
+            if p.initialized:
+                open_panes.append(p)
+            elif self._is_course_eligible_pane(p):
+                saved_panes.append(p)
+
+        if not open_panes and not saved_panes:
+            self._rotation_active = False
+            self._rotation_queue.clear()
+            return self.get_rotation_state()
+
+        if not self._rotation_target_url:
+            self._rotation_action = "resume"
+        self._rotation_active = True
+        self._rotation_queue = [p.account_id for p in saved_panes]
+        self._rotation_completed_ids = set()
+        self._rotation_total = len(open_panes) + len(saved_panes)
+        await self.run_auto_rotation_step()
+        return self.get_rotation_state()
+
+    async def run_auto_rotation_step(
+        self, now_mono: Optional[float] = None
+    ) -> dict[str, Any]:
+        if not self.auto_rotate_enabled or (
+            not self._rotation_active and not self._rotation_queue
+        ):
+            return {"rotated_out": 0, "rotated_in": 0, "active": False}
+        if self._course_lock.locked() or self._login_lock.locked():
+            return {"rotated_out": 0, "rotated_in": 0, "active": self._rotation_active}
+
+        async with self._rotation_lock:
+            self._prune_rotation_ids()
+            now = time.monotonic() if now_mono is None else float(now_mono)
+            rotated_out = 0
+            rotated_in = 0
+
+            # Phase A: Deep-sleep tabs that finished their lesson + grace period.
+            for pane in list(self._panes.values()):
+                if not pane.initialized:
+                    continue
+                t = pane.lesson_timer
+                if (
+                    t.has_lesson
+                    and not t.paused
+                    and t.is_finished(now_mono=now)
+                    and (now - t.finished_timestamp(now_mono=now))
+                    >= self.auto_rotate_finish_grace_sec
+                ):
+                    ok_s, mode_s = await pane.sleep_tab(
+                        mode="deep", close_browser_if_idle=False
+                    )
+                    if ok_s and mode_s == "deep":
+                        self._rotation_completed_ids.add(pane.account_id)
+                        self._rotation_queue = [
+                            aid for aid in self._rotation_queue if aid != pane.account_id
+                        ]
+                        rotated_out += 1
+
+            # Phase B: Fill open tab slots up to max_open_tabs from rotation queue.
+            while self._rotation_queue and self.open_tab_count() < self.max_open_tabs:
+                next_id = self._rotation_queue.pop(0)
+                pane = self._panes.get(next_id)
+                if (
+                    pane is None
+                    or pane.initialized
+                    or not self._is_course_eligible_pane(pane)
+                ):
+                    continue
+
+                ok = False
+                if self._rotation_action == "select_course" and self._rotation_target_url:
+                    match = pane.course_list.find_matching_course(
+                        self._rotation_target_url, self._rotation_target_title
+                    )
+                    target = (
+                        match.url if match is not None else self._rotation_target_url
+                    )
+                    eff_title = (
+                        match.title
+                        if match is not None
+                        else self._rotation_target_title
+                    )
+                    if (
+                        self._rotation_enter_first_lesson
+                        and self._rotation_shared_lessons
+                        and (
+                            match is None
+                            or canonical_course_path(match.url)
+                            == canonical_course_path(self._rotation_target_url)
+                        )
+                    ):
+                        pane.course_list.update_course_lessons(
+                            target,
+                            self._rotation_shared_lessons,
+                            course_title=eff_title,
+                            first_lesson_url=self._rotation_shared_first_url,
+                        )
+                    try:
+                        ok = bool(
+                            await pane.select_course(
+                                target,
+                                title=eff_title,
+                                enter_first_lesson=self._rotation_enter_first_lesson,
+                            )
+                        )
+                    except Exception:
+                        ok = False
+                elif self._rotation_action == "switch_lesson":
+                    prev_url = pane.last_url or pane.current_url
+                    try:
+                        ok_init, _ = await pane.ensure_initialized(
+                            initial_url=pane.last_url or None
+                        )
+                    except Exception:
+                        ok_init = False
+                    if ok_init:
+                        ok = True
+                        try:
+                            res_sw = await pane.switch_lesson(
+                                self._rotation_direction or "next"
+                            )
+                        except Exception:
+                            res_sw = {"clicked": False}
+                        if res_sw.get("clicked"):
+                            try:
+                                await pane._wait_after_lesson_switch(prev_url)
+                            except Exception:
+                                pass
+                else:
+                    try:
+                        ok, _ = await pane.ensure_initialized(
+                            initial_url=pane.last_url or None
+                        )
+                    except Exception:
+                        ok = False
+
+                cur_low = (pane.current_url or "").strip().lower()
+                if not ok or "/web/login" in cur_low:
+                    if pane.initialized:
+                        await pane.sleep_tab(
+                            mode="deep", close_browser_if_idle=False
+                        )
+                    continue
+
+                active_pane = self._panes.get(self.store.active_account_id)
+                if active_pane is None or not active_pane.initialized:
+                    self.store.set_active_account(pane.account_id, save=False)
+                elif pane.account_id != self.store.active_account_id:
+                    await pane.sleep_tab(
+                        mode="background", close_browser_if_idle=False
+                    )
+                rotated_in += 1
+
+            # Phase C: Finish rotation when queue is empty and all tabs are closed.
+            if (
+                self._rotation_active
+                and not self._rotation_queue
+                and self.open_tab_count() == 0
+            ):
+                self._rotation_active = False
+                if self.low_mem:
+                    await self.close_idle_browser()
+
+            return {
+                "rotated_out": rotated_out,
+                "rotated_in": rotated_in,
+                "active": self._rotation_active,
+            }
+
     def build_state(self) -> dict[str, Any]:
         self._sync_panes_from_store()
+        self._prune_rotation_ids()
         ram_used, ram_limit = detect_memory_limits()
         ordered = self._ordered_accounts()
+        queue_pos_map = {
+            aid: i + 1 for i, aid in enumerate(self._rotation_queue)
+        }
         accounts_out: list[dict[str, Any]] = []
         for idx, acc in enumerate(ordered, start=1):
             pane = self._panes.get(acc.id)
@@ -1868,6 +2112,15 @@ class CloudSessionManager:
                 else ("deep" if (not is_init and has_saved_session) else "none")
             )
             is_logged = bool(pane is not None and pane.is_logged_in_session())
+            q_pos = queue_pos_map.get(acc.id, 0)
+            if q_pos > 0:
+                rot_state = "queued"
+            elif acc.id in self._rotation_completed_ids and not is_init:
+                rot_state = "completed"
+            elif self._rotation_active and is_init:
+                rot_state = "running"
+            else:
+                rot_state = ""
 
             accounts_out.append(
                 {
@@ -1902,6 +2155,8 @@ class CloudSessionManager:
                     "timer_finished": is_finished,
                     "progress_pct": progress_pct,
                     "timer_note": timer_note,
+                    "rotation_state": rot_state,
+                    "queue_pos": q_pos,
                     **(
                         pane.lesson_nav.to_dict()
                         if is_init and pane is not None
@@ -1921,6 +2176,7 @@ class CloudSessionManager:
             "layout_mode": self.store.layout_mode,
             "reminder_minutes": self.store.reminder_minutes,
             "auto_sort_by_timer": self.store.auto_sort_by_timer,
+            "auto_rotate": self.get_rotation_state(),
             "server_info": {
                 "mode": "cloud",
                 "low_mem": self.low_mem,
@@ -2131,11 +2387,27 @@ class CloudSessionManager:
                 summary = summarize_batch_lesson_switch(
                     results, norm, open_count=len(run_panes)
                 )
+                if waiting_panes and self.auto_rotate_enabled and summary.get("clicked"):
+                    self._rotation_active = True
+                    self._rotation_action = "switch_lesson"
+                    self._rotation_direction = norm
+                    self._rotation_target_url = ""
+                    self._rotation_target_title = ""
+                    self._rotation_queue = [p.account_id for p in waiting_panes]
+                    self._rotation_completed_ids = set()
+                    self._rotation_total = len(ordered_panes)
+                elif not waiting_panes:
+                    self._rotation_active = False
+                    self._rotation_queue = []
+                    self._rotation_completed_ids = set()
+                    self._rotation_total = 0
+
                 summary["total_count"] = len(ordered_panes)
                 summary["background_slept_count"] = background_slept_count
                 summary["deep_slept_count"] = 0
                 summary["waiting_slot_count"] = len(waiting_panes)
                 summary["max_open_tabs"] = self.max_open_tabs
+                summary["auto_rotate_active"] = self._rotation_active
                 return summary
 
         pane = self._panes.get(target_id)
@@ -2438,6 +2710,23 @@ class CloudSessionManager:
                             if ok_bg and mode_bg == "background":
                                 background_slept_count += 1
 
+                if not is_index and waiting_panes and self.auto_rotate_enabled:
+                    self._rotation_active = True
+                    self._rotation_action = "select_course"
+                    self._rotation_target_url = clean
+                    self._rotation_target_title = title
+                    self._rotation_enter_first_lesson = bool(enter_first_lesson)
+                    self._rotation_shared_lessons = list(shared_lessons)
+                    self._rotation_shared_first_url = shared_first_url
+                    self._rotation_queue = [p.account_id for p in waiting_panes]
+                    self._rotation_completed_ids = set()
+                    self._rotation_total = len(ordered_panes)
+                elif not waiting_panes:
+                    self._rotation_active = False
+                    self._rotation_queue = []
+                    self._rotation_completed_ids = set()
+                    self._rotation_total = 0
+
                 return {
                     "ok": True,
                     "applied_count": applied_count,
@@ -2448,6 +2737,7 @@ class CloudSessionManager:
                     "deep_slept_count": 0,
                     "waiting_slot_count": len(waiting_panes),
                     "max_open_tabs": self.max_open_tabs,
+                    "auto_rotate_active": self._rotation_active,
                     "entered_lesson_count": entered_lesson_count,
                     "entered_lesson_title": entered_lesson_title,
                     "enter_first_lesson": bool(enter_first_lesson),
@@ -2616,6 +2906,8 @@ class CloudSessionManager:
             except OSError:
                 pass
         ok = self.store.delete_account(acc_id)
+        self._rotation_queue = [aid for aid in self._rotation_queue if aid != acc_id]
+        self._rotation_completed_ids.discard(acc_id)
         self._sync_panes_from_store()
         if ok:
             self.mark_remote_sync_dirty()
@@ -2665,6 +2957,8 @@ class CloudSessionManager:
         if pane is None:
             return False
         ok = await pane.logout_tab()
+        self._rotation_queue = [aid for aid in self._rotation_queue if aid != acc_id]
+        self._rotation_completed_ids.discard(acc_id)
         if ok:
             self.mark_remote_sync_dirty()
         return ok

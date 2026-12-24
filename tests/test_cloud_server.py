@@ -2086,6 +2086,318 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    async def test_auto_rotation_full_cycle_select_course(self) -> None:
+        self.mgr.low_mem = True
+        self.mgr.max_open_tabs = 2
+        self.mgr.auto_rotate_enabled = True
+        self.mgr.auto_rotate_finish_grace_sec = 8.0
+
+        class _FakeBrowser:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def is_connected(self) -> bool:
+                return not self.closed
+
+            async def close(self) -> None:
+                self.closed = True
+
+        fake_browser = _FakeBrowser()
+        self.mgr._browser = fake_browser  # type: ignore[assignment]
+
+        course_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/phap-luat-gtdb-1"
+        lesson1_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-101"
+        panes = [self.mgr._panes[acc.id] for acc in self.mgr.store.accounts[:4]]
+        self.mgr.store.set_active_account(panes[0].account_id, save=False)
+
+        for idx, pane in enumerate(panes):
+            pane.state_file.parent.mkdir(parents=True, exist_ok=True)
+            pane.state_file.write_text(
+                json.dumps({"cookies": [{"name": "session_id", "value": f"ROT{idx}"}]}),
+                encoding="utf-8",
+            )
+            pane.login_status = "logged_in"
+            pane.course_list.update_from_payload(
+                {
+                    "status": "ready",
+                    "logged_in": True,
+                    "courses": [
+                        {
+                            "title": "Pháp luật GTĐB",
+                            "url": course_url,
+                            "lessons": [
+                                {"title": "Bài 1", "url": lesson1_url, "completed": False}
+                            ],
+                        }
+                    ],
+                }
+            )
+
+            async def _fake_nav(action: str, url: str = "", _p=pane, _idx=idx) -> bool:
+                if not _p.initialized:
+                    self._attach_fake_session(
+                        _p,
+                        url=url or lesson1_url,
+                        tag=f"R{_idx}",
+                        remaining_sec=120.0,
+                        logged_in=True,
+                    )
+                _p.current_url = url or lesson1_url
+                _p.last_url = _p.current_url
+                if _p.page is not None:
+                    _p.page._url = _p.current_url
+                _p.lesson_timer.update_from_probe(
+                    {
+                        "found": True,
+                        "source": "ect_countdown",
+                        "remaining_sec": 300,
+                        "total_sec": 300,
+                        "paused": False,
+                        "finished": False,
+                        "slide_key": "/slides/slide/bai-1-101",
+                    },
+                    now_mono=100.0,
+                )
+                return True
+
+            pane.navigate = _fake_nav  # type: ignore[method-assign]
+
+        # 1. Start batch select_course -> opens HV1 & HV2, queues HV3 & HV4
+        res = await self.mgr.select_course("all", course_url, "Pháp luật GTĐB", apply_all=True)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["auto_rotate_active"])
+        self.assertEqual(res["running_count"], 2)
+        self.assertEqual(res["waiting_slot_count"], 2)
+        self.assertTrue(panes[0].initialized)
+        self.assertFalse(panes[0].background_sleep)
+        self.assertTrue(panes[1].initialized)
+        self.assertTrue(panes[1].background_sleep)
+        self.assertFalse(panes[2].initialized)
+        self.assertFalse(panes[3].initialized)
+
+        st0 = self.mgr.build_state()
+        self.assertTrue(st0["auto_rotate"]["active"])
+        self.assertEqual(st0["auto_rotate"]["queued_count"], 2)
+        by_id0 = {a["id"]: a for a in st0["accounts"]}
+        self.assertEqual(by_id0[panes[2].account_id]["rotation_state"], "queued")
+        self.assertEqual(by_id0[panes[2].account_id]["queue_pos"], 1)
+        self.assertEqual(by_id0[panes[3].account_id]["rotation_state"], "queued")
+        self.assertEqual(by_id0[panes[3].account_id]["queue_pos"], 2)
+
+        # 2. HV1 finishes at t=200 -> grace period (<8s) prevents premature rotation
+        panes[0].lesson_timer.update_from_probe(
+            {
+                "found": True,
+                "source": "ect_countdown",
+                "remaining_sec": 0,
+                "total_sec": 120,
+                "paused": False,
+                "finished": True,
+                "slide_key": "/slides/slide/bai-1-101",
+            },
+            now_mono=200.0,
+        )
+        step_grace = await self.mgr.run_auto_rotation_step(now_mono=205.0)
+        self.assertEqual(step_grace["rotated_out"], 0)
+        self.assertEqual(step_grace["rotated_in"], 0)
+        self.assertTrue(panes[0].initialized)
+
+        # 3. Past grace period (t=209) -> HV1 deep-sleeps, HV3 opens & takes active slot
+        step1 = await self.mgr.run_auto_rotation_step(now_mono=209.0)
+        self.assertEqual(step1["rotated_out"], 1)
+        self.assertEqual(step1["rotated_in"], 1)
+        self.assertTrue(step1["active"])
+        self.assertFalse(panes[0].initialized)
+        self.assertTrue(panes[2].initialized)
+        self.assertFalse(panes[2].background_sleep)
+        self.assertEqual(self.mgr.store.active_account_id, panes[2].account_id)
+
+        # 4. HV2 finishes -> HV2 deep-sleeps, HV4 opens in background sleep
+        panes[1].lesson_timer.update_from_probe(
+            {
+                "found": True,
+                "source": "ect_countdown",
+                "remaining_sec": 0,
+                "total_sec": 120,
+                "paused": False,
+                "finished": True,
+                "slide_key": "/slides/slide/bai-1-101",
+            },
+            now_mono=220.0,
+        )
+        step2 = await self.mgr.run_auto_rotation_step(now_mono=229.0)
+        self.assertEqual(step2["rotated_out"], 1)
+        self.assertEqual(step2["rotated_in"], 1)
+        self.assertFalse(panes[1].initialized)
+        self.assertTrue(panes[3].initialized)
+        self.assertTrue(panes[3].background_sleep)
+
+        # 5. HV3 and HV4 finish -> both deep-sleep, rotation completes, idle browser closes
+        for p in (panes[2], panes[3]):
+            p.lesson_timer.update_from_probe(
+                {
+                    "found": True,
+                    "source": "ect_countdown",
+                    "remaining_sec": 0,
+                    "total_sec": 120,
+                    "paused": False,
+                    "finished": True,
+                    "slide_key": "/slides/slide/bai-1-101",
+                },
+                now_mono=300.0,
+            )
+        step3 = await self.mgr.run_auto_rotation_step(now_mono=309.0)
+        self.assertEqual(step3["rotated_out"], 2)
+        self.assertEqual(step3["rotated_in"], 0)
+        self.assertFalse(step3["active"])
+        self.assertEqual(self.mgr.open_tab_count(), 0)
+        self.assertTrue(fake_browser.closed)
+
+        st_end = self.mgr.build_state()
+        self.assertFalse(st_end["auto_rotate"]["active"])
+        self.assertEqual(st_end["auto_rotate"]["completed_count"], 4)
+        self.assertEqual(st_end["auto_rotate"]["queued_count"], 0)
+
+    async def test_auto_rotation_switch_lesson_and_disabled_fallback(self) -> None:
+        self.mgr.low_mem = True
+        self.mgr.max_open_tabs = 2
+        self.mgr.auto_rotate_enabled = True
+        self.mgr.auto_rotate_finish_grace_sec = 0.0
+
+        lesson_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-101"
+        panes = [self.mgr._panes[acc.id] for acc in self.mgr.store.accounts[:3]]
+        self.mgr.store.set_active_account(panes[0].account_id, save=False)
+
+        for idx, pane in enumerate(panes):
+            if idx < 2:
+                self._attach_fake_session(
+                    pane,
+                    url=lesson_url,
+                    tag=f"SW{idx}",
+                    remaining_sec=0.0,
+                    logged_in=True,
+                )
+            else:
+                pane.state_file.parent.mkdir(parents=True, exist_ok=True)
+                pane.state_file.write_text(
+                    json.dumps({"cookies": [{"name": "session_id", "value": f"SW{idx}"}]}),
+                    encoding="utf-8",
+                )
+                pane.login_status = "logged_in"
+                pane.last_url = lesson_url
+
+            async def _fake_ensure(
+                initial_url: str | None = None,
+                auto_sleep_idle: bool = True,
+                _p=pane,
+                _idx=idx,
+            ) -> tuple[bool, str]:
+                self._attach_fake_session(
+                    _p,
+                    url=initial_url or lesson_url,
+                    tag=f"SWW{_idx}",
+                    remaining_sec=60.0,
+                    logged_in=True,
+                )
+                return (True, "")
+
+            async def _fake_switch(direction: str, _p=pane, _idx=idx) -> dict:
+                if _idx == 2:
+                    return {"ok": False, "clicked": False, "reason": "disabled", "label": "Bài tiếp", "direction": direction}
+                return {"ok": True, "clicked": True, "reason": "ok", "label": "Bài tiếp", "direction": direction}
+
+            pane.ensure_initialized = _fake_ensure  # type: ignore[method-assign]
+            pane.switch_lesson = _fake_switch  # type: ignore[method-assign]
+
+        res = await self.mgr.switch_lesson("all", "next", apply_all=True)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["auto_rotate_active"])
+        self.assertEqual(res["waiting_slot_count"], 1)
+
+        # Mark HV1 finished (and HV2 still running new lesson) -> HV3 wakes, gets 'disabled' on next, stays open
+        now_t = time.monotonic()
+        panes[1].lesson_timer.update_from_probe(
+            {
+                "found": True,
+                "source": "ect_countdown",
+                "remaining_sec": 60,
+                "total_sec": 60,
+                "paused": False,
+                "finished": False,
+                "slide_key": "/slides/slide/bai-2-102",
+            },
+            now_mono=now_t,
+        )
+        panes[0].lesson_timer.finished_at_mono = now_t
+        step = await self.mgr.run_auto_rotation_step(now_mono=now_t + 1.0)
+        self.assertEqual(step["rotated_out"], 1)
+        self.assertEqual(step["rotated_in"], 1)
+        self.assertFalse(panes[0].initialized)
+        self.assertTrue(panes[1].initialized)
+        self.assertTrue(panes[2].initialized)
+
+    async def test_auto_rotate_api_endpoint_and_ui_controls(self) -> None:
+        import socket
+        import threading
+        import urllib.request
+        import uvicorn
+        from cloud.cloud_ui import render_cloud_html
+        from cloud.server import create_app
+
+        html_out = render_cloud_html("tok_test")
+        self.assertIn("btnAutoRotate", html_out)
+        self.assertIn("btnStartRotateNow", html_out)
+        self.assertIn("rotationStatusLine", html_out)
+        self.assertIn("/api/auto_rotate", html_out)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+
+        app = create_app(data_dir=self.mgr.data_dir, access_token="tok_rot", manager=self.mgr)
+        srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+        th = threading.Thread(target=srv.run, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            for _ in range(30):
+                try:
+                    with urllib.request.urlopen(f"{base}/healthz", timeout=1) as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    await asyncio.sleep(0.1)
+
+            def _call(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                hdrs = {"X-Auth-Token": "tok_rot"}
+                if body is not None:
+                    hdrs["Content-Type"] = "application/json"
+                req = urllib.request.Request(f"{base}{path}", data=data, headers=hdrs, method=method)
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return (resp.status, json.loads(resp.read().decode("utf-8")))
+
+            status_st, state_data = await asyncio.to_thread(_call, "GET", "/api/state")
+            self.assertEqual(status_st, 200)
+            self.assertIn("auto_rotate", state_data)
+            self.assertTrue(state_data["auto_rotate"]["enabled"])
+
+            st_off, data_off = await asyncio.to_thread(_call, "POST", "/api/auto_rotate", {"enabled": False})
+            self.assertEqual(st_off, 200)
+            self.assertTrue(data_off["ok"])
+            self.assertFalse(data_off["auto_rotate"]["enabled"])
+
+            st_on, data_on = await asyncio.to_thread(_call, "POST", "/api/auto_rotate", {"enabled": True})
+            self.assertEqual(st_on, 200)
+            self.assertTrue(data_on["auto_rotate"]["enabled"])
+
+            st_stop, data_stop = await asyncio.to_thread(_call, "POST", "/api/auto_rotate", {"action": "stop"})
+            self.assertEqual(st_stop, 200)
+            self.assertFalse(data_stop["auto_rotate"]["active"])
+        finally:
+            srv.should_exit = True
+            th.join(timeout=5.0)
+
     async def test_low_mem_default_max_tabs_and_ram_pressure_guard(self) -> None:
         tmp_low = Path(tempfile.mkdtemp(prefix="ecotek_lowmem_"))
         try:

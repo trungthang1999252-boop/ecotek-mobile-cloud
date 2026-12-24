@@ -682,6 +682,11 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           <button id="btnAutoSort" type="button" style="flex:1;height:34px;font-size:12.5px;">↕ Đang xếp: 00:00 lên đầu • Ít → Nhiều</button>
         </div>
         <div class="row">
+          <button id="btnAutoRotate" type="button" style="flex:1.25;height:34px;font-size:12.5px;">🔄 Tự xoay vòng: BẬT</button>
+          <button id="btnStartRotateNow" type="button" style="flex:1;height:34px;font-size:12.5px;">▶ Xoay vòng ngay</button>
+        </div>
+        <div id="rotationStatusLine" style="display:none;font-size:11.5px;color:#7DD3FC;line-height:1.4;"></div>
+        <div class="row">
           <button id="btnTimerCoursesAll" type="button" style="flex:1;height:38px;font-size:13px;background:linear-gradient(135deg,#1E3A8A,#312E81);border:1px solid #6366F1;color:#fff;">📚 Môn tất cả</button>
           <button id="btnTimerSwitchAll" type="button" class="timer-next-btn is-locked" style="flex:1.25;height:38px;font-size:13px;">⏭ Chuyển bài tất cả</button>
         </div>
@@ -1242,7 +1247,11 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
               const waitSlots = Number(res.waiting_slot_count || 0);
               const maxT = Number(res.max_open_tabs || (state.server_info && state.server_info.max_open_tabs) || 0);
               const bgNote = bgSlept > 0 ? (" • " + bgSlept + " tab ngủ chạy ngầm đếm giờ") : "";
-              const waitNote = waitSlots > 0 ? (" • Còn " + waitSlots + " tab ngủ sâu chờ lượt (tối đa " + maxT + " tab/lượt)") : "";
+              const waitNote = waitSlots > 0
+                ? (res.auto_rotate_active
+                  ? (" • " + waitSlots + " tab xếp hàng tự mở học khi xong")
+                  : (" • Còn " + waitSlots + " tab ngủ sâu chờ lượt (tối đa " + maxT + " tab/lượt)"))
+                : "";
               showToast((direction === "prev" ? "✅ Đã chuyển bài trước cho " : "✅ Đã chuyển bài tiếp cho ") + cnt + "/" + tot + " tab" + bgNote + waitNote);
             } else {
               showToast(direction === "prev" ? "✅ Đã chuyển về bài trước" : "✅ Đã chuyển bài tiếp theo");
@@ -1594,7 +1603,11 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             const maxT = Number(res.max_open_tabs || (state.server_info && state.server_info.max_open_tabs) || 0);
             if (cnt > 0) {
               const bgNote = bgSlept > 0 ? (" • " + bgSlept + " tab ngủ chạy ngầm đếm giờ") : "";
-              const waitNote = waitSlots > 0 ? (" • Còn " + waitSlots + " tab ngủ sâu chờ lượt (giới hạn RAM tối đa " + maxT + " tab/lượt)") : "";
+              const waitNote = waitSlots > 0
+                ? (res.auto_rotate_active
+                  ? (" • " + waitSlots + " tab xếp hàng tự mở học khi xong")
+                  : (" • Còn " + waitSlots + " tab ngủ sâu chờ lượt (giới hạn RAM tối đa " + maxT + " tab/lượt)"))
+                : "";
               const lsNote = res.entered_lesson_title ? (" • " + res.entered_lesson_title) : "";
               showToast("✅ Đang chạy giờ «" + (title || "môn học") + "»" + lsNote + " cho " + cnt + "/" + tot + " tab" + bgNote + waitNote);
             } else {
@@ -1897,9 +1910,13 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           } else if (!acc.initialized) {
             if (loadedFrameAccId === acc.id) loadedFrameAccId = "";
             elPh.style.display = "flex";
-            elPhText.textContent = acc.has_saved_session
-              ? "⏹ Tài khoản đang ngủ sâu (đã lưu cookie • KHÔNG chạy giờ học). Bấm Mở để tiếp tục đếm giờ."
-              : "Tài khoản này chưa mở.";
+            elPhText.textContent = acc.rotation_state === "queued"
+              ? `⏳ Đang chờ lượt #${acc.queue_pos || 1} — tự mở học khi có slot.`
+              : (acc.rotation_state === "completed"
+                ? "✅ Đã học xong lượt • Tự ngủ sâu."
+                : (acc.has_saved_session
+                  ? "⏹ Tài khoản đang ngủ sâu (đã lưu cookie • KHÔNG chạy giờ học). Bấm Mở để tiếp tục đếm giờ."
+                  : "Tài khoản này chưa mở."));
             elPhClock.style.display = "none";
             elPhSubNote.textContent = DEFAULT_PH_SUB;
             elWakeActive.style.display = "inline-flex";
@@ -1960,6 +1977,37 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             ? "↕ Đang xếp: 00:00 lên đầu • Ít → Nhiều"
             : "↕ Tự xếp theo giờ: Đang tắt (bấm để bật)";
         }
+        const elAutoRotate = document.getElementById("btnAutoRotate");
+        const elStartRotateNow = document.getElementById("btnStartRotateNow");
+        const elRotLine = document.getElementById("rotationStatusLine");
+        const rot = state.auto_rotate || {};
+        if (elAutoRotate) {
+          const rOn = rot.enabled !== false;
+          elAutoRotate.classList.toggle("active", rOn);
+          elAutoRotate.textContent = rOn ? "🔄 Tự xoay vòng: BẬT" : "🔄 Tự xoay vòng: TẮT";
+        }
+        if (elStartRotateNow) {
+          const rActive = !!rot.active;
+          elStartRotateNow.classList.toggle("active", rActive);
+          elStartRotateNow.textContent = rActive ? "⏹ Dừng vòng" : "▶ Xoay vòng ngay";
+        }
+        if (elRotLine) {
+          const qCnt = Number(rot.queued_count || 0);
+          const cCnt = Number(rot.completed_count || 0);
+          const rCnt = Number(rot.running_count || 0);
+          const tCnt = Number(rot.total_count || 0);
+          if (rot.active) {
+            elRotLine.style.display = "block";
+            elRotLine.style.color = "#7DD3FC";
+            elRotLine.textContent = `🔄 Đang xoay vòng: chạy ${rCnt} • chờ ${qCnt} • xong ${cCnt}${tCnt > 0 ? "/" + tCnt : ""}`;
+          } else if (cCnt > 0 && tCnt > 0 && qCnt === 0 && rCnt === 0) {
+            elRotLine.style.display = "block";
+            elRotLine.style.color = "#4ADE80";
+            elRotLine.textContent = `✅ Đã hoàn thành xoay vòng ${cCnt}/${tCnt} tài khoản`;
+          } else {
+            elRotLine.style.display = "none";
+          }
+        }
         renderHealth();
         renderBackupUI();
         if (viewMode === "grid") renderGridShell();
@@ -2010,7 +2058,11 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             badge.innerHTML = `<div>💤 Ngủ chạy ngầm</div><div class="grid-sleep-clock" style="color:${clkColor};">${escapeHtml(clkTxt)}</div>`;
           } else if (!a.initialized) {
             badge.style.display = "flex";
-            badge.textContent = a.has_saved_session ? "⏹ Ngủ sâu (không chạy giờ) — chạm mở" : "Chưa mở — chạm để mở";
+            badge.textContent = a.rotation_state === "queued"
+              ? `⏳ Chờ lượt #${a.queue_pos || 1} — tự mở`
+              : (a.rotation_state === "completed"
+                ? "✅ Đã xong lượt • Ngủ sâu"
+                : (a.has_saved_session ? "⏹ Ngủ sâu (không chạy giờ) — chạm mở" : "Chưa mở — chạm để mở"));
           } else {
             badge.style.display = "none";
           }
@@ -2038,7 +2090,11 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           const subText = a.sleeping
             ? ("💤 Ngủ chạy ngầm • " + (a.timer_note || a.page_title || "Đã đăng nhập"))
             : (!a.initialized
-              ? (a.has_saved_session ? "⏹ Ngủ sâu (đã lưu cookie • không chạy giờ)" : "Chưa mở")
+              ? (a.rotation_state === "queued"
+                ? `⏳ Chờ lượt #${a.queue_pos || 1} (tự mở học khi có slot)`
+                : (a.rotation_state === "completed"
+                  ? "✅ Đã học xong lượt • Tự ngủ sâu"
+                  : (a.has_saved_session ? "⏹ Ngủ sâu (đã lưu cookie • không chạy giờ)" : "Chưa mở")))
               : (a.timer_note || a.page_title || "Chưa vào bài học"));
           card.innerHTML = `
             <div class="timer-top">
@@ -2081,6 +2137,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         if (a.login_status === "queued") return `<span class="badge info">⏳ Chờ ĐN</span>`;
         if (a.login_status === "error") return `<span class="badge err">Lỗi ĐN</span>`;
         if (a.sleeping) return `<span class="badge sleep">💤 Ngủ chạy ngầm</span>`;
+        if (a.login_status === "logged_in" && !a.initialized && a.rotation_state === "queued") return `<span class="badge info">⏳ Chờ lượt #${a.queue_pos || 1}</span>`;
+        if (a.login_status === "logged_in" && !a.initialized && a.rotation_state === "completed") return `<span class="badge ok">✅ Xong lượt • Ngủ sâu</span>`;
         if (a.login_status === "logged_in" && !a.initialized && a.has_saved_session) return `<span class="badge ok">✓ Đã ĐN • Ngủ sâu</span>`;
         if (a.login_status === "logged_in") return `<span class="badge ok">Đã ĐN</span>`;
         if (a.initialized) return `<span class="badge info">Đang mở</span>`;
@@ -2868,6 +2926,33 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         await loadState();
         showToast(nextVal ? "Đã bật: 00:00 lên đầu • Ít → Nhiều" : "Đã tắt tự xếp theo giờ");
       };
+      const elBtnAutoRotate = document.getElementById("btnAutoRotate");
+      if (elBtnAutoRotate) {
+        elBtnAutoRotate.onclick = async () => {
+          const curOn = !state.auto_rotate || state.auto_rotate.enabled !== false;
+          const nextOn = !curOn;
+          await apiPost("/api/auto_rotate", { enabled: nextOn });
+          await loadState();
+          showToast(nextOn ? "🔄 Đã bật tự xoay vòng hàng đợi học" : "Đã tắt tự xoay vòng hàng đợi");
+        };
+      }
+      const elBtnStartRotateNow = document.getElementById("btnStartRotateNow");
+      if (elBtnStartRotateNow) {
+        elBtnStartRotateNow.onclick = async () => {
+          const isAct = !!(state.auto_rotate && state.auto_rotate.active);
+          const res = await apiPost("/api/auto_rotate", { action: isAct ? "stop" : "start" });
+          await loadState();
+          if (res && res.auto_rotate) {
+            if (isAct) {
+              showToast("⏹ Đã dừng xoay vòng hàng đợi");
+            } else if (res.auto_rotate.active) {
+              showToast(`🔄 Bắt đầu xoay vòng: chạy ${res.auto_rotate.running_count} • chờ ${res.auto_rotate.queued_count}`);
+            } else {
+              showToast("Chưa có tài khoản đã đăng nhập để xoay vòng");
+            }
+          }
+        };
+      }
 
       // Keyboard bar
       document.getElementById("btnKbd").onclick = () => {
