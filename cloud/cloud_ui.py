@@ -517,13 +517,56 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
     .course-scope-seg button.active {
       background: var(--primary); color: #fff;
     }
+    .course-group {
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .course-row {
+      display: flex; align-items: stretch; gap: 6px;
+    }
     .course-item {
-      width: 100%; min-height: 48px; justify-content: space-between; text-align: left; padding: 10px 12px;
+      flex: 1; min-width: 0; min-height: 48px; justify-content: space-between; text-align: left; padding: 10px 12px;
       border-radius: 10px; background: #020617; border: 1px solid #1E293B;
       color: var(--text); font-size: 13px; gap: 8px;
     }
     .course-item.current {
       border-color: var(--ok); background: rgba(21, 128, 61, 0.28); color: #DCFCE7;
+    }
+    .course-expand-btn {
+      flex-shrink: 0; min-width: 68px; min-height: 48px; padding: 0 9px;
+      border-radius: 10px; background: #0F172A; border: 1px solid #1E293B;
+      color: #93C5FD; font-size: 11.5px; font-weight: 600; white-space: nowrap;
+    }
+    .course-expand-btn.open {
+      background: #1E3A8A; border-color: #3B82F6; color: #fff;
+    }
+    .lesson-sublist {
+      margin: 2px 0 6px 12px; padding-left: 10px; border-left: 2px solid #1E293B;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .lesson-subitem {
+      width: 100%; min-height: 38px; padding: 7px 10px; border-radius: 8px;
+      background: #0B1222; border: 1px solid #1E293B; color: var(--text);
+      font-size: 12px; display: flex; justify-content: space-between; align-items: center;
+      text-align: left; gap: 8px;
+    }
+    .lesson-subitem.current {
+      border-color: var(--ok); background: rgba(21, 128, 61, 0.28); color: #DCFCE7;
+    }
+    .lesson-sub-title {
+      flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.3;
+    }
+    .lesson-badge {
+      flex-shrink: 0; font-size: 10.5px; padding: 2px 6px; border-radius: 999px;
+      background: rgba(59, 130, 246, 0.22); color: #93C5FD; font-weight: 600; white-space: nowrap;
+    }
+    .lesson-badge.done {
+      background: rgba(22, 163, 74, 0.25); color: #86EFAC;
+    }
+    .lesson-overview-btn {
+      width: 100%; min-height: 34px; padding: 6px 10px; border-radius: 8px;
+      background: transparent; border: 1px dashed #334155; color: var(--muted);
+      font-size: 11.5px; justify-content: flex-start; text-align: left;
     }
     .course-main {
       flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; text-align: left;
@@ -838,6 +881,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       let courseTargetAccId = "";
       let coursesApplyAll = false;
       let lessonSwitchBusy = false;
+      let expandedCoursePaths = new Set();
+      let loadingCourseLessons = new Set();
       let state = {
         accounts: [],
         active_account_id: "",
@@ -1247,10 +1292,20 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         for (const a of ordered) {
           for (const c of (Array.isArray(a.courses) ? a.courses : [])) {
             const p = canonicalCoursePath(c.url);
-            if (!p || byPath.has(p)) continue;
-            const entry = Object.assign({}, c, { activeCount: 0 });
-            byPath.set(p, entry);
-            list.push(entry);
+            if (!p) continue;
+            const existing = byPath.get(p);
+            if (!existing) {
+              const entry = Object.assign({}, c, {
+                lessons: Array.isArray(c.lessons) ? c.lessons.slice() : [],
+                first_lesson_url: c.first_lesson_url || "",
+                activeCount: 0
+              });
+              byPath.set(p, entry);
+              list.push(entry);
+            } else if ((!existing.lessons || !existing.lessons.length) && Array.isArray(c.lessons) && c.lessons.length) {
+              existing.lessons = c.lessons.slice();
+              existing.first_lesson_url = c.first_lesson_url || (c.lessons[0] ? c.lessons[0].url : "");
+            }
           }
         }
         for (const a of (state.accounts || [])) {
@@ -1286,13 +1341,109 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         if (elCoursesScopeHint) {
           elCoursesScopeHint.textContent = coursesApplyAll
             ? (targetCount > 0
-              ? ("Chạm 1 môn để mở lần lượt cho " + targetCount + " tab (mỗi tab mở xong tự ngủ sâu nhường slot).")
+              ? ("Chạm môn để vào bài đầu tiên cho " + targetCount + " tab (mở xong tự ngủ sâu) • bấm «▾ Bài nhỏ» để chọn bài riêng.")
               : "Chưa có tab nào đã đăng nhập — hãy Tự ĐN hoặc mở tất cả tab trước.")
-            : "Mở môn cho tài khoản đang chọn (mở xong tự ngủ sâu nếu chưa vào bài để nhường slot).";
+            : "Chạm môn để mặc định vào bài đầu tiên • bấm «▾ Bài nhỏ» để chọn bài cụ thể.";
         }
         if (elCoursesQuickOpenWrap) {
           elCoursesQuickOpenWrap.style.display = (coursesApplyAll && targetCount === 0) ? "block" : "none";
         }
+
+        const renderCourseGroup = (c, opts) => {
+          const coursePath = canonicalCoursePath(c.url);
+          const lessons = Array.isArray(c.lessons) ? c.lessons : [];
+          const isOpen = !!(coursePath && expandedCoursePaths.has(coursePath));
+          const isLoadingLs = !!(coursePath && loadingCourseLessons.has(coursePath));
+          const targetId = opts.applyAll ? "all" : opts.accId;
+
+          const group = document.createElement("div");
+          group.className = "course-group";
+
+          const row = document.createElement("div");
+          row.className = "course-row";
+
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "course-item" + (opts.isCur ? " current" : "");
+          btn.innerHTML = `
+            <div class="course-main">
+              <span class="course-title">${opts.isCur ? "✓ " : ""}${escapeHtml(c.title)}</span>
+              ${opts.subTxt ? `<span class="course-sub">${escapeHtml(opts.subTxt)}</span>` : ""}
+            </div>
+            ${opts.rightBadge ? `<span class="course-pct">${escapeHtml(opts.rightBadge)}</span>` : ""}
+          `;
+          btn.onclick = () => selectCourse(targetId, c.url, c.title, opts.applyAll, true);
+          row.appendChild(btn);
+
+          const expBtn = document.createElement("button");
+          expBtn.type = "button";
+          expBtn.className = "course-expand-btn" + (isOpen ? " open" : "");
+          expBtn.textContent = (isOpen ? "▴ " : "▾ ") + (lessons.length ? (lessons.length + " bài") : "Bài nhỏ");
+          expBtn.onclick = async (ev) => {
+            ev.stopPropagation();
+            if (!coursePath) return;
+            if (expandedCoursePaths.has(coursePath)) {
+              expandedCoursePaths.delete(coursePath);
+              renderCoursesModal();
+              return;
+            }
+            expandedCoursePaths.add(coursePath);
+            renderCoursesModal();
+            if (!lessons.length && !loadingCourseLessons.has(coursePath)) {
+              await loadCourseLessons(targetId, c.url);
+            }
+          };
+          row.appendChild(expBtn);
+          group.appendChild(row);
+
+          if (isOpen) {
+            const subList = document.createElement("div");
+            subList.className = "lesson-sublist";
+            if (isLoadingLs) {
+              const ld = document.createElement("div");
+              ld.className = "guide";
+              ld.textContent = "⏳ Đang tải danh sách bài nhỏ...";
+              subList.appendChild(ld);
+            } else if (lessons.length > 0) {
+              const curLsPath = (!opts.applyAll && opts.curLessonPath) ? opts.curLessonPath : "";
+              lessons.forEach((ls, idx) => {
+                const lsPath = canonicalCoursePath(ls.url);
+                const isCurLs = !!(curLsPath && lsPath && curLsPath === lsPath);
+                const lsBtn = document.createElement("button");
+                lsBtn.type = "button";
+                lsBtn.className = "lesson-subitem" + (isCurLs ? " current" : "");
+                let badgeHtml = "";
+                if (ls.completed) {
+                  badgeHtml = `<span class="lesson-badge done">✓</span>`;
+                } else if (idx === 0) {
+                  badgeHtml = `<span class="lesson-badge">Mặc định</span>`;
+                }
+                lsBtn.innerHTML = `
+                  <span class="lesson-sub-title">${isCurLs ? "✓ " : ""}${idx + 1}. ${escapeHtml(ls.title || ("Bài " + (idx + 1)))}</span>
+                  ${badgeHtml}
+                `;
+                lsBtn.onclick = () => selectCourse(targetId, ls.url, ls.title || c.title, opts.applyAll, false);
+                subList.appendChild(lsBtn);
+              });
+            } else {
+              const emptyEl = document.createElement("div");
+              emptyEl.className = "guide";
+              emptyEl.textContent = "Chưa thấy bài nhỏ — chạm vào môn để tự vào bài đầu tiên hoặc bấm ↻ Tải lại môn.";
+              subList.appendChild(emptyEl);
+            }
+
+            const ovBtn = document.createElement("button");
+            ovBtn.type = "button";
+            ovBtn.className = "lesson-overview-btn";
+            ovBtn.textContent = "📋 Mở trang tổng quan môn này";
+            ovBtn.onclick = () => selectCourse(targetId, c.url, c.title, opts.applyAll, false);
+            subList.appendChild(ovBtn);
+
+            group.appendChild(subList);
+          }
+
+          elCourseListBox.appendChild(group);
+        };
 
         elCourseListBox.innerHTML = "";
         if (coursesApplyAll) {
@@ -1313,21 +1464,19 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             return;
           }
           for (const c of courses) {
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.className = "course-item" + (c.activeCount === targetCount && targetCount > 0 ? " current" : "");
-            const subTxt = c.activeCount > 0
+            const lessons = Array.isArray(c.lessons) ? c.lessons : [];
+            const baseSub = c.activeCount > 0
               ? ("Đã mở: " + c.activeCount + "/" + targetCount + " tab")
-              : ("Mở lần lượt " + targetCount + " tab & tự ngủ sâu");
-            btn.innerHTML = `
-              <div class="course-main">
-                <span class="course-title">${escapeHtml(c.title)}</span>
-                <span class="course-sub">${escapeHtml(subTxt)}</span>
-              </div>
-              <span class="course-pct">Mở hết →</span>
-            `;
-            btn.onclick = () => selectCourse("all", c.url, c.title, true);
-            elCourseListBox.appendChild(btn);
+              : ("▶ Mặc định vào bài 1 • " + targetCount + " tab");
+            const subTxt = lessons.length ? (baseSub + " • " + lessons.length + " bài") : baseSub;
+            renderCourseGroup(c, {
+              applyAll: true,
+              accId: "all",
+              isCur: c.activeCount === targetCount && targetCount > 0,
+              subTxt,
+              rightBadge: "Bài 1 →",
+              curLessonPath: ""
+            });
           }
           return;
         }
@@ -1352,22 +1501,43 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           return;
         }
         const curPath = canonicalCoursePath(acc.current_course_url);
+        const curLessonPath = canonicalCoursePath(acc.current_lesson_url);
         for (const c of courses) {
           const isCur = !!(curPath && canonicalCoursePath(c.url) === curPath);
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "course-item" + (isCur ? " current" : "");
+          const lessons = Array.isArray(c.lessons) ? c.lessons : [];
           const pctStr = c.completed
             ? (c.progress_pct != null ? `${c.progress_pct}% ✓` : "✓")
             : (c.progress_pct != null ? `${c.progress_pct}%` : "");
-          btn.innerHTML = `
-            <div class="course-main">
-              <span class="course-title">${isCur ? "✓ " : ""}${escapeHtml(c.title)}</span>
-            </div>
-            ${pctStr ? `<span class="course-pct">${pctStr}</span>` : ""}
-          `;
-          btn.onclick = () => selectCourse(acc.id, c.url, c.title, false);
-          elCourseListBox.appendChild(btn);
+          const subTxt = lessons.length
+            ? `▶ Mặc định vào bài 1 • ${lessons.length} bài nhỏ`
+            : "▶ Mặc định vào bài 1";
+          renderCourseGroup(c, {
+            applyAll: false,
+            accId: acc.id,
+            isCur,
+            subTxt,
+            rightBadge: pctStr,
+            curLessonPath: curLessonPath
+          });
+        }
+      }
+
+      async function loadCourseLessons(accId, courseUrl) {
+        const coursePath = canonicalCoursePath(courseUrl);
+        if (!coursePath || loadingCourseLessons.has(coursePath)) return;
+        loadingCourseLessons.add(coursePath);
+        renderCoursesModal();
+        try {
+          const res = await apiPost("/api/courses/lessons", {
+            account_id: accId || "all",
+            course_url: courseUrl
+          });
+          if (res && res.ok && Array.isArray(res.lessons)) {
+            await loadState();
+          }
+        } finally {
+          loadingCourseLessons.delete(coursePath);
+          if (elCoursesModal.style.display === "flex") renderCoursesModal();
         }
       }
 
@@ -1390,8 +1560,9 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         }
       }
 
-      async function selectCourse(accId, url, title, applyAll) {
+      async function selectCourse(accId, url, title, applyAll, enterFirstLesson = true) {
         const sendAll = !!applyAll || accId === "all";
+        const enterFirst = enterFirstLesson !== false;
         const targetCount = courseTargetAccounts().length;
         if (sendAll && targetCount === 0) {
           showToast("Chưa có tab nào đã đăng nhập — hãy Tự ĐN hoặc mở tab");
@@ -1405,7 +1576,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           account_id: sendAll ? "all" : accId,
           url,
           title: title || "",
-          apply_all: sendAll
+          apply_all: sendAll,
+          enter_first_lesson: enterFirst
         });
         if (res && res.ok) {
           if (sendAll) {
@@ -1414,14 +1586,16 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             const slept = Number(res.deep_slept_count || 0);
             if (cnt > 0) {
               const sleepNote = slept > 0 ? (" & ngủ sâu " + slept + " tab (nhường slot)") : "";
-              showToast("✅ Đã mở «" + (title || "môn học") + "» cho " + cnt + "/" + tot + " tab" + sleepNote);
+              const lsNote = res.entered_lesson_title ? (" • " + res.entered_lesson_title) : "";
+              showToast("✅ Đã mở «" + (title || "môn học") + "»" + lsNote + " cho " + cnt + "/" + tot + " tab" + sleepNote);
             } else {
               showToast("Chưa có tab nào mở được môn học này");
             }
           } else {
+            const lsNote = res.entered_lesson_title ? (" • " + res.entered_lesson_title) : "";
             showToast(res.deep_slept
-              ? ("✅ Đã mở «" + (title || "môn học") + "» & ngủ sâu (nhường slot)")
-              : ("✅ Đang mở: " + (title || "môn học")));
+              ? ("✅ Đã mở «" + (title || "môn học") + "»" + lsNote + " & ngủ sâu (nhường slot)")
+              : ("✅ Đang mở: " + (title || "môn học") + lsNote));
           }
           requestImmediateRefresh();
           await loadState();

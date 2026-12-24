@@ -188,12 +188,41 @@ class _FakeAdapter:
         return {"ok": True, "refreshed": 1}
 
     def select_course(
-        self, acc_id: str, url: str, title: str = "", apply_all: bool = False
+        self,
+        acc_id: str,
+        url: str,
+        title: str = "",
+        apply_all: bool = False,
+        enter_first_lesson: bool = True,
     ) -> dict:
-        self.calls.append(("select_course", acc_id, url, title, bool(apply_all)))
+        self.calls.append(
+            ("select_course", acc_id, url, title, bool(apply_all), bool(enter_first_lesson))
+        )
         if not apply_all and acc_id != "acc1":
             return {"ok": False, "error": "account_not_found"}
-        return {"ok": True, "applied_count": 2 if apply_all else 1, "url": url}
+        return {
+            "ok": True,
+            "applied_count": 2 if apply_all else 1,
+            "url": url,
+            "enter_first_lesson": bool(enter_first_lesson),
+        }
+
+    def fetch_course_lessons(self, acc_id: str, course_url: str) -> dict:
+        self.calls.append(("fetch_course_lessons", acc_id, course_url))
+        if acc_id not in ("acc1", "all"):
+            return {"ok": False, "error": "account_not_found", "lessons": []}
+        return {
+            "ok": True,
+            "course_url": course_url,
+            "first_lesson_url": "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-101",
+            "lessons": [
+                {
+                    "title": "Bài 1",
+                    "url": "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-101",
+                    "completed": False,
+                }
+            ],
+        }
 
 
 class TestMobileServer(unittest.TestCase):
@@ -553,9 +582,58 @@ class TestMobileServer(unittest.TestCase):
                 "https://hoclythuyetlaixe.eco-tek.com.vn/slides/phap-luat-1",
                 "Pháp luật GTĐB",
                 True,
+                True,
             ),
             self.adapter.calls,
         )
+
+        # Explicit enter_first_lesson=False forwards correctly
+        ov_req = urllib.request.Request(
+            f"{self.base}/api/courses/select",
+            data=json.dumps(
+                {
+                    "account_id": "acc1",
+                    "url": "/slides/phap-luat-1",
+                    "title": "Pháp luật GTĐB",
+                    "enter_first_lesson": False,
+                }
+            ).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(ov_req, timeout=3) as r:
+            resp = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(r.status, 200)
+            self.assertFalse(resp["enter_first_lesson"])
+        self.assertIn(
+            (
+                "select_course",
+                "acc1",
+                "https://hoclythuyetlaixe.eco-tek.com.vn/slides/phap-luat-1",
+                "Pháp luật GTĐB",
+                False,
+                False,
+            ),
+            self.adapter.calls,
+        )
+
+        # Fetch sub-lessons endpoint + mobile HTML contains sub-lesson UI
+        ls_req = urllib.request.Request(
+            f"{self.base}/api/courses/lessons",
+            data=json.dumps({"account_id": "acc1", "course_url": "/slides/phap-luat-1"}).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(ls_req, timeout=3) as r:
+            resp = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(r.status, 200)
+            self.assertTrue(resp["ok"])
+            self.assertEqual(len(resp["lessons"]), 1)
+
+        with urllib.request.urlopen(f"{self.base}/?token={self.token}", timeout=3) as r:
+            html_out = r.read().decode("utf-8")
+            self.assertIn("lesson-sublist", html_out)
+            self.assertIn("course-expand-btn", html_out)
 
         # Unsafe or off-origin URLs -> 400
         for bad_url in ("javascript:alert(1)", "https://evil.example.com/slides/phish"):

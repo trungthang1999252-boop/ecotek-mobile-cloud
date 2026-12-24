@@ -597,7 +597,14 @@ def create_app(
         apply_all = bool(body.get("apply_all", False)) or (
             acc_id.strip().lower() == "all"
         )
-        res = await mgr.select_course(acc_id, clean_url, title, apply_all)
+        raw_enter_first = body.get("enter_first_lesson", True)
+        enter_first = True if raw_enter_first is None else bool(raw_enter_first)
+        if not enter_first:
+            res = await mgr.select_course(
+                acc_id, clean_url, title, apply_all, enter_first_lesson=False
+            )
+        else:
+            res = await mgr.select_course(acc_id, clean_url, title, apply_all)
         if isinstance(res, dict):
             ok_flag = bool(res.get("ok", False))
             err_code = str(res.get("error") or "")
@@ -616,6 +623,36 @@ def create_app(
             status_code=200 if res else 400,
             cookie_tok=cookie_tok,
         )
+
+    @app.post("/api/courses/lessons")
+    async def api_courses_lessons(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        acc_id = str(body.get("account_id") or "").strip() or "all"
+        clean_url = normalize_course_url(str(body.get("course_url") or body.get("url") or ""))
+        if not clean_url:
+            return _json(
+                {"ok": False, "error": "invalid_course_url", "lessons": []},
+                status_code=400,
+                cookie_tok=cookie_tok,
+            )
+        res = await mgr.fetch_course_lessons(acc_id, clean_url)
+        if isinstance(res, dict):
+            ok_flag = bool(res.get("ok", False))
+            err_code = str(res.get("error") or "")
+            status_code = (
+                404
+                if err_code == "account_not_found"
+                else (
+                    429
+                    if err_code in ("max_tabs_reached", "low_ram")
+                    else (200 if ok_flag else 400)
+                )
+            )
+            return _json(res, status_code=status_code, cookie_tok=cookie_tok)
+        return _json({"ok": False, "lessons": []}, status_code=400, cookie_tok=cookie_tok)
 
     @app.api_route("/api/update_app", methods=["GET", "POST"])
     async def api_update_app(request: Request) -> JSONResponse:

@@ -12,10 +12,15 @@ from src.config_store import DEFAULT_URL, LOGIN_URL, AccountItem, clamp_zoom
 from src.course_links import (
     COURSES_URL,
     COURSE_POLL_JS,
+    EXTRACT_COURSE_LESSONS_JS,
     CourseItem,
     CourseListState,
     build_course_kickoff_js,
+    canonical_course_path,
+    is_course_channel_url,
+    is_lesson_slide_url,
     normalize_course_url,
+    parse_course_lessons_payload,
     parse_courses_payload,
 )
 from src.lesson_nav import (
@@ -200,6 +205,8 @@ class AccountPane(WinForms.Panel):
         self.course_list = CourseListState()
         self._course_sync_in_flight: bool = False
         self._course_poll_attempts: int = 0
+        self._pending_first_lesson_course_path: str = ""
+        self._pending_first_lesson_deadline: float = 0.0
         self._course_menu_handlers: list = []
         self._course_menu_anchor: Optional[WinForms.Control] = None
         self._course_poll_timer = WinForms.Timer()
@@ -850,6 +857,15 @@ class AccountPane(WinForms.Panel):
         self.sync_lesson_timer()
         self.sync_lesson_nav()
         if is_success and "/web/login" not in (self.current_url or "").lower():
+            if (
+                self._pending_first_lesson_course_path
+                and time.monotonic() <= self._pending_first_lesson_deadline
+            ):
+                if is_lesson_slide_url(self.current_url):
+                    self._pending_first_lesson_course_path = ""
+                elif is_course_channel_url(self.current_url):
+                    self._pending_first_lesson_course_path = ""
+                    self._auto_enter_first_lesson_from_current_page()
             self.sync_courses(force=False)
         self._handle_auto_login_navigation(nav_id, is_success, web_err, http_status)
 
@@ -1950,12 +1966,118 @@ class AccountPane(WinForms.Panel):
             if done_ref:
                 self._release_delegate(done_ref[0])
 
-    def select_course(self, url: str) -> bool:
-        """Navigate this pane to a validated EcoTek course URL."""
+    def _auto_enter_first_lesson_from_current_page(self) -> None:
+        """Probe current course page for its first lesson and navigate into it."""
+        if self._disposing_cleanly or self.IsDisposed or not self._initialized:
+            return
+        core = self._core()
+        if core is None:
+            return
+        done_ref: list = []
+        source_url = self.current_url
+
+        def _on_done(task) -> None:
+            raw_res = None
+            ok = False
+            try:
+                if not task.IsFaulted and not task.IsCanceled:
+                    raw_res = str(task.Result or "")
+                    ok = True
+            except Exception:
+                pass
+            finally:
+                if done_ref:
+                    self._release_delegate(done_ref[0])
+
+            def _apply() -> None:
+                if self._disposing_cleanly or self.IsDisposed or not ok:
+                    return
+                parsed = parse_course_lessons_payload(raw_res)
+                if not isinstance(parsed, dict):
+                    return
+                lessons_raw = (
+                    parsed.get("lessons")
+                    if isinstance(parsed.get("lessons"), list)
+                    else []
+                )
+                first_url = normalize_course_url(parsed.get("first_lesson_url") or "")
+                first_title = str(parsed.get("first_lesson_title") or "").strip()
+                course_url = (
+                    normalize_course_url(parsed.get("course_url") or "")
+                    or source_url
+                )
+                self.course_list.update_course_lessons(
+                    course_url,
+                    lessons_raw,
+                    course_title=str(parsed.get("course_title") or ""),
+                    first_lesson_url=first_url,
+                )
+                if not first_url and lessons_raw and isinstance(lessons_raw[0], dict):
+                    first_url = normalize_course_url(lessons_raw[0].get("url") or "")
+                    if not first_title:
+                        first_title = str(lessons_raw[0].get("title") or "").strip()
+                if (
+                    first_url
+                    and is_lesson_slide_url(first_url)
+                    and canonical_course_path(first_url)
+                    != canonical_course_path(self.current_url)
+                ):
+                    self.course_list.current_lesson_url = first_url
+                    if first_title:
+                        self.course_list.current_lesson_title = first_title
+                    self.navigate(first_url)
+
+            try:
+                if self.InvokeRequired:
+                    self.BeginInvoke(WinForms.MethodInvoker(_apply))
+                else:
+                    _apply()
+            except Exception:
+                pass
+
+        try:
+            action = Action[Task[String]](_on_done)
+            done_ref.append(action)
+            self._track_delegate(action)
+            task = core.ExecuteScriptAsync(EXTRACT_COURSE_LESSONS_JS)
+            if self._ui_scheduler is not None:
+                task.ContinueWith(action, self._ui_scheduler)
+            else:
+                task.ContinueWith(action)
+        except Exception:
+            if done_ref:
+                self._release_delegate(done_ref[0])
+
+    def select_course(
+        self, url: str, title: str = "", enter_first_lesson: bool = True
+    ) -> bool:
+        """Navigate this pane to a validated EcoTek course (defaulting to its 1st lesson) or sub-lesson."""
         target = normalize_course_url(url)
         if not target:
             return False
-        self.navigate(target)
+        resolved = self.course_list.resolve_navigation_target(
+            target, title, enter_first_lesson=enter_first_lesson
+        )
+        nav_url = resolved["url"] or target
+        if resolved["needs_first_lesson_probe"]:
+            self._pending_first_lesson_course_path = canonical_course_path(nav_url)
+            self._pending_first_lesson_deadline = time.monotonic() + 15.0
+        else:
+            self._pending_first_lesson_course_path = ""
+
+        if resolved["course_url"]:
+            self.course_list.current_course_url = resolved["course_url"]
+            if resolved["course_title"]:
+                self.course_list.current_course_title = resolved["course_title"]
+        if resolved["lesson_url"]:
+            self.course_list.current_lesson_url = resolved["lesson_url"]
+            if resolved["lesson_title"]:
+                self.course_list.current_lesson_title = resolved["lesson_title"]
+        elif not is_lesson_slide_url(nav_url):
+            self.course_list.current_lesson_url = ""
+            self.course_list.current_lesson_title = ""
+
+        self.navigate(nav_url)
         return True
 
     def open_courses_home(self) -> None:
@@ -1984,9 +2106,53 @@ class AccountPane(WinForms.Panel):
                 prefix = "✓ " if is_cur else "• "
                 item = WinForms.ToolStripMenuItem(prefix + course.format_label())
                 item.Checked = is_cur
-                h = lambda s, e, u=course.url: self.select_course(u)
+                h = lambda s, e, u=course.url, t=course.title: self.select_course(
+                    u, title=t, enter_first_lesson=True
+                )
                 item.Click += h
                 self._course_menu_handlers.append(h)
+                if course.lessons:
+                    first_ls = course.lessons[0]
+                    sub_first = WinForms.ToolStripMenuItem(
+                        f"▶ Bài 1 (Mặc định): {first_ls.title}"
+                    )
+                    sub_first.Font = Font(
+                        sub_first.Font, FontStyle.Bold
+                    )
+                    h_first = (
+                        lambda s, e, lu=first_ls.url, lt=first_ls.title: self.select_course(
+                            lu, title=lt, enter_first_lesson=False
+                        )
+                    )
+                    sub_first.Click += h_first
+                    self._course_menu_handlers.append(h_first)
+                    item.DropDownItems.Add(sub_first)
+                    item.DropDownItems.Add(WinForms.ToolStripSeparator())
+
+                    for idx, lesson in enumerate(course.lessons, start=1):
+                        is_cur_ls = self.course_list.is_current_lesson(lesson)
+                        ls_prefix = "✓ " if is_cur_ls else ""
+                        sub_ls = WinForms.ToolStripMenuItem(
+                            f"{ls_prefix}{idx}. {lesson.format_label()}"
+                        )
+                        sub_ls.Checked = is_cur_ls
+                        h_ls = (
+                            lambda s, e, lu=lesson.url, lt=lesson.title: self.select_course(
+                                lu, title=lt, enter_first_lesson=False
+                            )
+                        )
+                        sub_ls.Click += h_ls
+                        self._course_menu_handlers.append(h_ls)
+                        item.DropDownItems.Add(sub_ls)
+
+                    item.DropDownItems.Add(WinForms.ToolStripSeparator())
+                    sub_ov = WinForms.ToolStripMenuItem("📋 Mở trang tổng quan môn")
+                    h_ov = lambda s, e, u=course.url, t=course.title: self.select_course(
+                        u, title=t, enter_first_lesson=False
+                    )
+                    sub_ov.Click += h_ov
+                    self._course_menu_handlers.append(h_ov)
+                    item.DropDownItems.Add(sub_ov)
                 self.courses_menu.Items.Add(item)
         elif self.course_list.loading:
             item_load = WinForms.ToolStripMenuItem("⏳ Đang tải danh sách môn học...")

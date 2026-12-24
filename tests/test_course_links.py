@@ -8,12 +8,18 @@ import unittest
 from src.course_links import (
     COURSE_POLL_JS,
     COURSES_URL,
+    EXTRACT_COURSE_LESSONS_JS,
     CourseItem,
     CourseListState,
+    LessonItem,
     build_course_kickoff_js,
     build_course_sync_async_js,
+    build_fetch_course_lessons_async_js,
+    is_course_channel_url,
+    is_lesson_slide_url,
     normalize_course_title_key,
     normalize_course_url,
+    parse_course_lessons_payload,
     parse_courses_payload,
 )
 
@@ -76,6 +82,8 @@ class TestCourseLinks(unittest.TestCase):
                 "courses": [],
                 "current_course_url": "",
                 "current_course_title": "",
+                "current_lesson_url": "",
+                "current_lesson_title": "",
                 "courses_logged_in": True,
                 "courses_loading": False,
             },
@@ -179,12 +187,111 @@ class TestCourseLinks(unittest.TestCase):
         self.assertIn("/slides/all?my=1", COURSES_URL)
         kickoff = build_course_kickoff_js(force=True)
         async_js = build_course_sync_async_js(force=False)
-        for snippet in (kickoff, COURSE_POLL_JS, async_js):
-            self.assertIn(".o_wslides_course_card", snippet)
+        for snippet in (
+            kickoff,
+            COURSE_POLL_JS,
+            async_js,
+            EXTRACT_COURSE_LESSONS_JS,
+            build_fetch_course_lessons_async_js("/slides/phap-luat-1"),
+        ):
             self.assertIn("isLoginDocument", snippet)
             self.assertIn("/slides/slide/", snippet)
+            self.assertIn(".o_wslides_slides_list", snippet)
+            self.assertIn(".o_wslides_fs_sidebar_list", snippet)
+            self.assertIn("extractLessonsFromDoc", snippet)
+            self.assertIn("first_lesson_url", snippet)
+        self.assertIn(".o_wslides_course_card", kickoff)
         self.assertIn("const force = true;", kickoff)
         self.assertTrue(async_js.startswith("async () =>"))
+
+    def test_sub_lessons_model_resolution_and_preservation(self) -> None:
+        self.assertTrue(is_course_channel_url("/slides/phap-luat-1"))
+        self.assertFalse(is_course_channel_url("/slides/all?my=1"))
+        self.assertFalse(is_course_channel_url("/slides/slide/bai-1-101"))
+        self.assertTrue(is_lesson_slide_url("/slides/slide/bai-1-101?fullscreen=1"))
+        self.assertFalse(is_lesson_slide_url("/slides/phap-luat-1"))
+
+        c = CourseItem(
+            title="Pháp luật GTĐB",
+            url="/slides/phap-luat-1",
+            lessons=[
+                {"title": "Bài 1: Khái niệm", "url": "/slides/slide/bai-1-101", "completed": True},
+                {"title": "Bài 1 dup", "url": "/slides/slide/bai-1-101/", "completed": False},
+                {"title": "Bài 2: Quy tắc", "url": "/slides/slide/bai-2-102"},
+                {"title": "Bad", "url": "javascript:alert(1)"},
+            ],
+        )
+        self.assertEqual(len(c.lessons), 2)
+        self.assertIsInstance(c.lessons[0], LessonItem)
+        self.assertEqual(
+            c.first_lesson_url,
+            "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-101",
+        )
+        self.assertEqual(c.preferred_entry_url(True), c.first_lesson_url)
+        self.assertEqual(c.preferred_entry_url(False), c.url)
+
+        st = CourseListState()
+        st.update_from_payload(
+            {
+                "status": "ready",
+                "logged_in": True,
+                "courses": [c.to_dict()],
+                "current_course_url": "/slides/phap-luat-1",
+                "current_lesson_url": "/slides/slide/bai-2-102",
+                "current_lesson_title": "Bài 2: Quy tắc",
+            }
+        )
+        self.assertTrue(st.is_current_lesson(st.courses[0].lessons[1]))
+        self.assertFalse(st.is_current_lesson(st.courses[0].lessons[0]))
+
+        # Subsequent payload omitting lessons preserves cached sub-lessons
+        st.update_from_payload(
+            {
+                "status": "ready",
+                "logged_in": True,
+                "courses": [{"title": "Pháp luật GTĐB", "url": "/slides/phap-luat-1", "progress_pct": 50}],
+            }
+        )
+        self.assertEqual(len(st.courses[0].lessons), 2)
+
+        # Resolve course -> defaults to first lesson
+        res_first = st.resolve_navigation_target("/slides/phap-luat-1", enter_first_lesson=True)
+        self.assertEqual(res_first["url"], c.first_lesson_url)
+        self.assertEqual(res_first["course_url"], c.url)
+        self.assertFalse(res_first["needs_first_lesson_probe"])
+
+        # Resolve course with enter_first_lesson=False -> stays on course overview
+        res_ov = st.resolve_navigation_target("/slides/phap-luat-1", enter_first_lesson=False)
+        self.assertEqual(res_ov["url"], c.url)
+        self.assertFalse(res_ov["needs_first_lesson_probe"])
+
+        # Resolve unknown course -> needs_first_lesson_probe=True
+        res_unknown = st.resolve_navigation_target("/slides/dao-duc-9", enter_first_lesson=True)
+        self.assertEqual(
+            res_unknown["url"],
+            "https://hoclythuyetlaixe.eco-tek.com.vn/slides/dao-duc-9",
+        )
+        self.assertTrue(res_unknown["needs_first_lesson_probe"])
+
+        # Resolve direct sub-lesson URL -> navigates directly to that sub-lesson
+        res_sub = st.resolve_navigation_target("/slides/slide/bai-2-102", enter_first_lesson=True)
+        self.assertEqual(
+            res_sub["url"],
+            "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-2-102",
+        )
+        self.assertEqual(res_sub["course_url"], c.url)
+        self.assertFalse(res_sub["needs_first_lesson_probe"])
+
+        # Merge lessons via update_course_lessons & parse_course_lessons_payload
+        parsed = parse_course_lessons_payload(
+            json.dumps({"ok": True, "lessons": [{"title": "Bài mới", "url": "/slides/slide/bai-3-103"}]})
+        )
+        self.assertTrue(parsed["ok"])
+        self.assertTrue(st.update_course_lessons("/slides/phap-luat-1", parsed["lessons"]))
+        self.assertEqual(
+            st.courses[0].first_lesson_url,
+            "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-3-103",
+        )
 
 
 if __name__ == "__main__":

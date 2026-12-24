@@ -848,9 +848,20 @@ class MobileCompanionServer:
                     apply_all = bool(body.get("apply_all", False)) or (
                         acc_id.strip().lower() == "all"
                     )
-                    res = parent._adapter.select_course(
-                        acc_id, clean_url, title, apply_all
-                    )
+                    raw_enter_first = body.get("enter_first_lesson", True)
+                    enter_first = True if raw_enter_first is None else bool(raw_enter_first)
+                    if not enter_first:
+                        res = parent._adapter.select_course(
+                            acc_id,
+                            clean_url,
+                            title,
+                            apply_all,
+                            enter_first_lesson=False,
+                        )
+                    else:
+                        res = parent._adapter.select_course(
+                            acc_id, clean_url, title, apply_all
+                        )
                     if apply_all:
                         with parent._cache_meta_lock:
                             parent._frame_cache.clear()
@@ -870,6 +881,37 @@ class MobileCompanionServer:
                         self._send_json(
                             200 if res else 400,
                             {"ok": bool(res), "url": clean_url},
+                            set_cookie_token=cookie_tok,
+                        )
+                    return
+
+                if path == "/api/courses/lessons":
+                    raw_url = str(body.get("course_url") or body.get("url") or "")
+                    clean_url = normalize_course_url(raw_url)
+                    if not clean_url:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": "invalid_course_url", "lessons": []},
+                        )
+                        return
+                    target_id = acc_id or "all"
+                    if hasattr(parent._adapter, "fetch_course_lessons"):
+                        res = parent._adapter.fetch_course_lessons(target_id, clean_url)
+                    else:
+                        res = parent._adapter.refresh_courses(target_id)
+                    if isinstance(res, dict):
+                        ok_flag = bool(res.get("ok", True))
+                        err_code = str(res.get("error") or "")
+                        status_code = (
+                            404
+                            if err_code == "account_not_found"
+                            else (200 if ok_flag else 400)
+                        )
+                        self._send_json(status_code, res, set_cookie_token=cookie_tok)
+                    else:
+                        self._send_json(
+                            200,
+                            {"ok": bool(res), "lessons": []},
                             set_cookie_token=cookie_tok,
                         )
                     return

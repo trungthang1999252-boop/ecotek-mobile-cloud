@@ -182,11 +182,23 @@ class _MobileAdapter:
         return self._form.refresh_courses_sync(acc_id)
 
     def select_course(
-        self, acc_id: str, url: str, title: str = "", apply_all: bool = False
+        self,
+        acc_id: str,
+        url: str,
+        title: str = "",
+        apply_all: bool = False,
+        enter_first_lesson: bool = True,
     ) -> dict:
         return self._form.select_course_sync(
-            acc_id, url, title=title, apply_all=apply_all
+            acc_id,
+            url,
+            title=title,
+            apply_all=apply_all,
+            enter_first_lesson=enter_first_lesson,
         )
+
+    def fetch_course_lessons(self, acc_id: str, course_url: str) -> dict:
+        return self._form.fetch_course_lessons_sync(acc_id, course_url)
 
 
 class MainForm(WinForms.Form):
@@ -1784,7 +1796,7 @@ class MainForm(WinForms.Form):
 
     def _collect_unique_courses(self) -> list[CourseItem]:
         collected: list[CourseItem] = []
-        seen_urls: set[str] = set()
+        by_url: dict[str, CourseItem] = {}
         ordered_panes: list[AccountPane] = []
         active_pane = self._panes.get(self.store.active_account_id)
         if active_pane is not None:
@@ -1796,13 +1808,28 @@ class MainForm(WinForms.Form):
         for p in ordered_panes:
             for c in p.course_list.courses:
                 clean = normalize_course_url(c.url)
-                if not clean or clean in seen_urls:
+                if not clean:
                     continue
-                seen_urls.add(clean)
-                collected.append(c)
+                existing = by_url.get(clean)
+                if existing is None:
+                    clone = CourseItem(
+                        title=c.title,
+                        url=c.url,
+                        progress_pct=c.progress_pct,
+                        completed=c.completed,
+                        lessons=list(c.lessons),
+                        first_lesson_url=c.first_lesson_url,
+                    )
+                    by_url[clean] = clone
+                    collected.append(clone)
+                elif not existing.lessons and c.lessons:
+                    existing.lessons = list(c.lessons)
+                    existing.first_lesson_url = c.first_lesson_url or c.lessons[0].url
         return collected
 
-    def select_course_for_all_open(self, url: str, title: str = "") -> int:
+    def select_course_for_all_open(
+        self, url: str, title: str = "", enter_first_lesson: bool = True
+    ) -> int:
         clean = normalize_course_url(url)
         if not clean:
             return 0
@@ -1812,7 +1839,10 @@ class MainForm(WinForms.Form):
                 continue
             match = pane.course_list.find_matching_course(clean, title)
             target = match.url if match is not None else clean
-            if pane.select_course(target):
+            eff_title = match.title if match is not None else title
+            if pane.select_course(
+                target, title=eff_title, enter_first_lesson=enter_first_lesson
+            ):
                 count += 1
         return count
 
@@ -1861,9 +1891,55 @@ class MainForm(WinForms.Form):
                 prefix = "✓ " if is_cur else "• "
                 item = WinForms.ToolStripMenuItem(prefix + course.format_label())
                 item.Checked = is_cur
-                h = lambda s, e, p=active_pane, u=course.url: p.select_course(u)
+                h = (
+                    lambda s, e, p=active_pane, u=course.url, t=course.title: p.select_course(
+                        u, title=t, enter_first_lesson=True
+                    )
+                )
                 item.Click += h
                 self._toolbar_course_handlers.append(h)
+                if course.lessons:
+                    first_ls = course.lessons[0]
+                    sub_first = WinForms.ToolStripMenuItem(
+                        f"▶ Bài 1 (Mặc định): {first_ls.title}"
+                    )
+                    sub_first.Font = Font(sub_first.Font, FontStyle.Bold)
+                    h_first = (
+                        lambda s, e, p=active_pane, lu=first_ls.url, lt=first_ls.title: p.select_course(
+                            lu, title=lt, enter_first_lesson=False
+                        )
+                    )
+                    sub_first.Click += h_first
+                    self._toolbar_course_handlers.append(h_first)
+                    item.DropDownItems.Add(sub_first)
+                    item.DropDownItems.Add(WinForms.ToolStripSeparator())
+
+                    for idx, lesson in enumerate(course.lessons, start=1):
+                        is_cur_ls = active_pane.course_list.is_current_lesson(lesson)
+                        ls_prefix = "✓ " if is_cur_ls else ""
+                        sub_ls = WinForms.ToolStripMenuItem(
+                            f"{ls_prefix}{idx}. {lesson.format_label()}"
+                        )
+                        sub_ls.Checked = is_cur_ls
+                        h_ls = (
+                            lambda s, e, p=active_pane, lu=lesson.url, lt=lesson.title: p.select_course(
+                                lu, title=lt, enter_first_lesson=False
+                            )
+                        )
+                        sub_ls.Click += h_ls
+                        self._toolbar_course_handlers.append(h_ls)
+                        item.DropDownItems.Add(sub_ls)
+
+                    item.DropDownItems.Add(WinForms.ToolStripSeparator())
+                    sub_ov = WinForms.ToolStripMenuItem("📋 Mở trang tổng quan môn")
+                    h_ov = (
+                        lambda s, e, p=active_pane, u=course.url, t=course.title: p.select_course(
+                            u, title=t, enter_first_lesson=False
+                        )
+                    )
+                    sub_ov.Click += h_ov
+                    self._toolbar_course_handlers.append(h_ov)
+                    item.DropDownItems.Add(sub_ov)
                 self.toolbar_courses_menu.Items.Add(item)
         elif active_pane.course_list.loading:
             item_load = WinForms.ToolStripMenuItem("⏳ Đang tải danh sách môn học...")
@@ -1885,11 +1961,48 @@ class MainForm(WinForms.Form):
                 sub_item = WinForms.ToolStripMenuItem(course.title)
                 h_all = (
                     lambda s, e, u=course.url, t=course.title: self.select_course_for_all_open(
-                        u, t
+                        u, t, enter_first_lesson=True
                     )
                 )
                 sub_item.Click += h_all
                 self._toolbar_course_handlers.append(h_all)
+                if course.lessons:
+                    first_ls = course.lessons[0]
+                    sub_first = WinForms.ToolStripMenuItem(
+                        f"▶ Bài 1 (Mặc định): {first_ls.title}"
+                    )
+                    sub_first.Font = Font(sub_first.Font, FontStyle.Bold)
+                    h_first_all = (
+                        lambda s, e, lu=first_ls.url, lt=first_ls.title: self.select_course_for_all_open(
+                            lu, lt, enter_first_lesson=False
+                        )
+                    )
+                    sub_first.Click += h_first_all
+                    self._toolbar_course_handlers.append(h_first_all)
+                    sub_item.DropDownItems.Add(sub_first)
+                    sub_item.DropDownItems.Add(WinForms.ToolStripSeparator())
+
+                    for idx, lesson in enumerate(course.lessons, start=1):
+                        sub_ls = WinForms.ToolStripMenuItem(f"{idx}. {lesson.title}")
+                        h_ls_all = (
+                            lambda s, e, lu=lesson.url, lt=lesson.title: self.select_course_for_all_open(
+                                lu, lt, enter_first_lesson=False
+                            )
+                        )
+                        sub_ls.Click += h_ls_all
+                        self._toolbar_course_handlers.append(h_ls_all)
+                        sub_item.DropDownItems.Add(sub_ls)
+
+                    sub_item.DropDownItems.Add(WinForms.ToolStripSeparator())
+                    sub_ov = WinForms.ToolStripMenuItem("📋 Mở trang tổng quan môn")
+                    h_ov_all = (
+                        lambda s, e, u=course.url, t=course.title: self.select_course_for_all_open(
+                            u, t, enter_first_lesson=False
+                        )
+                    )
+                    sub_ov.Click += h_ov_all
+                    self._toolbar_course_handlers.append(h_ov_all)
+                    sub_item.DropDownItems.Add(sub_ov)
                 sub_all.DropDownItems.Add(sub_item)
             if unique_courses:
                 sub_all.DropDownItems.Add(WinForms.ToolStripSeparator())
@@ -1943,8 +2056,51 @@ class MainForm(WinForms.Form):
         res = self.run_on_ui(_run, timeout=2.0)
         return res if isinstance(res, dict) else {"ok": False, "error": "ui_unavailable"}
 
+    def fetch_course_lessons_sync(self, acc_id: str, course_url: str) -> dict:
+        clean = normalize_course_url(course_url)
+        if not clean:
+            return {"ok": False, "error": "invalid_course_url", "lessons": []}
+
+        def _run() -> dict:
+            target_id = str(acc_id or "").strip()
+            candidates: list[AccountPane] = []
+            if target_id and target_id.lower() != "all":
+                p = self._panes.get(target_id)
+                if p is None or p.IsDisposed:
+                    return {"ok": False, "error": "account_not_found", "lessons": []}
+                candidates.append(p)
+            else:
+                active_p = self._panes.get(self.store.active_account_id)
+                if active_p is not None and not active_p.IsDisposed:
+                    candidates.append(active_p)
+                candidates.extend(
+                    p for p in self._panes.values() if p is not active_p and not p.IsDisposed
+                )
+            for p in candidates:
+                m = p.course_list.find_matching_course(clean)
+                if m is not None and m.lessons:
+                    return {
+                        "ok": True,
+                        "course_url": clean,
+                        "first_lesson_url": m.first_lesson_url,
+                        "lessons": [ls.to_dict() for ls in m.lessons],
+                    }
+            for p in candidates:
+                if p.is_initialized:
+                    p.sync_courses(force=True)
+                    return {"ok": True, "course_url": clean, "first_lesson_url": "", "lessons": []}
+            return {"ok": True, "course_url": clean, "first_lesson_url": "", "lessons": []}
+
+        res = self.run_on_ui(_run, timeout=2.0)
+        return res if isinstance(res, dict) else {"ok": False, "error": "ui_unavailable", "lessons": []}
+
     def select_course_sync(
-        self, acc_id: str, url: str, title: str = "", apply_all: bool = False
+        self,
+        acc_id: str,
+        url: str,
+        title: str = "",
+        apply_all: bool = False,
+        enter_first_lesson: bool = True,
     ) -> dict:
         clean = normalize_course_url(url)
         if not clean:
@@ -1955,23 +2111,29 @@ class MainForm(WinForms.Form):
         def _run() -> dict:
             if want_all:
                 open_cnt = len(self._get_open_panes())
-                cnt = self.select_course_for_all_open(clean, title)
+                cnt = self.select_course_for_all_open(
+                    clean, title, enter_first_lesson=bool(enter_first_lesson)
+                )
                 return {
                     "ok": True,
                     "applied_count": cnt,
                     "open_count": open_cnt,
                     "apply_all": True,
+                    "enter_first_lesson": bool(enter_first_lesson),
                     "url": clean,
                 }
             pane = self._panes.get(acc_id)
             if pane is None or pane.IsDisposed:
                 return {"ok": False, "error": "account_not_found"}
-            ok = pane.select_course(clean)
+            ok = pane.select_course(
+                clean, title=title, enter_first_lesson=bool(enter_first_lesson)
+            )
             return {
                 "ok": ok,
                 "applied_count": 1 if ok else 0,
                 "open_count": 1 if pane.is_initialized else 0,
                 "apply_all": False,
+                "enter_first_lesson": bool(enter_first_lesson),
                 "url": clean,
             }
 
