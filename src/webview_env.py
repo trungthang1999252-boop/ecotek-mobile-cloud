@@ -34,6 +34,7 @@ from Microsoft.Web.WebView2.Core import (  # noqa: E402, F401
     CoreWebView2,
     CoreWebView2CapturePreviewImageFormat,
     CoreWebView2Environment,
+    CoreWebView2WebErrorStatus,
 )
 from Microsoft.Web.WebView2.WinForms import (  # noqa: E402, F401
     CoreWebView2CreationProperties,

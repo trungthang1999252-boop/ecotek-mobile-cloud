@@ -84,6 +84,13 @@ def _run_smoke_test() -> int:
         "mobile_reset_all_ok": False,
         "mobile_update_app_ok": False,
         "mobile_auto_sort_ok": False,
+        "mobile_state_nav_keys_ok": False,
+        "mobile_lesson_switch_ok": False,
+        "lesson_nav_controls_ok": False,
+        "mobile_state_courses_keys_ok": False,
+        "mobile_courses_refresh_ok": False,
+        "mobile_courses_select_ok": False,
+        "course_controls_ok": False,
         "quick_expand_ok": False,
         "no_quick_tab_bar_ok": False,
         "web_boost_toggle_ok": False,
@@ -128,7 +135,7 @@ def _run_smoke_test() -> int:
                 exc.close()
             logger.info("smoke mobile 401=%s", result["mobile_auth_401_ok"])
 
-            # 2. /api/state with token -> 200 (must include elapsed_mmss)
+            # 2. /api/state with token -> 200 (must include elapsed_mmss and lesson nav keys)
             with urllib.request.urlopen(f"{base}/api/state?token={q_tok}", timeout=5) as r:
                 body = json.loads(r.read().decode("utf-8"))
                 accs = body.get("accounts") or []
@@ -136,6 +143,18 @@ def _run_smoke_test() -> int:
                     r.status == 200
                     and len(accs) == 2
                     and all("elapsed_mmss" in a for a in accs)
+                )
+                result["mobile_state_nav_keys_ok"] = bool(
+                    accs
+                    and all(
+                        "can_next_lesson" in a and "can_prev_lesson" in a for a in accs
+                    )
+                )
+                result["mobile_state_courses_keys_ok"] = bool(
+                    accs
+                    and all(
+                        "courses" in a and "current_course_url" in a for a in accs
+                    )
                 )
             logger.info("smoke mobile state=%s", result["mobile_state_ok"])
 
@@ -266,6 +285,84 @@ def _run_smoke_test() -> int:
                     and resp.get("auto_sort_by_timer") is False
                 )
             logger.info("smoke mobile auto_sort=%s", result["mobile_auto_sort_ok"])
+
+            # 13. /api/lesson_switch (single + batch apply_all) -> 200 + valid clicked/reason/apply_all fields
+            lsw_req = urllib.request.Request(
+                f"{base}/api/lesson_switch?token={q_tok}",
+                data=json.dumps({"account_id": first_acc_id, "direction": "next"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            single_lsw_ok = False
+            with urllib.request.urlopen(lsw_req, timeout=5) as r:
+                resp = json.loads(r.read().decode("utf-8"))
+                single_lsw_ok = (
+                    r.status == 200
+                    and "clicked" in resp
+                    and "reason" in resp
+                )
+            batch_lsw_req = urllib.request.Request(
+                f"{base}/api/lesson_switch?token={q_tok}",
+                data=json.dumps(
+                    {"account_id": "all", "direction": "next", "apply_all": True}
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            batch_lsw_ok = False
+            with urllib.request.urlopen(batch_lsw_req, timeout=6) as r:
+                resp = json.loads(r.read().decode("utf-8"))
+                batch_lsw_ok = (
+                    r.status == 200
+                    and resp.get("apply_all") is True
+                    and resp.get("open_count") == 2
+                    and "switched_count" in resp
+                )
+            result["mobile_lesson_switch_ok"] = bool(single_lsw_ok and batch_lsw_ok)
+            logger.info("smoke mobile lesson_switch=%s", result["mobile_lesson_switch_ok"])
+
+            # 14. /api/courses/refresh + /api/courses/select
+            cref_req = urllib.request.Request(
+                f"{base}/api/courses/refresh?token={q_tok}",
+                data=json.dumps({"account_id": first_acc_id}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(cref_req, timeout=5) as r:
+                resp = json.loads(r.read().decode("utf-8"))
+                result["mobile_courses_refresh_ok"] = r.status == 200 and bool(resp.get("ok"))
+
+            bad_sel_ok = False
+            try:
+                bad_req = urllib.request.Request(
+                    f"{base}/api/courses/select?token={q_tok}",
+                    data=json.dumps({"account_id": first_acc_id, "url": "https://evil.example/phish"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                urllib.request.urlopen(bad_req, timeout=5)
+            except urllib.error.HTTPError as exc:
+                bad_sel_ok = exc.code == 400
+                exc.close()
+
+            from src.course_links import COURSES_URL
+
+            good_req = urllib.request.Request(
+                f"{base}/api/courses/select?token={q_tok}",
+                data=json.dumps({"account_id": first_acc_id, "url": COURSES_URL}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(good_req, timeout=5) as r:
+                resp = json.loads(r.read().decode("utf-8"))
+                result["mobile_courses_select_ok"] = (
+                    bad_sel_ok and r.status == 200 and bool(resp.get("ok"))
+                )
+            logger.info(
+                "smoke mobile courses refresh=%s select=%s",
+                result["mobile_courses_refresh_ok"],
+                result["mobile_courses_select_ok"],
+            )
         except Exception as exc:
             result["errors"].append(f"Mobile HTTP verify error: {exc}")
         finally:
@@ -389,6 +486,25 @@ def _run_smoke_test() -> int:
                         result["auto_sort_toggle_ok"] = (
                             a1 != before_sort
                         ) and (a2 == before_sort)
+                        result["lesson_nav_controls_ok"] = bool(
+                            hasattr(form, "btn_lesson_next")
+                            and hasattr(form, "btn_lesson_prev")
+                            and hasattr(form, "btn_timer_switch_all")
+                            and all(
+                                form.get_pane(aid) is not None
+                                and hasattr(form.get_pane(aid), "btn_next_lesson")
+                                and hasattr(form.get_pane(aid), "btn_prev_lesson")
+                                for aid in acc_ids
+                            )
+                        )
+                        result["course_controls_ok"] = bool(
+                            hasattr(form, "btn_courses")
+                            and all(
+                                form.get_pane(aid) is not None
+                                and hasattr(form.get_pane(aid), "btn_courses")
+                                for aid in acc_ids
+                            )
+                        )
                     except Exception as exc:
                         result["errors"].append(f"Quick expand / boost error: {exc}")
 
@@ -408,6 +524,13 @@ def _run_smoke_test() -> int:
                         and result["mobile_reset_all_ok"]
                         and result["mobile_update_app_ok"]
                         and result["mobile_auto_sort_ok"]
+                        and result["mobile_state_nav_keys_ok"]
+                        and result["mobile_lesson_switch_ok"]
+                        and result["lesson_nav_controls_ok"]
+                        and result["mobile_state_courses_keys_ok"]
+                        and result["mobile_courses_refresh_ok"]
+                        and result["mobile_courses_select_ok"]
+                        and result["course_controls_ok"]
                         and result["quick_expand_ok"]
                         and result["no_quick_tab_bar_ok"]
                         and result["web_boost_toggle_ok"]

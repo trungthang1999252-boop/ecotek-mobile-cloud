@@ -24,6 +24,22 @@ from src.config_store import (
     ConfigStore,
     clamp_zoom,
 )
+from src.course_links import (
+    COURSES_URL,
+    CourseListState,
+    build_course_sync_async_js,
+    normalize_course_url,
+    parse_courses_payload,
+)
+from src.lesson_nav import (
+    LESSON_NAV_PROBE_JS,
+    LessonNavState,
+    build_lesson_nav_click_js,
+    normalize_nav_direction,
+    parse_nav_click_result,
+    parse_nav_probe_result,
+    summarize_batch_lesson_switch,
+)
 from src.lesson_timer import (
     LESSON_TIMER_PROBE_JS,
     LessonTimerState,
@@ -228,6 +244,8 @@ class CloudBrowserPane:
         self.last_activity_mono: float = time.monotonic()
 
         self.lesson_timer = LessonTimerState()
+        self.lesson_nav = LessonNavState()
+        self.course_list = CourseListState()
         self.scroll_pin = ScrollPinState()
         self.lock = asyncio.Lock()
 
@@ -473,6 +491,7 @@ class CloudBrowserPane:
             await self._save_storage_state_unlocked()
             await self._close_context_unlocked()
             self.lesson_timer.clear()
+            self.lesson_nav.clear()
             return True
 
     async def logout_tab(self) -> bool:
@@ -495,6 +514,8 @@ class CloudBrowserPane:
             except OSError:
                 pass
             self.lesson_timer.clear()
+            self.lesson_nav.clear()
+            self.course_list.clear()
             self.scroll_pin.clear()
             self.login_status = ""
             self.invalidate_frame_cache()
@@ -536,6 +557,43 @@ class CloudBrowserPane:
             self.can_go_back = bool(await page.evaluate("() => window.history.length > 1"))
         except Exception:
             pass
+        try:
+            raw_nav = await page.evaluate(LESSON_NAV_PROBE_JS)
+            self.lesson_nav.update_from_probe(parse_nav_probe_result(raw_nav))
+        except Exception:
+            pass
+        await self._sync_courses_unlocked(force=False)
+
+    async def _sync_courses_unlocked(self, force: bool = False) -> dict[str, Any]:
+        page = self.page
+        if not self.initialized or page is None or page.is_closed():
+            return {"ok": False, "error": "not_initialized"}
+        try:
+            raw = await page.evaluate(build_course_sync_async_js(force=force))
+            parsed = parse_courses_payload(raw)
+            self.course_list.update_from_payload(parsed)
+            return {
+                "ok": True,
+                "count": len(self.course_list.courses),
+                "logged_in": self.course_list.logged_in,
+            }
+        except Exception as exc:
+            logger.debug("Course sync warning for %s: %s", self.profile_name, exc)
+            return {"ok": False, "error": str(exc)}
+
+    async def refresh_courses(self) -> dict[str, Any]:
+        if not self.initialized:
+            ok, err = await self.ensure_initialized()
+            if not ok:
+                return {"ok": False, "error": err or "not_initialized"}
+        async with self.lock:
+            return await self._sync_courses_unlocked(force=True)
+
+    async def select_course(self, url: str) -> bool:
+        clean = normalize_course_url(url)
+        if not clean:
+            return False
+        return await self.navigate("goto", clean)
 
     async def capture_jpeg(
         self, max_w: int = 0, quality: int = 75
@@ -646,6 +704,57 @@ class CloudBrowserPane:
             await asyncio.sleep(0.15)
             await self._refresh_meta_and_timer()
         return True
+
+    async def switch_lesson(self, direction: str) -> dict[str, Any]:
+        norm = normalize_nav_direction(direction)
+        if norm is None:
+            return {
+                "ok": False,
+                "clicked": False,
+                "reason": "invalid_direction",
+                "label": "",
+                "direction": "",
+            }
+        clicked = False
+        res = {
+            "clicked": False,
+            "reason": "not_initialized",
+            "label": "",
+            "direction": norm,
+        }
+        async with self.lock:
+            if not self.initialized or self.page is None or self.page.is_closed():
+                return {
+                    "ok": False,
+                    "clicked": False,
+                    "reason": "not_initialized",
+                    "label": "",
+                    "direction": norm,
+                }
+            try:
+                raw = await self.page.evaluate(build_lesson_nav_click_js(norm))
+                res = parse_nav_click_result(raw)
+                clicked = bool(res.get("clicked", False))
+                if clicked:
+                    self.last_activity_mono = time.monotonic()
+                    self.invalidate_frame_cache()
+            except Exception as exc:
+                logger.debug("switch_lesson(%s) failed for %s: %s", norm, self.profile_name, exc)
+                return {
+                    "ok": False,
+                    "clicked": False,
+                    "reason": "script_error",
+                    "label": "",
+                    "direction": norm,
+                }
+        self._schedule_post_action_refresh(0.25 if clicked else 0.12)
+        return {
+            "ok": clicked,
+            "clicked": clicked,
+            "reason": str(res.get("reason") or ("ok" if clicked else "unknown")),
+            "label": str(res.get("label") or ""),
+            "direction": str(res.get("direction") or norm),
+        }
 
     async def navigate(self, action: str, url: str = "") -> bool:
         act = (action or "").lower().strip()
@@ -1066,6 +1175,16 @@ class CloudSessionManager:
                     "timer_finished": is_finished,
                     "progress_pct": progress_pct,
                     "timer_note": timer_note,
+                    **(
+                        pane.lesson_nav.to_dict()
+                        if is_init and pane is not None
+                        else LessonNavState().to_dict()
+                    ),
+                    **(
+                        pane.course_list.to_dict()
+                        if is_init and pane is not None
+                        else CourseListState().to_dict()
+                    ),
                 }
             )
 
@@ -1142,6 +1261,119 @@ class CloudSessionManager:
         if pane is None:
             return False
         return await pane.dispatch_key(key_name)
+
+    async def switch_lesson(
+        self, acc_id: str, direction: str, apply_all: bool = False
+    ) -> dict[str, Any]:
+        norm = normalize_nav_direction(direction)
+        target_id = str(acc_id or "").strip()
+        want_all = bool(apply_all) or (not target_id or target_id.lower() == "all")
+        if norm is None:
+            return {
+                "ok": False,
+                "clicked": False,
+                "apply_all": want_all,
+                "switched_count": 0,
+                "open_count": 0,
+                "skipped_count": 0,
+                "reason": "invalid_direction",
+                "label": "",
+                "direction": "",
+            }
+        if want_all:
+            open_panes: list[CloudBrowserPane] = []
+            seen_ids: set[str] = set()
+            for acc in self.store.accounts:
+                p = self._panes.get(acc.id)
+                if p is not None and p.initialized:
+                    open_panes.append(p)
+                    seen_ids.add(acc.id)
+            for aid, p in self._panes.items():
+                if aid not in seen_ids and p is not None and p.initialized:
+                    open_panes.append(p)
+            if not open_panes:
+                return summarize_batch_lesson_switch([], norm, open_count=0)
+            raw_results = await asyncio.gather(
+                *(p.switch_lesson(norm) for p in open_panes),
+                return_exceptions=True,
+            )
+            results: list[dict] = []
+            for item in raw_results:
+                if isinstance(item, dict):
+                    results.append(item)
+                else:
+                    results.append(
+                        {
+                            "clicked": False,
+                            "reason": "script_error",
+                            "direction": norm,
+                            "label": "",
+                        }
+                    )
+            return summarize_batch_lesson_switch(
+                results, norm, open_count=len(open_panes)
+            )
+
+        pane = self._panes.get(target_id)
+        if pane is None:
+            return {
+                "ok": False,
+                "clicked": False,
+                "apply_all": False,
+                "switched_count": 0,
+                "open_count": 0,
+                "skipped_count": 0,
+                "reason": "account_not_found",
+                "label": "",
+                "direction": norm,
+            }
+        res = await pane.switch_lesson(norm)
+        clicked = bool(res.get("clicked", False))
+        return {
+            **res,
+            "apply_all": False,
+            "switched_count": 1 if clicked else 0,
+            "open_count": 1,
+            "skipped_count": 0 if clicked else 1,
+        }
+
+    async def refresh_courses(self, acc_id: str) -> dict[str, Any]:
+        target_id = str(acc_id or "").strip()
+        if not target_id or target_id == "all":
+            count = 0
+            for pane in list(self._panes.values()):
+                if pane.initialized:
+                    await pane.refresh_courses()
+                    count += 1
+            return {"ok": True, "refreshed": count}
+        pane = self._panes.get(target_id)
+        if pane is None:
+            return {"ok": False, "error": "account_not_found"}
+        res = await pane.refresh_courses()
+        res.setdefault("refreshed", 1 if res.get("ok") else 0)
+        return res
+
+    async def select_course(
+        self, acc_id: str, url: str, title: str = "", apply_all: bool = False
+    ) -> dict[str, Any]:
+        clean = normalize_course_url(url)
+        if not clean:
+            return {"ok": False, "error": "invalid_course_url"}
+        if apply_all:
+            count = 0
+            for pane in list(self._panes.values()):
+                if not pane.initialized:
+                    continue
+                match = pane.course_list.find_matching_course(clean, title)
+                target = match.url if match is not None else clean
+                if await pane.select_course(target):
+                    count += 1
+            return {"ok": True, "applied_count": count, "url": clean}
+        pane = self._panes.get(acc_id)
+        if pane is None:
+            return {"ok": False, "error": "account_not_found"}
+        ok = await pane.select_course(clean)
+        return {"ok": ok, "applied_count": 1 if ok else 0, "url": clean}
 
     async def zoom_account(self, acc_id: str, delta: float) -> bool:
         acc = self.store.get_account(acc_id)

@@ -20,6 +20,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 import cloud.cloud_ui as cloud_ui_mod
 from cloud.ocr_worker import scan_image_bytes_subprocess
 from cloud.session_manager import CloudSessionManager
+from src.course_links import normalize_course_url
 from src.mobile_server import COOKIE_NAME, generate_app_icon_png
 
 _NO_STORE_HEADERS = {
@@ -475,6 +476,112 @@ def create_app(
         return _json(
             {"ok": True, "auto_sort_by_timer": enabled} if success else {"error": "failed"},
             status_code=200 if success else 400,
+            cookie_tok=cookie_tok,
+        )
+
+    @app.post("/api/lesson_switch")
+    async def api_lesson_switch(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        acc_id = str(body.get("account_id") or "").strip()
+        direction = str(body.get("direction") or "").strip().lower()
+        if direction not in ("next", "prev"):
+            return _json({"ok": False, "error": "invalid_direction"}, status_code=400, cookie_tok=cookie_tok)
+        apply_all = bool(body.get("apply_all", False)) or (
+            not acc_id or acc_id.lower() == "all"
+        )
+        try:
+            raw_res = await mgr.switch_lesson(acc_id, direction, apply_all=apply_all)
+        except TypeError:
+            raw_res = await mgr.switch_lesson(acc_id, direction)
+        if isinstance(raw_res, dict):
+            clicked = bool(raw_res.get("clicked", raw_res.get("ok", False)))
+            reason = str(raw_res.get("reason") or ("ok" if clicked else "unknown"))
+            label = str(raw_res.get("label") or "")
+            out_dir = str(raw_res.get("direction") or direction)
+            out_apply_all = bool(raw_res.get("apply_all", apply_all))
+            default_open = 0 if reason in ("no_open_accounts", "account_not_found") else 1
+            open_count = int(raw_res.get("open_count", default_open))
+            switched_count = int(raw_res.get("switched_count", 1 if clicked else 0))
+            skipped_count = int(
+                raw_res.get("skipped_count", max(0, open_count - switched_count))
+            )
+        else:
+            clicked = bool(raw_res)
+            reason = "ok" if clicked else "failed"
+            label = ""
+            out_dir = direction
+            out_apply_all = bool(apply_all)
+            open_count = 1
+            switched_count = 1 if clicked else 0
+            skipped_count = 0 if clicked else 1
+        status_code = 404 if reason == "account_not_found" else 200
+        return _json(
+            {
+                "ok": clicked,
+                "clicked": clicked,
+                "reason": reason,
+                "label": label,
+                "direction": out_dir,
+                "apply_all": out_apply_all,
+                "switched_count": switched_count,
+                "open_count": open_count,
+                "skipped_count": skipped_count,
+            },
+            status_code=status_code,
+            cookie_tok=cookie_tok,
+        )
+
+    @app.post("/api/courses/refresh")
+    async def api_courses_refresh(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        target_id = str(body.get("account_id") or "").strip() or "all"
+        res = await mgr.refresh_courses(target_id)
+        if isinstance(res, dict):
+            ok_flag = bool(res.get("ok", True))
+            err_code = str(res.get("error") or "")
+            status_code = (
+                404
+                if err_code == "account_not_found"
+                else (200 if ok_flag else 400)
+            )
+            return _json(res, status_code=status_code, cookie_tok=cookie_tok)
+        return _json({"ok": bool(res)}, cookie_tok=cookie_tok)
+
+    @app.post("/api/courses/select")
+    async def api_courses_select(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        acc_id = str(body.get("account_id") or "")
+        clean_url = normalize_course_url(str(body.get("url") or ""))
+        if not clean_url:
+            return _json(
+                {"ok": False, "error": "invalid_course_url"},
+                status_code=400,
+                cookie_tok=cookie_tok,
+            )
+        title = str(body.get("title") or "")
+        apply_all = bool(body.get("apply_all", False))
+        res = await mgr.select_course(acc_id, clean_url, title, apply_all)
+        if isinstance(res, dict):
+            ok_flag = bool(res.get("ok", False))
+            err_code = str(res.get("error") or "")
+            status_code = (
+                404
+                if err_code == "account_not_found"
+                else (200 if ok_flag else 400)
+            )
+            return _json(res, status_code=status_code, cookie_tok=cookie_tok)
+        return _json(
+            {"ok": bool(res), "url": clean_url},
+            status_code=200 if res else 400,
             cookie_tok=cookie_tok,
         )
 

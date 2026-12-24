@@ -22,6 +22,17 @@ from src.dialogs import (
     MobileShareDialog,
     ShortcutsHelpDialog,
 )
+from src.course_links import (
+    COURSES_URL,
+    CourseItem,
+    CourseListState,
+    normalize_course_url,
+)
+from src.lesson_nav import (
+    LessonNavState,
+    normalize_nav_direction,
+    summarize_batch_lesson_switch,
+)
 from src.lesson_timer import sort_accounts_by_countdown
 from src.mobile_server import MobileCompanionServer
 from src.webview_env import (
@@ -160,6 +171,23 @@ class _MobileAdapter:
         )
         return bool(res)
 
+    def switch_lesson(
+        self, acc_id: str, direction: str, apply_all: bool = False
+    ) -> dict:
+        if apply_all or not acc_id or str(acc_id).strip().lower() == "all":
+            return self._form.switch_all_open_lessons_sync(direction)
+        return self._form.switch_account_lesson_sync(acc_id, direction)
+
+    def refresh_courses(self, acc_id: str) -> dict:
+        return self._form.refresh_courses_sync(acc_id)
+
+    def select_course(
+        self, acc_id: str, url: str, title: str = "", apply_all: bool = False
+    ) -> dict:
+        return self._form.select_course_sync(
+            acc_id, url, title=title, apply_all=apply_all
+        )
+
 
 class MainForm(WinForms.Form):
     """Main application window managing multiple isolated EcoTek WebView2 sessions."""
@@ -188,6 +216,7 @@ class MainForm(WinForms.Form):
         self._elapsed_tick_count: int = 0
         self._preload_queue: list[str] = []
         self._batch_login_queue: list[tuple[str, str]] = []
+        self._batch_login_pending_ids: set[str] = set()
         self._batch_login_total: int = 0
         self._batch_login_done: int = 0
         self._quick_expanded_from: Optional[str] = None
@@ -197,6 +226,7 @@ class MainForm(WinForms.Form):
         )
         self._focus_swap_pending: bool = False
         self._last_ordered_ids: list[str] = []
+        self._toolbar_lesson_next_full: bool = True
 
         self._mobile_adapter = _MobileAdapter(self)
         self.mobile_server = MobileCompanionServer(
@@ -244,7 +274,7 @@ class MainForm(WinForms.Form):
         self._preload_timer.Tick += self._h_preload_tick
 
         self._batch_login_timer = WinForms.Timer()
-        self._batch_login_timer.Interval = 650
+        self._batch_login_timer.Interval = 800
         self._h_batch_login_tick = self._on_batch_login_tick
         self._batch_login_timer.Tick += self._h_batch_login_tick
 
@@ -532,6 +562,29 @@ class MainForm(WinForms.Form):
         self.btn_nav_home = self._make_toolbar_btn(
             "🏠", 34, "Về trang chủ EcoTek", lambda s, e: self._active_pane_action(lambda p: p.go_home())
         )
+        self.toolbar_courses_menu = WinForms.ContextMenuStrip()
+        self._toolbar_course_handlers: list = []
+        self.btn_courses = self._make_toolbar_btn(
+            "📚 Môn học ▾",
+            98,
+            "Chọn môn học EcoTek (Ctrl+Shift+C)",
+            lambda s, e: self.show_toolbar_courses_menu(),
+            bold=True,
+        )
+        self.btn_lesson_prev = self._make_toolbar_btn(
+            "⏮",
+            30,
+            "Bài trước cho TẤT CẢ TK đang mở (liên kết nút web) • Ctrl+Shift+←",
+            lambda s, e: self.switch_active_lesson("prev"),
+            bold=True,
+        )
+        self.btn_lesson_next = self._make_toolbar_btn(
+            "Bài tiếp ⏭",
+            96,
+            "Bài tiếp theo cho TẤT CẢ TK đang mở (liên kết nút web) • Ctrl+Shift+→",
+            lambda s, e: self.switch_active_lesson("next"),
+            bold=True,
+        )
 
         self.txt_url = WinForms.TextBox()
         self.txt_url.Height = 28
@@ -680,6 +733,9 @@ class MainForm(WinForms.Form):
             self.btn_nav_fwd,
             self.btn_nav_reload,
             self.btn_nav_home,
+            self.btn_courses,
+            self.btn_lesson_prev,
+            self.btn_lesson_next,
             self.txt_url,
             *self.layout_buttons.values(),
             self.btn_page_prev,
@@ -816,7 +872,7 @@ class MainForm(WinForms.Form):
         ]:
             ctrl.Location = Point(x, y_btn)
             x += ctrl.Width + gap
-        url_left = x
+        home_right = x
 
         # Right side (pack right-to-left)
         show_zoom_lbl = w >= 1260
@@ -892,12 +948,87 @@ class MainForm(WinForms.Form):
             rx -= layout_gap
         layout_left = rx - 6
 
+        # External course selector + web lesson switch buttons placed safely between Home and layout cluster
+        avail_after_home = layout_left - home_right
+        if avail_after_home >= 314:
+            self.btn_courses.Visible = True
+            self.btn_courses.Text = "📚 Môn học ▾"
+            self.btn_courses.Width = 98
+            self.btn_courses.Location = Point(home_right, y_btn)
+            cur_x = home_right + self.btn_courses.Width + 3
+            self.btn_lesson_prev.Visible = True
+            self.btn_lesson_prev.Location = Point(cur_x, y_btn)
+            self.btn_lesson_next.Visible = True
+            self.btn_lesson_next.Width = 96
+            self.btn_lesson_next.Location = Point(
+                cur_x + self.btn_lesson_prev.Width + 3, y_btn
+            )
+            self._toolbar_lesson_next_full = True
+            url_left = cur_x + self.btn_lesson_prev.Width + 3 + self.btn_lesson_next.Width + 6
+        elif avail_after_home >= 244:
+            self.btn_courses.Visible = True
+            self.btn_courses.Text = "📚 Môn"
+            self.btn_courses.Width = 64
+            self.btn_courses.Location = Point(home_right, y_btn)
+            cur_x = home_right + self.btn_courses.Width + 3
+            self.btn_lesson_prev.Visible = True
+            self.btn_lesson_prev.Location = Point(cur_x, y_btn)
+            self.btn_lesson_next.Visible = True
+            self.btn_lesson_next.Width = 96
+            self.btn_lesson_next.Location = Point(
+                cur_x + self.btn_lesson_prev.Width + 3, y_btn
+            )
+            self._toolbar_lesson_next_full = True
+            url_left = cur_x + self.btn_lesson_prev.Width + 3 + self.btn_lesson_next.Width + 6
+        elif avail_after_home >= 150:
+            self.btn_courses.Visible = True
+            self.btn_courses.Text = "📚"
+            self.btn_courses.Width = 34
+            self.btn_courses.Location = Point(home_right, y_btn)
+            cur_x = home_right + self.btn_courses.Width + 3
+            self.btn_lesson_prev.Visible = True
+            self.btn_lesson_prev.Location = Point(cur_x, y_btn)
+            self.btn_lesson_next.Visible = True
+            self.btn_lesson_next.Width = 36
+            self.btn_lesson_next.Location = Point(
+                cur_x + self.btn_lesson_prev.Width + 3, y_btn
+            )
+            self._toolbar_lesson_next_full = False
+            url_left = cur_x + self.btn_lesson_prev.Width + 3 + self.btn_lesson_next.Width + 6
+        elif avail_after_home >= 80:
+            self.btn_courses.Visible = True
+            self.btn_courses.Text = "📚"
+            self.btn_courses.Width = 34
+            self.btn_courses.Location = Point(home_right, y_btn)
+            cur_x = home_right + self.btn_courses.Width + 3
+            self.btn_lesson_prev.Visible = False
+            self.btn_lesson_next.Visible = True
+            self.btn_lesson_next.Width = 36
+            self.btn_lesson_next.Location = Point(cur_x, y_btn)
+            self._toolbar_lesson_next_full = False
+            url_left = cur_x + self.btn_lesson_next.Width + 6
+        elif avail_after_home >= 42:
+            self.btn_courses.Visible = False
+            self.btn_lesson_prev.Visible = False
+            self.btn_lesson_next.Visible = True
+            self.btn_lesson_next.Width = 36
+            self.btn_lesson_next.Location = Point(home_right, y_btn)
+            self._toolbar_lesson_next_full = False
+            url_left = home_right + self.btn_lesson_next.Width + 6
+        else:
+            self.btn_courses.Visible = False
+            self.btn_lesson_prev.Visible = False
+            self.btn_lesson_next.Visible = False
+            self._toolbar_lesson_next_full = False
+            url_left = home_right
+
         # URL box fills remaining gap safely
         url_avail = layout_left - url_left
         self.txt_url.Visible = url_avail >= 60
         if self.txt_url.Visible:
             self.txt_url.Location = Point(url_left, y_txt)
             self.txt_url.Width = url_avail
+        self._update_toolbar_lesson_nav()
 
     def _build_timer_panel(self) -> None:
         self.timer_panel = WinForms.Panel()
@@ -1010,7 +1141,7 @@ class MainForm(WinForms.Form):
 
         tp_footer = WinForms.Panel()
         tp_footer.Dock = WinForms.DockStyle.Bottom
-        tp_footer.Height = 46
+        tp_footer.Height = 82
         tp_footer.BackColor = _SIDEBAR_BG
 
         tp_div_bot = WinForms.Panel()
@@ -1018,9 +1149,30 @@ class MainForm(WinForms.Form):
         tp_div_bot.Height = 1
         tp_div_bot.BackColor = _SIDEBAR_CARD
 
+        self.btn_timer_switch_all = WinForms.Button()
+        self.btn_timer_switch_all.Text = "⏭ Chuyển bài tất cả"
+        self.btn_timer_switch_all.Location = Point(10, 8)
+        self.btn_timer_switch_all.Size = Size(218, 30)
+        self.btn_timer_switch_all.FlatStyle = WinForms.FlatStyle.Flat
+        self.btn_timer_switch_all.FlatAppearance.BorderSize = 0
+        self.btn_timer_switch_all.FlatAppearance.MouseOverBackColor = _SIDEBAR_BTN_SECONDARY
+        self.btn_timer_switch_all.BackColor = _SIDEBAR_CARD
+        self.btn_timer_switch_all.ForeColor = _SIDEBAR_MUTED
+        self.btn_timer_switch_all.Font = Font("Segoe UI", 8.5, FontStyle.Bold)
+        self.btn_timer_switch_all.Cursor = WinForms.Cursors.Hand
+        self.btn_timer_switch_all.TabStop = False
+        self.btn_timer_switch_all.Enabled = False
+        h_tsa = lambda s, e: self.switch_all_open_lessons("next")
+        self.btn_timer_switch_all.Click += h_tsa
+        self._keep_handlers.append(h_tsa)
+        self.tool_tip.SetToolTip(
+            self.btn_timer_switch_all,
+            "Chuyển bài tiếp cho tất cả tài khoản đang mở đủ điều kiện (Ctrl+Shift+→)",
+        )
+
         btn_reset_all = WinForms.Button()
         btn_reset_all.Text = "↻ Đồng bộ hết"
-        btn_reset_all.Location = Point(10, 8)
+        btn_reset_all.Location = Point(10, 44)
         btn_reset_all.Size = Size(106, 30)
         btn_reset_all.FlatStyle = WinForms.FlatStyle.Flat
         btn_reset_all.FlatAppearance.BorderSize = 0
@@ -1035,7 +1187,7 @@ class MainForm(WinForms.Form):
 
         btn_jump_long = WinForms.Button()
         btn_jump_long.Text = "⏱ Sắp xong"
-        btn_jump_long.Location = Point(122, 8)
+        btn_jump_long.Location = Point(122, 44)
         btn_jump_long.Size = Size(106, 30)
         btn_jump_long.FlatStyle = WinForms.FlatStyle.Flat
         btn_jump_long.FlatAppearance.BorderSize = 0
@@ -1049,6 +1201,7 @@ class MainForm(WinForms.Form):
         self._keep_handlers.append(h_jl)
 
         tp_footer.Controls.Add(tp_div_bot)
+        tp_footer.Controls.Add(self.btn_timer_switch_all)
         tp_footer.Controls.Add(btn_reset_all)
         tp_footer.Controls.Add(btn_jump_long)
 
@@ -1130,6 +1283,43 @@ class MainForm(WinForms.Form):
             prog_fill.BackColor = _SIDEBAR_ACCENT
             prog_bg.Controls.Add(prog_fill)
 
+            btn_courses = WinForms.Button()
+            btn_courses.Text = "📚"
+            btn_courses.Location = Point(124, 28)
+            btn_courses.Size = Size(26, 22)
+            btn_courses.FlatStyle = WinForms.FlatStyle.Flat
+            btn_courses.FlatAppearance.BorderSize = 0
+            btn_courses.FlatAppearance.MouseOverBackColor = _SIDEBAR_BTN_SECONDARY
+            btn_courses.BackColor = _SIDEBAR_CARD
+            btn_courses.ForeColor = _SIDEBAR_TEXT
+            btn_courses.Font = Font("Segoe UI", 8.25)
+            btn_courses.Cursor = WinForms.Cursors.Hand
+            btn_courses.TabStop = False
+            h_crs = lambda s, e, aid=acc.id: self._open_timer_row_courses_menu(aid)
+            btn_courses.Click += h_crs
+            self._keep_handlers.append(h_crs)
+            self.tool_tip.SetToolTip(btn_courses, "Chọn môn học EcoTek")
+
+            btn_next = WinForms.Button()
+            btn_next.Text = "⏭"
+            btn_next.Location = Point(152, 28)
+            btn_next.Size = Size(28, 22)
+            btn_next.FlatStyle = WinForms.FlatStyle.Flat
+            btn_next.FlatAppearance.BorderSize = 0
+            btn_next.FlatAppearance.MouseOverBackColor = _SIDEBAR_BTN_SECONDARY
+            btn_next.BackColor = _SIDEBAR_CARD
+            btn_next.ForeColor = _SIDEBAR_MUTED
+            btn_next.Font = Font("Segoe UI", 8.25, FontStyle.Bold)
+            btn_next.Cursor = WinForms.Cursors.Hand
+            btn_next.TabStop = False
+            btn_next.Enabled = False
+            h_next = lambda s, e: self.switch_all_open_lessons("next")
+            btn_next.Click += h_next
+            self._keep_handlers.append(h_next)
+            self.tool_tip.SetToolTip(
+                btn_next, "Chuyển bài tiếp cho tất cả tài khoản đang mở đủ điều kiện"
+            )
+
             btn_reset = WinForms.Button()
             btn_reset.Text = "↻"
             btn_reset.Location = Point(182, 28)
@@ -1157,6 +1347,8 @@ class MainForm(WinForms.Form):
             row.Controls.Add(lbl_clock)
             row.Controls.Add(lbl_status)
             row.Controls.Add(prog_bg)
+            row.Controls.Add(btn_courses)
+            row.Controls.Add(btn_next)
             row.Controls.Add(btn_reset)
             self.timer_list_panel.Controls.Add(row)
             self._timer_rows[acc.id] = {
@@ -1167,6 +1359,8 @@ class MainForm(WinForms.Form):
                 "lbl_status": lbl_status,
                 "prog_bg": prog_bg,
                 "prog_fill": prog_fill,
+                "btn_courses": btn_courses,
+                "btn_next": btn_next,
                 "btn_reset": btn_reset,
             }
 
@@ -1186,9 +1380,11 @@ class MainForm(WinForms.Form):
             row.Width = avail_w
             info["lbl_clock"].Location = Point(avail_w - 86, 5)
             info["lbl_name"].Width = max(60, avail_w - 98)
-            info["lbl_status"].Width = max(60, avail_w - 44)
-            info["prog_bg"].Width = max(60, avail_w - 44)
-            info["btn_reset"].Location = Point(avail_w - 30, 28)
+            info["lbl_status"].Width = max(54, avail_w - 96)
+            info["prog_bg"].Width = max(54, avail_w - 96)
+            info["btn_courses"].Location = Point(avail_w - 84, 28)
+            info["btn_next"].Location = Point(avail_w - 56, 28)
+            info["btn_reset"].Location = Point(avail_w - 26, 28)
             y += 64
 
     def _update_timer_rows_visuals(self) -> None:
@@ -1216,6 +1412,8 @@ class MainForm(WinForms.Form):
                 bg = _SIDEBAR_CARD
             if info["panel"].BackColor != bg:
                 info["panel"].BackColor = bg
+            if info["btn_courses"].BackColor != bg:
+                info["btn_courses"].BackColor = bg
             if info["btn_reset"].BackColor != bg:
                 info["btn_reset"].BackColor = bg
 
@@ -1290,6 +1488,52 @@ class MainForm(WinForms.Form):
             if info["prog_fill"].BackColor != fill_col:
                 info["prog_fill"].BackColor = fill_col
 
+            can_next = bool(pane is not None and pane.can_next_lesson)
+            has_next = bool(pane is not None and pane.has_next_lesson)
+            btn_next = info["btn_next"]
+            if btn_next.Enabled != can_next:
+                btn_next.Enabled = can_next
+            if can_next and is_finished:
+                next_bg = Color.FromArgb(255, 22, 163, 74)
+                next_hover = Color.FromArgb(255, 34, 197, 94)
+                next_fg = Color.White
+            elif can_next:
+                next_bg = Color.FromArgb(255, 37, 99, 235)
+                next_hover = Color.FromArgb(255, 59, 130, 246)
+                next_fg = Color.White
+            else:
+                next_bg = bg
+                next_hover = _SIDEBAR_BTN_SECONDARY
+                next_fg = Color.FromArgb(255, 100, 116, 139)
+            if btn_next.BackColor != next_bg:
+                btn_next.BackColor = next_bg
+            if btn_next.FlatAppearance.MouseOverBackColor != next_hover:
+                btn_next.FlatAppearance.MouseOverBackColor = next_hover
+            if btn_next.ForeColor != next_fg:
+                btn_next.ForeColor = next_fg
+
+            if can_next:
+                lbl_n = pane.next_lesson_label or "Bài tiếp"
+                next_tip = f"Chuyển bài tiếp cho tất cả TK đang mở đủ điều kiện ({lbl_n})"
+            elif has_next:
+                next_tip = "Nút chuyển bài trên web đang khóa (chờ hết giờ)"
+            else:
+                next_tip = "Chưa có nút chuyển bài trên trang này"
+            if getattr(btn_next, "_last_tip", "") != next_tip:
+                setattr(btn_next, "_last_tip", next_tip)
+                self.tool_tip.SetToolTip(btn_next, next_tip)
+
+            btn_crs = info["btn_courses"]
+            if pane is not None and pane.course_list.current_course_title:
+                crs_tip = f"Chọn môn học (Đang học: {pane.course_list.current_course_title})"
+            elif pane is not None and pane.course_list.courses:
+                crs_tip = f"Chọn môn học EcoTek ({len(pane.course_list.courses)} môn)"
+            else:
+                crs_tip = "Chọn môn học EcoTek"
+            if getattr(btn_crs, "_last_tip", "") != crs_tip:
+                setattr(btn_crs, "_last_tip", crs_tip)
+                self.tool_tip.SetToolTip(btn_crs, crs_tip)
+
     def _sync_reminder_buttons(self) -> None:
         current = self.store.reminder_minutes
         for val, btn in self._reminder_buttons.items():
@@ -1338,7 +1582,375 @@ class MainForm(WinForms.Form):
         pane = self._panes.get(acc_id)
         if pane is not None:
             pane.sync_lesson_timer(on_done=self._on_timer_sync_complete)
+            pane.sync_lesson_nav(on_done=self._on_nav_sync_complete)
             self._refresh_timer_views()
+
+    def _on_nav_sync_complete(self) -> None:
+        if self._closing or self.IsDisposed:
+            return
+        self._update_timer_rows_visuals()
+        self._update_active_ui()
+
+    def _get_open_panes(self) -> list[AccountPane]:
+        panes: list[AccountPane] = []
+        seen_ids: set[str] = set()
+        for acc in self.get_ordered_accounts():
+            pane = self._panes.get(acc.id)
+            if pane is not None and pane.is_initialized and not pane.IsDisposed:
+                panes.append(pane)
+                seen_ids.add(acc.id)
+        for aid, pane in self._panes.items():
+            if (
+                aid not in seen_ids
+                and pane is not None
+                and pane.is_initialized
+                and not pane.IsDisposed
+            ):
+                panes.append(pane)
+        return panes
+
+    def _on_pane_lesson_switch(self, acc_id: str, direction: str) -> None:
+        self.switch_all_open_lessons(direction)
+
+    def switch_account_lesson(self, acc_id: str, direction: str) -> bool:
+        norm = normalize_nav_direction(direction)
+        pane = self._panes.get(acc_id)
+        if norm is None or pane is None or pane.IsDisposed:
+            return False
+        return pane.click_lesson_switch(norm)
+
+    def switch_all_open_lessons(self, direction: str) -> int:
+        norm = normalize_nav_direction(direction)
+        if norm is None:
+            return 0
+        count = 0
+        for pane in self._get_open_panes():
+            if pane.click_lesson_switch(norm):
+                count += 1
+        return count
+
+    def switch_active_lesson(self, direction: str) -> bool:
+        return self.switch_all_open_lessons(direction) > 0
+
+    def switch_all_open_lessons_sync(
+        self, direction: str, timeout: float = 4.0
+    ) -> dict:
+        norm = normalize_nav_direction(direction)
+        if norm is None:
+            return {
+                "ok": False,
+                "clicked": False,
+                "apply_all": True,
+                "switched_count": 0,
+                "open_count": 0,
+                "skipped_count": 0,
+                "reason": "invalid_direction",
+                "label": "",
+                "direction": "",
+            }
+        done = threading.Event()
+        lock = threading.Lock()
+        results: list[dict] = []
+        open_count_box = [0]
+        remaining = [0]
+
+        def _kickoff() -> bool:
+            open_panes = self._get_open_panes()
+            with lock:
+                open_count_box[0] = len(open_panes)
+                remaining[0] = len(open_panes)
+            if not open_panes:
+                done.set()
+                return True
+            for pane in open_panes:
+                called = [False]
+
+                def _make_cb(flag: list[bool]):
+                    def _cb(res: dict) -> None:
+                        finish_now = False
+                        with lock:
+                            if flag[0]:
+                                return
+                            flag[0] = True
+                            if isinstance(res, dict):
+                                results.append(res)
+                            remaining[0] -= 1
+                            finish_now = remaining[0] <= 0
+                        if finish_now:
+                            done.set()
+
+                    return _cb
+
+                pane.click_lesson_switch(norm, on_done=_make_cb(called))
+            return True
+
+        started = self.run_on_ui(_kickoff, timeout=2.0)
+        if started is None:
+            return {
+                "ok": False,
+                "clicked": False,
+                "apply_all": True,
+                "switched_count": 0,
+                "open_count": 0,
+                "skipped_count": 0,
+                "reason": "ui_unavailable",
+                "label": "",
+                "direction": norm,
+            }
+        done.wait(timeout=timeout)
+        with lock:
+            snapshot = list(results)
+            total_open = open_count_box[0]
+        return summarize_batch_lesson_switch(snapshot, norm, open_count=total_open)
+
+    def switch_account_lesson_sync(
+        self, acc_id: str, direction: str, timeout: float = 3.0
+    ) -> dict:
+        norm = normalize_nav_direction(direction)
+        if norm is None:
+            return {
+                "ok": False,
+                "clicked": False,
+                "reason": "invalid_direction",
+                "label": "",
+                "direction": "",
+            }
+        done = threading.Event()
+        box: dict = {
+            "result": {
+                "clicked": False,
+                "reason": "timeout",
+                "label": "",
+                "direction": norm,
+            }
+        }
+
+        def _cb(res: dict) -> None:
+            if isinstance(res, dict):
+                box["result"] = res
+            done.set()
+
+        def _kickoff() -> bool:
+            pane = self._panes.get(acc_id)
+            if pane is None or pane.IsDisposed:
+                _cb(
+                    {
+                        "clicked": False,
+                        "reason": "account_not_found",
+                        "label": "",
+                        "direction": norm,
+                    }
+                )
+                return False
+            if not pane.is_initialized:
+                _cb(
+                    {
+                        "clicked": False,
+                        "reason": "not_initialized",
+                        "label": "",
+                        "direction": norm,
+                    }
+                )
+                return False
+            return pane.click_lesson_switch(norm, on_done=_cb)
+
+        started = self.run_on_ui(_kickoff, timeout=2.0)
+        if started is None:
+            return {
+                "ok": False,
+                "clicked": False,
+                "reason": "ui_unavailable",
+                "label": "",
+                "direction": norm,
+            }
+        done.wait(timeout=timeout)
+        res = box["result"]
+        clicked = bool(res.get("clicked", False))
+        return {
+            "ok": clicked,
+            "clicked": clicked,
+            "reason": str(res.get("reason") or ("ok" if clicked else "unknown")),
+            "label": str(res.get("label") or ""),
+            "direction": str(res.get("direction") or norm),
+        }
+
+    def _open_timer_row_courses_menu(self, acc_id: str) -> None:
+        pane = self._panes.get(acc_id)
+        info = self._timer_rows.get(acc_id)
+        if pane is None or pane.IsDisposed or info is None:
+            return
+        anchor = info.get("btn_courses")
+        pane.show_courses_menu(anchor)
+
+    def _collect_unique_courses(self) -> list[CourseItem]:
+        collected: list[CourseItem] = []
+        seen_urls: set[str] = set()
+        ordered_panes: list[AccountPane] = []
+        active_pane = self._panes.get(self.store.active_account_id)
+        if active_pane is not None:
+            ordered_panes.append(active_pane)
+        for acc in self.get_ordered_accounts():
+            p = self._panes.get(acc.id)
+            if p is not None and p is not active_pane:
+                ordered_panes.append(p)
+        for p in ordered_panes:
+            for c in p.course_list.courses:
+                clean = normalize_course_url(c.url)
+                if not clean or clean in seen_urls:
+                    continue
+                seen_urls.add(clean)
+                collected.append(c)
+        return collected
+
+    def select_course_for_all_open(self, url: str, title: str = "") -> int:
+        clean = normalize_course_url(url)
+        if not clean:
+            return 0
+        count = 0
+        for pane in self._panes.values():
+            if not pane.is_initialized or pane.IsDisposed:
+                continue
+            match = pane.course_list.find_matching_course(clean, title)
+            target = match.url if match is not None else clean
+            if pane.select_course(target):
+                count += 1
+        return count
+
+    def refresh_courses_for_all_open(self) -> int:
+        count = 0
+        for pane in self._panes.values():
+            if pane.is_initialized and not pane.IsDisposed:
+                pane.sync_courses(force=True)
+                count += 1
+        return count
+
+    def show_toolbar_courses_menu(self) -> None:
+        if self._closing or self.IsDisposed:
+            return
+        self.toolbar_courses_menu.SuspendLayout()
+        self._toolbar_course_handlers.clear()
+        self.toolbar_courses_menu.Items.Clear()
+
+        active_acc = self.store.get_account(self.store.active_account_id)
+        active_pane = (
+            self._panes.get(active_acc.id) if active_acc is not None else None
+        )
+        if active_pane is not None and active_pane.is_initialized and not active_pane.course_list.courses:
+            active_pane.sync_courses(force=False)
+
+        if active_acc is not None:
+            idx = self.store.get_index(active_acc.id) + 1
+            header = WinForms.ToolStripMenuItem(
+                f"📚 Môn học — #{idx} {active_acc.name}"
+            )
+            header.Enabled = False
+            self.toolbar_courses_menu.Items.Add(header)
+            self.toolbar_courses_menu.Items.Add(WinForms.ToolStripSeparator())
+
+        if active_pane is None:
+            item_none = WinForms.ToolStripMenuItem("Chưa có tài khoản đang chọn")
+            item_none.Enabled = False
+            self.toolbar_courses_menu.Items.Add(item_none)
+        elif not active_pane.course_list.logged_in:
+            item_out = WinForms.ToolStripMenuItem("🔒 Hãy đăng nhập EcoTek để xem môn học")
+            item_out.Enabled = False
+            self.toolbar_courses_menu.Items.Add(item_out)
+        elif active_pane.course_list.courses:
+            for course in active_pane.course_list.courses:
+                is_cur = active_pane.course_list.is_current(course)
+                prefix = "✓ " if is_cur else "• "
+                item = WinForms.ToolStripMenuItem(prefix + course.format_label())
+                item.Checked = is_cur
+                h = lambda s, e, p=active_pane, u=course.url: p.select_course(u)
+                item.Click += h
+                self._toolbar_course_handlers.append(h)
+                self.toolbar_courses_menu.Items.Add(item)
+        elif active_pane.course_list.loading:
+            item_load = WinForms.ToolStripMenuItem("⏳ Đang tải danh sách môn học...")
+            item_load.Enabled = False
+            self.toolbar_courses_menu.Items.Add(item_load)
+        else:
+            item_empty = WinForms.ToolStripMenuItem("Chưa có danh sách môn — bấm Tải lại bên dưới")
+            item_empty.Enabled = False
+            self.toolbar_courses_menu.Items.Add(item_empty)
+
+        open_panes = [p for p in self._panes.values() if p.is_initialized and not p.IsDisposed]
+        unique_courses = self._collect_unique_courses()
+        if len(open_panes) >= 2 and unique_courses:
+            self.toolbar_courses_menu.Items.Add(WinForms.ToolStripSeparator())
+            sub_all = WinForms.ToolStripMenuItem(
+                f"⚡ Mở môn cho TẤT CẢ ({len(open_panes)} TK đã mở)"
+            )
+            for course in unique_courses:
+                sub_item = WinForms.ToolStripMenuItem(course.title)
+                h_all = (
+                    lambda s, e, u=course.url, t=course.title: self.select_course_for_all_open(
+                        u, t
+                    )
+                )
+                sub_item.Click += h_all
+                self._toolbar_course_handlers.append(h_all)
+                sub_all.DropDownItems.Add(sub_item)
+            self.toolbar_courses_menu.Items.Add(sub_all)
+
+        self.toolbar_courses_menu.Items.Add(WinForms.ToolStripSeparator())
+        if active_pane is not None:
+            item_home = WinForms.ToolStripMenuItem("📋 Mở trang danh sách môn học (EcoTek)")
+            h_home = lambda s, e, p=active_pane: p.open_courses_home()
+            item_home.Click += h_home
+            self._toolbar_course_handlers.append(h_home)
+            self.toolbar_courses_menu.Items.Add(item_home)
+
+        item_ref = WinForms.ToolStripMenuItem("↻ Tải lại danh sách môn học")
+        h_ref = lambda s, e: self.refresh_courses_for_all_open()
+        item_ref.Click += h_ref
+        self._toolbar_course_handlers.append(h_ref)
+        self.toolbar_courses_menu.Items.Add(item_ref)
+
+        self.toolbar_courses_menu.ResumeLayout(True)
+        anchor = (
+            self.btn_courses
+            if self.btn_courses.Visible
+            else (self.toolbar_panel if self.toolbar_panel.Visible else self)
+        )
+        self.toolbar_courses_menu.Show(anchor, Point(0, anchor.Height))
+
+    def refresh_courses_sync(self, acc_id: str) -> dict:
+        def _run() -> dict:
+            target_id = str(acc_id or "").strip()
+            if not target_id or target_id == "all":
+                cnt = self.refresh_courses_for_all_open()
+                return {"ok": True, "refreshed": cnt}
+            pane = self._panes.get(target_id)
+            if pane is None or pane.IsDisposed:
+                return {"ok": False, "error": "account_not_found"}
+            if pane.is_initialized:
+                pane.sync_courses(force=True)
+                return {"ok": True, "refreshed": 1}
+            return {"ok": True, "refreshed": 0}
+
+        res = self.run_on_ui(_run, timeout=2.0)
+        return res if isinstance(res, dict) else {"ok": False, "error": "ui_unavailable"}
+
+    def select_course_sync(
+        self, acc_id: str, url: str, title: str = "", apply_all: bool = False
+    ) -> dict:
+        clean = normalize_course_url(url)
+        if not clean:
+            return {"ok": False, "error": "invalid_course_url"}
+
+        def _run() -> dict:
+            if apply_all:
+                cnt = self.select_course_for_all_open(clean, title)
+                return {"ok": True, "applied_count": cnt, "url": clean}
+            pane = self._panes.get(acc_id)
+            if pane is None or pane.IsDisposed:
+                return {"ok": False, "error": "account_not_found"}
+            ok = pane.select_course(clean)
+            return {"ok": ok, "applied_count": 1 if ok else 0, "url": clean}
+
+        res = self.run_on_ui(_run, timeout=2.5)
+        return res if isinstance(res, dict) else {"ok": False, "error": "ui_unavailable"}
 
     def _refresh_timer_views(self) -> None:
         if self._closing or self.IsDisposed:
@@ -1420,6 +2032,7 @@ class MainForm(WinForms.Form):
         for pane in self._panes.values():
             if pane.is_initialized:
                 pane.sync_lesson_timer(on_done=self._on_timer_sync_complete)
+                pane.sync_lesson_nav(on_done=self._on_nav_sync_complete)
                 if self.store.pin_scroll_enabled:
                     pane.capture_scroll_pin()
         return True
@@ -1452,6 +2065,22 @@ class MainForm(WinForms.Form):
         self.ctx_menu.Items.Add(WinForms.ToolStripSeparator())
         add_item("reload", "Tải lại trang", lambda s, e: self._ctx_reload())
         add_item("home", "Về trang chủ EcoTek", lambda s, e: self._ctx_home())
+        add_item("courses", "📚 Chọn môn học...", lambda s, e: self._ctx_courses())
+        add_item(
+            "next_lesson",
+            "⏭ Bài tiếp riêng TK này (web)",
+            lambda s, e: self._ctx_lesson_switch("next"),
+        )
+        add_item(
+            "prev_lesson",
+            "⏮ Bài trước riêng TK này (web)",
+            lambda s, e: self._ctx_lesson_switch("prev"),
+        )
+        add_item(
+            "auto_login",
+            "🔐 Đăng nhập tự động lại (CCCD)",
+            lambda s, e: self._ctx_auto_login(),
+        )
         add_item("mute", "Tắt / Bật tiếng", lambda s, e: self._ctx_toggle_mute())
         self.ctx_menu.Items.Add(WinForms.ToolStripSeparator())
         add_item("move_up", "Di chuyển lên", lambda s, e: self._ctx_move(-1))
@@ -1476,6 +2105,7 @@ class MainForm(WinForms.Form):
             on_zoom_delta=self._on_pane_zoom_delta,
             on_shortcut=self._handle_shortcut_keyevent,
             on_initialized=self._on_pane_initialized,
+            on_lesson_switch=self._on_pane_lesson_switch,
         )
         pane.attach_tooltip(self.tool_tip)
         pane.set_pin_scroll_enabled(self.store.pin_scroll_enabled)
@@ -1756,6 +2386,9 @@ class MainForm(WinForms.Form):
         muted = pane.is_muted if pane is not None else acc.muted
 
         self.ctx_items["copy_note"].Enabled = bool(acc.note)
+        self.ctx_items["next_lesson"].Enabled = bool(pane is not None and pane.can_next_lesson)
+        self.ctx_items["prev_lesson"].Enabled = bool(pane is not None and pane.can_prev_lesson)
+        self.ctx_items["auto_login"].Enabled = bool(acc.effective_cccd)
         self.ctx_items["mute"].Text = "Bật tiếng" if muted else "Tắt tiếng"
         self.ctx_items["move_up"].Enabled = idx > 0
         self.ctx_items["move_down"].Enabled = 0 <= idx < len(self.store.accounts) - 1
@@ -1793,6 +2426,39 @@ class MainForm(WinForms.Form):
         pane = self._panes.get(self._context_target_id)
         if pane is not None:
             pane.go_home()
+
+    def _ctx_courses(self) -> None:
+        pane = self._panes.get(self._context_target_id)
+        if pane is None or pane.IsDisposed:
+            return
+        if pane.Visible:
+            anchor = pane.btn_courses if pane.btn_courses.Visible else pane
+        else:
+            anchor = self.btn_courses if self.btn_courses.Visible else self.toolbar_panel
+        pane.show_courses_menu(anchor)
+
+    def _ctx_lesson_switch(self, direction: str) -> None:
+        if self._context_target_id:
+            self.switch_account_lesson(self._context_target_id, direction)
+
+    def _ctx_auto_login(self) -> None:
+        acc = self.store.get_account(self._context_target_id)
+        pane = self._panes.get(self._context_target_id)
+        if acc is None or pane is None or pane.IsDisposed:
+            return
+        cccd = acc.effective_cccd
+        if not cccd:
+            return
+        self._batch_login_pending_ids.discard(acc.id)
+        vp_w = max(900, int(self.viewport_panel.ClientSize.Width))
+        vp_h = max(600, int(self.viewport_panel.ClientSize.Height))
+        if pane.Width < 200 or pane.Height < 200:
+            pane.Bounds = Rectangle(0, 0, vp_w, vp_h)
+        was_visible = pane.Visible
+        pane.Visible = True
+        pane.start_auto_login(cccd)
+        if not was_visible:
+            self._bring_visible_panes_to_front()
 
     def _ctx_toggle_mute(self) -> None:
         self._toggle_account_mute(self._context_target_id)
@@ -1832,6 +2498,12 @@ class MainForm(WinForms.Form):
         if ans != WinForms.DialogResult.Yes:
             return
 
+        self._preload_queue = [aid for aid in self._preload_queue if aid != acc.id]
+        self._batch_login_queue = [
+            (aid, code) for aid, code in self._batch_login_queue if aid != acc.id
+        ]
+        self._batch_login_pending_ids.discard(acc.id)
+
         pane = self._panes.pop(acc.id, None)
         if pane is not None:
             try:
@@ -1859,6 +2531,9 @@ class MainForm(WinForms.Form):
     # ------------------------------------------------------------------
     # Layout & Switching Engine
     # ------------------------------------------------------------------
+    def _is_deferred_for_batch_login(self, acc_id: str) -> bool:
+        return acc_id in self._batch_login_pending_ids
+
     def layout_panes(self) -> None:
         if self._closing or self.IsDisposed:
             return
@@ -1902,7 +2577,7 @@ class MainForm(WinForms.Form):
             for aid, pane in self._panes.items():
                 if aid in visible_ids:
                     pane.Visible = True
-                    if self._form_shown:
+                    if self._form_shown and not self._is_deferred_for_batch_login(aid):
                         pane.ensure_initialized()
                 elif pane.Visible:
                     pane.Visible = False
@@ -1932,7 +2607,7 @@ class MainForm(WinForms.Form):
                 pane.set_web_button_boost(False)
                 pane.Visible = True
                 pane.BringToFront()
-                if self._form_shown:
+                if self._form_shown and not self._is_deferred_for_batch_login(pane.account_id):
                     pane.ensure_initialized()
         elif mode == "focus":
             gap = _GRID_GAP
@@ -1949,7 +2624,9 @@ class MainForm(WinForms.Form):
                         main_pane.update_header_density()
                         main_pane.Visible = True
                         main_pane.BringToFront()
-                        if self._form_shown:
+                        if self._form_shown and not self._is_deferred_for_batch_login(
+                            main_pane.account_id
+                        ):
                             main_pane.ensure_initialized()
                 else:
                     side_cols = 1 if len(side_accounts) <= 3 else 2
@@ -1974,7 +2651,9 @@ class MainForm(WinForms.Form):
                         main_pane.update_header_density()
                         main_pane.Visible = True
                         main_pane.BringToFront()
-                        if self._form_shown:
+                        if self._form_shown and not self._is_deferred_for_batch_login(
+                            main_pane.account_id
+                        ):
                             main_pane.ensure_initialized()
 
                     side_x0 = gap + main_w + gap
@@ -2000,7 +2679,9 @@ class MainForm(WinForms.Form):
                         pane.update_header_density()
                         pane.Visible = True
                         pane.BringToFront()
-                        if self._form_shown:
+                        if self._form_shown and not self._is_deferred_for_batch_login(
+                            pane.account_id
+                        ):
                             pane.ensure_initialized()
         else:
             gap = _GRID_GAP
@@ -2027,7 +2708,9 @@ class MainForm(WinForms.Form):
                 pane.update_header_density()
                 pane.Visible = True
                 pane.BringToFront()
-                if self._form_shown:
+                if self._form_shown and not self._is_deferred_for_batch_login(
+                    pane.account_id
+                ):
                     pane.ensure_initialized()
 
         self.viewport_panel.ResumeLayout(True)
@@ -2272,6 +2955,7 @@ class MainForm(WinForms.Form):
                 and not pane.is_initialized
                 and not pane._init_started
                 and acc.id not in self._preload_queue
+                and not self._is_deferred_for_batch_login(acc.id)
             ):
                 self._preload_queue.append(acc.id)
         if self._preload_queue:
@@ -2286,6 +2970,8 @@ class MainForm(WinForms.Form):
             return
         while self._preload_queue:
             aid = self._preload_queue.pop(0)
+            if self._is_deferred_for_batch_login(aid):
+                continue
             pane = self._panes.get(aid)
             if pane is None or pane.is_initialized or pane._init_started:
                 continue
@@ -2339,6 +3025,7 @@ class MainForm(WinForms.Form):
         for aid, pane in self._panes.items():
             if pane.is_initialized and pane.consume_fast_timer_sync():
                 pane.sync_lesson_timer(on_done=self._on_timer_sync_complete)
+                pane.sync_lesson_nav(on_done=self._on_nav_sync_complete)
                 fast_synced_ids.add(aid)
         self._apply_timer_sort_if_needed()
         self._update_timer_rows_visuals()
@@ -2350,6 +3037,7 @@ class MainForm(WinForms.Form):
                 if pane.is_initialized:
                     if aid not in fast_synced_ids:
                         pane.sync_lesson_timer(on_done=self._on_timer_sync_complete)
+                        pane.sync_lesson_nav(on_done=self._on_nav_sync_complete)
                     if self.store.pin_scroll_enabled:
                         pane.capture_scroll_pin()
         if self._elapsed_tick_count % 5 == 0:
@@ -2450,6 +3138,7 @@ class MainForm(WinForms.Form):
                 for aid, code in self._batch_login_queue
                 if aid not in removed_set
             ]
+            self._batch_login_pending_ids.difference_update(removed_set)
             for rid in removed_ids:
                 pane = self._panes.pop(rid, None)
                 if pane is not None:
@@ -2466,6 +3155,35 @@ class MainForm(WinForms.Form):
             else:
                 pane.update_metadata(idx, acc)
 
+        new_queue: list[tuple[str, str]] = []
+        seen_cccds: set[str] = set()
+        seen_ids: set[str] = set()
+        for acc in batch_accounts:
+            cccd = acc.effective_cccd
+            if len(cccd) != 12 or cccd in seen_cccds or acc.id in seen_ids:
+                continue
+            seen_cccds.add(cccd)
+            seen_ids.add(acc.id)
+            new_queue.append((acc.id, cccd))
+
+        for prev_aid, prev_cccd in self._batch_login_queue:
+            if (
+                prev_aid not in seen_ids
+                and prev_cccd not in seen_cccds
+                and prev_aid in self._panes
+            ):
+                seen_ids.add(prev_aid)
+                seen_cccds.add(prev_cccd)
+                new_queue.append((prev_aid, prev_cccd))
+
+        self._batch_login_timer.Stop()
+        self._batch_login_queue = new_queue
+        self._batch_login_pending_ids = {aid for aid, _ in self._batch_login_queue}
+        for aid, cccd in self._batch_login_queue:
+            pane = self._panes.get(aid)
+            if pane is not None and not pane.IsDisposed:
+                pane.prepare_batch_login(cccd)
+
         if auto_layout:
             target_mode = self._best_layout_for_count(len(batch_accounts))
             self._quick_expanded_from = None
@@ -2481,23 +3199,14 @@ class MainForm(WinForms.Form):
         self.layout_panes()
         self._update_active_ui()
 
-        self._batch_login_queue = []
-        seen_cccds: set[str] = set()
-        seen_ids: set[str] = set()
-        for acc in batch_accounts:
-            cccd = acc.effective_cccd
-            if len(cccd) != 12 or cccd in seen_cccds or acc.id in seen_ids:
-                continue
-            seen_cccds.add(cccd)
-            seen_ids.add(acc.id)
-            self._batch_login_queue.append((acc.id, cccd))
-
+        launched_ids = [aid for aid, _ in self._batch_login_queue]
         self._batch_login_total = len(self._batch_login_queue)
         self._batch_login_done = 0
         if self._batch_login_queue:
-            self._update_batch_login_btn_status()
-            self._batch_login_timer.Start()
-        return [aid for aid, _ in self._batch_login_queue]
+            self._dispatch_next_batch_login()
+            if self._batch_login_queue:
+                self._batch_login_timer.Start()
+        return launched_ids
 
     def _update_batch_login_btn_status(self) -> None:
         if self.IsDisposed:
@@ -2508,16 +3217,14 @@ class MainForm(WinForms.Form):
             )
             self.btn_batch_img_login.Width = 96
 
-    def _on_batch_login_tick(self, sender, args) -> None:
-        if self._closing or self.IsDisposed:
-            self._batch_login_timer.Stop()
-            return
+    def _dispatch_next_batch_login(self) -> None:
         if not self._batch_login_queue:
             self._batch_login_timer.Stop()
             self._layout_toolbar_controls()
             return
 
         aid, cccd = self._batch_login_queue.pop(0)
+        self._batch_login_pending_ids.discard(aid)
         self._batch_login_done += 1
         pane = self._panes.get(aid)
         if pane is not None and not pane.IsDisposed:
@@ -2535,6 +3242,12 @@ class MainForm(WinForms.Form):
         if not self._batch_login_queue:
             self._batch_login_timer.Stop()
             self._layout_toolbar_controls()
+
+    def _on_batch_login_tick(self, sender, args) -> None:
+        if self._closing or self.IsDisposed:
+            self._batch_login_timer.Stop()
+            return
+        self._dispatch_next_batch_login()
 
     def show_help_dialog(self) -> None:
         dlg = ShortcutsHelpDialog(self)
@@ -2660,6 +3373,16 @@ class MainForm(WinForms.Form):
                         "timer_finished": is_finished,
                         "progress_pct": progress_pct,
                         "timer_note": timer_note,
+                        **(
+                            pane.lesson_nav.to_dict()
+                            if (pane is not None and is_init)
+                            else LessonNavState().to_dict()
+                        ),
+                        **(
+                            pane.course_list.to_dict()
+                            if (pane is not None and is_init)
+                            else CourseListState().to_dict()
+                        ),
                     }
                 )
             return {
@@ -2861,6 +3584,107 @@ class MainForm(WinForms.Form):
         self.store.save()
         self._update_all_card_visuals()
 
+    def _update_toolbar_lesson_nav(self) -> None:
+        if self.IsDisposed:
+            return
+        open_panes = self._get_open_panes()
+        open_count = len(open_panes)
+        ready_prev = sum(1 for p in open_panes if p.can_prev_lesson)
+        ready_next = sum(1 for p in open_panes if p.can_next_lesson)
+        done_ready_next = sum(
+            1 for p in open_panes if p.can_next_lesson and p.is_lesson_finished()
+        )
+        any_has_next = any(p.has_next_lesson for p in open_panes)
+
+        can_prev_any = ready_prev > 0
+        self.btn_lesson_prev.Enabled = can_prev_any
+        self.btn_lesson_prev.BackColor = _TOOLBAR_BTN_BG
+        self.btn_lesson_prev.FlatAppearance.BorderColor = _TOOLBAR_BORDER
+        if can_prev_any:
+            self.btn_lesson_prev.ForeColor = _TOOLBAR_TEXT
+            self.btn_lesson_prev.FlatAppearance.MouseOverBackColor = _TOOLBAR_BTN_HOVER
+            prev_tip = f"Chuyển bài trước cho TẤT CẢ TK đang mở ({ready_prev}/{open_count} sẵn sàng) • Ctrl+Shift+←"
+        else:
+            self.btn_lesson_prev.ForeColor = _SIDEBAR_MUTED
+            self.btn_lesson_prev.FlatAppearance.MouseOverBackColor = _TOOLBAR_BTN_BG
+            prev_tip = "Bài trước cho TẤT CẢ TK đang mở (chưa có TK sẵn sàng) • Ctrl+Shift+←"
+        if getattr(self.btn_lesson_prev, "_last_tip", "") != prev_tip:
+            setattr(self.btn_lesson_prev, "_last_tip", prev_tip)
+            self.tool_tip.SetToolTip(self.btn_lesson_prev, prev_tip)
+
+        can_next_any = ready_next > 0
+        self.btn_lesson_next.Enabled = can_next_any
+        if can_next_any and done_ready_next > 0:
+            n_bg = Color.FromArgb(255, 22, 163, 74)
+            n_hover = Color.FromArgb(255, 21, 128, 61)
+            n_border = n_bg
+            n_fg = Color.White
+        elif can_next_any:
+            n_bg = _TOOLBAR_BTN_ACTIVE
+            n_hover = Color.FromArgb(255, 29, 78, 216)
+            n_border = _TOOLBAR_BTN_ACTIVE
+            n_fg = Color.White
+        else:
+            n_bg = _TOOLBAR_BTN_BG
+            n_hover = _TOOLBAR_BTN_BG
+            n_border = _TOOLBAR_BORDER
+            n_fg = _SIDEBAR_MUTED
+        self.btn_lesson_next.BackColor = n_bg
+        self.btn_lesson_next.ForeColor = n_fg
+        self.btn_lesson_next.FlatAppearance.BorderColor = n_border
+        self.btn_lesson_next.FlatAppearance.MouseOverBackColor = n_hover
+        if getattr(self, "_toolbar_lesson_next_full", True):
+            want_txt = (
+                f"Bài tiếp ({ready_next}) ⏭"
+                if (open_count > 1 and can_next_any)
+                else "Bài tiếp ⏭"
+            )
+        else:
+            want_txt = "⏭"
+        if self.btn_lesson_next.Text != want_txt:
+            self.btn_lesson_next.Text = want_txt
+        if can_next_any:
+            next_tip = f"Chuyển bài tiếp cho TẤT CẢ TK đang mở ({ready_next}/{open_count} sẵn sàng) • Ctrl+Shift+→"
+        elif any_has_next:
+            next_tip = "Nút chuyển bài trên các TK đang khóa (chờ hết giờ) • Ctrl+Shift+→"
+        elif open_count == 0:
+            next_tip = "Chuyển bài tiếp cho TẤT CẢ TK đang mở (chưa có TK nào mở) • Ctrl+Shift+→"
+        else:
+            next_tip = "Bài tiếp cho TẤT CẢ TK đang mở (chưa phát hiện nút) • Ctrl+Shift+→"
+        if getattr(self.btn_lesson_next, "_last_tip", "") != next_tip:
+            setattr(self.btn_lesson_next, "_last_tip", next_tip)
+            self.tool_tip.SetToolTip(self.btn_lesson_next, next_tip)
+
+        if hasattr(self, "btn_timer_switch_all"):
+            btn_all = self.btn_timer_switch_all
+            if btn_all.Enabled != can_next_any:
+                btn_all.Enabled = can_next_any
+            want_all_txt = (
+                f"⏭ Chuyển hết ({ready_next}/{open_count})"
+                if can_next_any
+                else "⏭ Chuyển bài tất cả"
+            )
+            if btn_all.Text != want_all_txt:
+                btn_all.Text = want_all_txt
+            if can_next_any and done_ready_next > 0:
+                all_bg = Color.FromArgb(255, 22, 163, 74)
+                all_hover = Color.FromArgb(255, 34, 197, 94)
+                all_fg = Color.White
+            elif can_next_any:
+                all_bg = Color.FromArgb(255, 37, 99, 235)
+                all_hover = Color.FromArgb(255, 59, 130, 246)
+                all_fg = Color.White
+            else:
+                all_bg = _SIDEBAR_CARD
+                all_hover = _SIDEBAR_BTN_SECONDARY
+                all_fg = _SIDEBAR_MUTED
+            if btn_all.BackColor != all_bg:
+                btn_all.BackColor = all_bg
+            if btn_all.FlatAppearance.MouseOverBackColor != all_hover:
+                btn_all.FlatAppearance.MouseOverBackColor = all_hover
+            if btn_all.ForeColor != all_fg:
+                btn_all.ForeColor = all_fg
+
     def _update_active_ui(self) -> None:
         pane = self._panes.get(self.store.active_account_id)
         if pane is not None:
@@ -2875,6 +3699,19 @@ class MainForm(WinForms.Form):
         else:
             self.btn_nav_back.Enabled = False
             self.btn_nav_fwd.Enabled = False
+
+        self._update_toolbar_lesson_nav()
+
+        cur_course = pane.course_list.current_course_title if pane is not None else ""
+        if cur_course:
+            crs_tip = f"Môn hiện tại: {cur_course} • Bấm để chọn/đổi môn (Ctrl+Shift+C)"
+        elif pane is not None and pane.course_list.courses:
+            crs_tip = f"Chọn môn học EcoTek ({len(pane.course_list.courses)} môn) • Ctrl+Shift+C"
+        else:
+            crs_tip = "Chọn môn học EcoTek (Ctrl+Shift+C)"
+        if getattr(self.btn_courses, "_last_tip", "") != crs_tip:
+            setattr(self.btn_courses, "_last_tip", crs_tip)
+            self.tool_tip.SetToolTip(self.btn_courses, crs_tip)
 
     # ------------------------------------------------------------------
     # Callbacks from AccountPane & Form events
@@ -2911,6 +3748,8 @@ class MainForm(WinForms.Form):
             self._update_timer_rows_visuals()
             if acc_id == self.store.active_account_id:
                 self._update_active_ui()
+            else:
+                self._update_toolbar_lesson_nav()
 
         if self.InvokeRequired:
             self.BeginInvoke(WinForms.MethodInvoker(_apply))
@@ -3088,6 +3927,23 @@ class MainForm(WinForms.Form):
                 args.SuppressKeyPress = True
                 return
 
+        if shift and not alt and key == WinForms.Keys.C:
+            self.show_toolbar_courses_menu()
+            args.Handled = True
+            args.SuppressKeyPress = True
+            return
+
+        if shift and not alt and key == WinForms.Keys.Left:
+            self.switch_active_lesson("prev")
+            args.Handled = True
+            args.SuppressKeyPress = True
+            return
+        if shift and not alt and key == WinForms.Keys.Right:
+            self.switch_active_lesson("next")
+            args.Handled = True
+            args.SuppressKeyPress = True
+            return
+
         if (alt and key == WinForms.Keys.Left) or (not alt and key == WinForms.Keys.PageUp):
             self.cycle_account(-1)
             args.Handled = True
@@ -3163,3 +4019,8 @@ class MainForm(WinForms.Form):
         for pane in list(self._panes.values()):
             pane.dispose_clean()
         self._panes.clear()
+        try:
+            self._toolbar_course_handlers.clear()
+            self.toolbar_courses_menu.Dispose()
+        except Exception:
+            pass

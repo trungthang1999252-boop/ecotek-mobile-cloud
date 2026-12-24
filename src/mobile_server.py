@@ -19,6 +19,7 @@ from typing import Optional
 from PIL import Image, ImageDraw
 import qrcode
 
+from src.course_links import normalize_course_url
 import src.mobile_ui as mobile_ui_mod
 
 logger = logging.getLogger(__name__)
@@ -755,6 +756,120 @@ class MobileCompanionServer:
                         {"ok": success, "auto_sort_by_timer": enabled} if success else {"error": "failed"},
                         set_cookie_token=cookie_tok,
                     )
+                    return
+
+                if path == "/api/lesson_switch":
+                    direction = str(body.get("direction") or "").strip().lower()
+                    if direction not in ("next", "prev"):
+                        self._send_json(400, {"ok": False, "error": "invalid_direction"})
+                        return
+                    target_id = acc_id.strip()
+                    apply_all = bool(body.get("apply_all", False)) or (
+                        not target_id or target_id.lower() == "all"
+                    )
+                    try:
+                        raw_res = parent._adapter.switch_lesson(
+                            target_id, direction, apply_all=apply_all
+                        )
+                    except TypeError:
+                        raw_res = parent._adapter.switch_lesson(target_id, direction)
+                    if isinstance(raw_res, dict):
+                        clicked = bool(raw_res.get("clicked", raw_res.get("ok", False)))
+                        reason = str(raw_res.get("reason") or ("ok" if clicked else "unknown"))
+                        label = str(raw_res.get("label") or "")
+                        out_dir = str(raw_res.get("direction") or direction)
+                        out_apply_all = bool(raw_res.get("apply_all", apply_all))
+                        default_open = 0 if reason in ("no_open_accounts", "account_not_found") else 1
+                        open_count = int(raw_res.get("open_count", default_open))
+                        switched_count = int(raw_res.get("switched_count", 1 if clicked else 0))
+                        skipped_count = int(
+                            raw_res.get("skipped_count", max(0, open_count - switched_count))
+                        )
+                    else:
+                        clicked = bool(raw_res)
+                        reason = "ok" if clicked else "failed"
+                        label = ""
+                        out_dir = direction
+                        out_apply_all = bool(apply_all)
+                        open_count = 1
+                        switched_count = 1 if clicked else 0
+                        skipped_count = 0 if clicked else 1
+                    if out_apply_all:
+                        with parent._cache_meta_lock:
+                            parent._frame_cache.clear()
+                            parent._resized_cache.clear()
+                    else:
+                        parent._invalidate_cache(target_id)
+                    status_code = 404 if reason == "account_not_found" else 200
+                    self._send_json(
+                        status_code,
+                        {
+                            "ok": clicked,
+                            "clicked": clicked,
+                            "reason": reason,
+                            "label": label,
+                            "direction": out_dir,
+                            "apply_all": out_apply_all,
+                            "switched_count": switched_count,
+                            "open_count": open_count,
+                            "skipped_count": skipped_count,
+                        },
+                        set_cookie_token=cookie_tok,
+                    )
+                    return
+
+                if path == "/api/courses/refresh":
+                    target_id = acc_id or "all"
+                    res = parent._adapter.refresh_courses(target_id)
+                    if isinstance(res, dict):
+                        ok_flag = bool(res.get("ok", True))
+                        err_code = str(res.get("error") or "")
+                        status_code = (
+                            404
+                            if err_code == "account_not_found"
+                            else (200 if ok_flag else 400)
+                        )
+                        self._send_json(status_code, res, set_cookie_token=cookie_tok)
+                    else:
+                        self._send_json(
+                            200, {"ok": bool(res)}, set_cookie_token=cookie_tok
+                        )
+                    return
+
+                if path == "/api/courses/select":
+                    raw_url = str(body.get("url") or "")
+                    clean_url = normalize_course_url(raw_url)
+                    if not clean_url:
+                        self._send_json(
+                            400, {"ok": False, "error": "invalid_course_url"}
+                        )
+                        return
+                    title = str(body.get("title") or "")
+                    apply_all = bool(body.get("apply_all", False))
+                    res = parent._adapter.select_course(
+                        acc_id, clean_url, title, apply_all
+                    )
+                    if apply_all:
+                        with parent._cache_meta_lock:
+                            parent._frame_cache.clear()
+                            parent._resized_cache.clear()
+                    else:
+                        parent._invalidate_cache(acc_id)
+                    if isinstance(res, dict):
+                        ok_flag = bool(res.get("ok", False))
+                        err_code = str(res.get("error") or "")
+                        status_code = (
+                            404
+                            if err_code == "account_not_found"
+                            else (200 if ok_flag else 400)
+                        )
+                        self._send_json(status_code, res, set_cookie_token=cookie_tok)
+                    else:
+                        self._send_json(
+                            200 if res else 400,
+                            {"ok": bool(res), "url": clean_url},
+                            set_cookie_token=cookie_tok,
+                        )
                     return
 
                 if path == "/api/update_app":

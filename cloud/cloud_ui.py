@@ -259,6 +259,26 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       background: rgba(15, 23, 42, 0.85); border: 1px solid #475569;
       font-size: 16px; box-shadow: 0 2px 8px rgba(0,0,0,0.45);
     }
+    .lesson-fab {
+      position: absolute; left: 10px; bottom: 14px; display: flex; align-items: center; gap: 6px;
+      z-index: 15;
+    }
+    .lesson-fab button {
+      height: 38px; padding: 0 12px; border-radius: 19px;
+      background: rgba(15, 23, 42, 0.88); border: 1px solid #475569;
+      color: var(--text); font-size: 13px; font-weight: 700;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.45);
+    }
+    .lesson-fab button.ready {
+      background: rgba(2, 132, 199, 0.94); border-color: #38BDF8; color: #fff;
+    }
+    .lesson-fab button.done {
+      background: rgba(22, 163, 74, 0.96); border-color: #4ADE80; color: #fff;
+    }
+    .lesson-fab button:disabled {
+      opacity: 0.48; cursor: not-allowed; background: rgba(15, 23, 42, 0.65);
+      border-color: #334155; color: var(--muted);
+    }
 
     /* Grid View */
     #gridView {
@@ -322,6 +342,20 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
     .timer-sub { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
     .timer-page { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .timer-reset-btn { height: 28px; padding: 0 10px; font-size: 12.5px; border-radius: 8px; flex-shrink: 0; }
+    .timer-next-btn {
+      height: 28px; padding: 0 10px; font-size: 12.5px; border-radius: 8px; flex-shrink: 0;
+      background: #1E293B; color: var(--muted); border: 1px solid #334155;
+    }
+    .timer-next-btn.ready {
+      background: var(--primary); color: #fff; border-color: var(--primary-light);
+    }
+    .timer-next-btn.done {
+      background: #16A34A; color: #fff; border-color: #4ADE80;
+    }
+    .timer-next-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .timer-courses-btn {
+      height: 28px; padding: 0 8px; font-size: 13px; border-radius: 8px; flex-shrink: 0;
+    }
     .prog-track { width: 100%; height: 5px; border-radius: 3px; background: #020617; overflow: hidden; }
     .prog-fill { height: 100%; width: 0%; background: var(--primary-light); transition: width 0.3s; }
     .timer-card.attn .prog-fill { background: var(--warn); }
@@ -397,6 +431,25 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       display: flex; flex-direction: column; gap: 10px; max-height: 86vh; overflow-y: auto;
     }
     .sheet h3 { margin: 0; font-size: 15px; }
+    .course-list {
+      display: flex; flex-direction: column; gap: 6px; max-height: 46vh; overflow-y: auto;
+    }
+    .course-item {
+      width: 100%; justify-content: space-between; text-align: left; padding: 9px 12px;
+      border-radius: 10px; background: #020617; border: 1px solid #1E293B;
+      color: var(--text); font-size: 13px; gap: 8px;
+    }
+    .course-item.current {
+      border-color: var(--ok); background: rgba(21, 128, 61, 0.28); color: #DCFCE7;
+    }
+    .course-title {
+      flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      text-align: left;
+    }
+    .course-pct {
+      flex-shrink: 0; font-size: 11.5px; color: #93C5FD; font-family: ui-monospace, monospace;
+    }
+    .course-item.current .course-pct { color: #86EFAC; }
     .health-box {
       background: #020617; border: 1px solid #1E293B; border-radius: 10px;
       padding: 9px 11px; font-size: 12px; color: #CBD5E1; line-height: 1.5;
@@ -434,6 +487,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       <button id="btnFwd" type="button" title="Tiến tới">→</button>
       <button id="btnReload" type="button" title="Tải lại">↻</button>
       <button id="btnHome" type="button" title="Trang chủ">🏠</button>
+      <button id="btnCourses" type="button" title="Chọn môn học">📚</button>
       <button id="btnMute" type="button" title="Tắt/Bật tiếng">🔊</button>
       <button id="btnFit" type="button" title="Vừa khung / Phóng ngang">🔍</button>
       <button id="btnKbd" type="button" title="Nhập chữ">⌨️</button>
@@ -456,6 +510,10 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         <div id="phText">Đang kết nối phiên học trên Cloud...</div>
         <button id="btnWakeActive" type="button">▶ Mở phiên học này</button>
         <div style="font-size:12px;">Chạm trực tiếp vào màn hình để bấm. Vuốt dọc hoặc dùng nút ▲/▼ để cuộn.</div>
+      </div>
+      <div class="lesson-fab">
+        <button id="btnLessonPrev" type="button" title="Bài trước trên web" disabled>⏮</button>
+        <button id="btnLessonNext" type="button" title="Bài tiếp theo trên web" disabled>Bài tiếp ⏭</button>
       </div>
       <div class="scroll-fab">
         <button id="btnScrollUp" type="button" aria-label="Cuộn lên">▲</button>
@@ -484,6 +542,9 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         </div>
         <div class="row">
           <button id="btnAutoSort" type="button" style="flex:1;height:34px;font-size:12.5px;">↕ Đang xếp: 00:00 lên đầu • Ít → Nhiều</button>
+        </div>
+        <div class="row">
+          <button id="btnTimerSwitchAll" type="button" class="timer-next-btn" style="flex:1;height:36px;font-size:13px;" disabled>⏭ Chuyển bài tất cả</button>
         </div>
       </div>
       <div id="timerList" class="timer-list"></div>
@@ -615,12 +676,32 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
     </div>
   </div>
 
+  <div id="coursesModal" class="modal-bg">
+    <div class="sheet">
+      <div class="row" style="justify-content:space-between;">
+        <h3 id="coursesModalTitle">📚 Chọn môn học</h3>
+        <button id="btnCloseCourses" type="button" style="width:32px;height:32px;">✕</button>
+      </div>
+      <div id="courseListBox" class="course-list"></div>
+      <label class="row" style="font-size:12.5px;color:#CBD5E1;cursor:pointer;">
+        <input id="chkCoursesApplyAll" type="checkbox" style="width:16px;height:16px;padding:0;" />
+        Áp dụng cho tất cả tài khoản đang mở
+      </label>
+      <div class="row">
+        <button id="btnCoursesOpenPage" type="button" style="flex:1;height:36px;">📋 Trang danh sách môn</button>
+        <button id="btnCoursesRefresh" type="button" style="flex:1;height:36px;background:var(--primary);color:#fff;">↻ Tải lại danh sách</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast"></div>
 
   <script>
     (() => {
       const TOKEN = __ECOTEK_TOKEN_JSON__;
       const CLIENT_VERSION = __ECOTEK_VERSION_JSON__;
+      const COURSES_URL = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/all?my=1";
+      let courseTargetAccId = "";
       let state = {
         accounts: [],
         active_account_id: "",
@@ -657,6 +738,9 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       const elDot = document.getElementById("activeDot");
       const elMute = document.getElementById("btnMute");
       const elFit = document.getElementById("btnFit");
+      const elBtnLessonPrev = document.getElementById("btnLessonPrev");
+      const elBtnLessonNext = document.getElementById("btnLessonNext");
+      const elBtnTimerSwitchAll = document.getElementById("btnTimerSwitchAll");
       const elSingle = document.getElementById("singleView");
       const elGrid = document.getElementById("gridView");
       const elTimerView = document.getElementById("timerView");
@@ -672,6 +756,10 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       const elKbdInput = document.getElementById("kbdInput");
       const elMenu = document.getElementById("menuModal");
       const elEditModal = document.getElementById("editAccModal");
+      const elCoursesModal = document.getElementById("coursesModal");
+      const elCoursesModalTitle = document.getElementById("coursesModalTitle");
+      const elCourseListBox = document.getElementById("courseListBox");
+      const elChkCoursesAll = document.getElementById("chkCoursesApplyAll");
       const elBtnMenu = document.getElementById("btnMenu");
       const elReconnect = document.getElementById("reconnectBanner");
       const elUpdateBanner = document.getElementById("updateBanner");
@@ -819,6 +907,154 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         }
       }
 
+      function syncLessonNavButtons(acc) {
+        const openAccs = Array.isArray(state.accounts) ? state.accounts.filter(a => a.initialized) : [];
+        const openCount = openAccs.length;
+        const readyPrev = openAccs.filter(a => a.can_prev_lesson).length;
+        const readyNextAccs = openAccs.filter(a => a.can_next_lesson);
+        const readyNext = readyNextAccs.length;
+        const doneReadyNext = readyNextAccs.filter(a => isTimerFinished(a)).length;
+        const hasAnyNext = openAccs.some(a => a.has_next_lesson);
+        const canPrev = readyPrev > 0;
+        const canNext = readyNext > 0;
+        const fin = doneReadyNext > 0;
+
+        elBtnLessonPrev.disabled = !canPrev;
+        elBtnLessonPrev.classList.toggle("ready", canPrev);
+        elBtnLessonPrev.title = canPrev
+          ? ("Chuyển bài trước cho TẤT CẢ TK đang mở (" + readyPrev + "/" + openCount + " sẵn sàng)")
+          : "Bài trước trên web (không khả dụng)";
+
+        elBtnLessonNext.disabled = !canNext;
+        elBtnLessonNext.classList.toggle("done", canNext && fin);
+        elBtnLessonNext.classList.toggle("ready", canNext && !fin);
+        elBtnLessonNext.textContent = (openCount > 1 && canNext)
+          ? ("Bài tiếp (" + readyNext + ") ⏭")
+          : "Bài tiếp ⏭";
+        elBtnLessonNext.title = canNext
+          ? ("Chuyển bài tiếp cho TẤT CẢ TK đang mở (" + readyNext + "/" + openCount + " sẵn sàng)")
+          : (hasAnyNext ? "Nút chuyển bài trên các TK đang khóa (chờ hết giờ)" : "Chưa phát hiện nút chuyển bài");
+
+        if (elBtnTimerSwitchAll) {
+          elBtnTimerSwitchAll.disabled = !canNext;
+          elBtnTimerSwitchAll.classList.toggle("done", canNext && fin);
+          elBtnTimerSwitchAll.classList.toggle("ready", canNext && !fin);
+          elBtnTimerSwitchAll.textContent = canNext
+            ? ("⏭ Chuyển hết (" + readyNext + "/" + openCount + ")")
+            : "⏭ Chuyển bài tất cả";
+        }
+      }
+
+      async function triggerLessonSwitch(accId, direction, applyAll = true) {
+        const sendAll = !!applyAll || !accId || accId === "all";
+        if (!sendAll && !accId) return;
+        markActive(1500);
+        const res = await apiPost("/api/lesson_switch", {
+          account_id: sendAll ? "all" : accId,
+          direction,
+          apply_all: sendAll
+        });
+        if (!res) return;
+        if (res.clicked) {
+          if (res.apply_all) {
+            const cnt = Number(res.switched_count || 0);
+            const tot = Number(res.open_count || cnt);
+            showToast((direction === "prev" ? "Đã chuyển bài trước cho " : "Đã chuyển bài tiếp cho ") + cnt + "/" + tot + " TK đang mở");
+          } else {
+            showToast(direction === "prev" ? "Đã bấm chuyển về bài trước" : "Đã bấm chuyển bài tiếp theo");
+          }
+          requestImmediateRefresh();
+          setTimeout(loadState, 350);
+        } else {
+          const reasonMap = {
+            no_open_accounts: "Chưa có tài khoản nào đang mở",
+            disabled: res.apply_all ? "Tất cả tài khoản đang mở đều đang khóa nút chuyển bài (chờ hết giờ)" : "Nút chuyển bài đang khóa (chờ hết giờ)",
+            not_found: res.apply_all ? "Không tìm thấy nút chuyển bài trên các trang đang mở" : "Không tìm thấy nút chuyển bài trên trang",
+            hidden: "Nút chuyển bài đang ẩn trên trang",
+            not_initialized: "Tài khoản chưa mở trình duyệt",
+            busy: "Đang xử lý thao tác chuyển bài"
+          };
+          showToast(reasonMap[res.reason] || ("Chưa chuyển được bài (" + (res.reason || "lỗi") + ")"));
+          setTimeout(loadState, 250);
+        }
+      }
+
+      function accountById(accId) {
+        return state.accounts.find(a => a.id === accId) || null;
+      }
+
+      function canonicalCoursePath(rawUrl) {
+        try {
+          return new URL(String(rawUrl || ""), window.location.origin).pathname.replace(/\\/+$/, "").toLowerCase();
+        } catch (_e) {
+          return String(rawUrl || "").trim().toLowerCase();
+        }
+      }
+
+      function renderCoursesModal() {
+        const acc = accountById(courseTargetAccId) || activeAccount();
+        elCoursesModalTitle.textContent = acc ? ("📚 Môn học — #" + acc.index + " " + acc.name) : "📚 Chọn môn học";
+        elCourseListBox.innerHTML = "";
+        if (!acc) {
+          elCourseListBox.innerHTML = `<div class="guide">Chưa có tài khoản nào.</div>`;
+          return;
+        }
+        if (acc.courses_logged_in === false) {
+          elCourseListBox.innerHTML = `<div class="guide">🔒 Hãy đăng nhập EcoTek trên tài khoản này để xem danh sách môn học.</div>`;
+          return;
+        }
+        const courses = Array.isArray(acc.courses) ? acc.courses : [];
+        if (!courses.length) {
+          const msg = acc.courses_loading
+            ? "⏳ Đang tải danh sách môn học từ EcoTek..."
+            : "Chưa tải được danh sách môn — bấm '↻ Tải lại danh sách' hoặc '📋 Trang danh sách môn'.";
+          elCourseListBox.innerHTML = `<div class="guide">${msg}</div>`;
+          return;
+        }
+        const curPath = canonicalCoursePath(acc.current_course_url);
+        for (const c of courses) {
+          const isCur = !!(curPath && canonicalCoursePath(c.url) === curPath);
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "course-item" + (isCur ? " current" : "");
+          const pctStr = c.completed
+            ? (c.progress_pct != null ? `${c.progress_pct}% ✓` : "✓")
+            : (c.progress_pct != null ? `${c.progress_pct}%` : "");
+          btn.innerHTML = `
+            <span class="course-title">${isCur ? "✓ " : ""}${escapeHtml(c.title)}</span>
+            ${pctStr ? `<span class="course-pct">${pctStr}</span>` : ""}
+          `;
+          btn.onclick = () => selectCourse(acc.id, c.url, c.title, !!elChkCoursesAll.checked);
+          elCourseListBox.appendChild(btn);
+        }
+      }
+
+      async function openCoursesModal(accId) {
+        const target = accId ? accountById(accId) : activeAccount();
+        courseTargetAccId = target ? target.id : "";
+        renderCoursesModal();
+        elCoursesModal.style.display = "flex";
+        if (target && (!Array.isArray(target.courses) || !target.courses.length)) {
+          await apiPost("/api/courses/refresh", { account_id: target.id });
+          await loadState();
+        }
+      }
+
+      async function selectCourse(accId, url, title, applyAll) {
+        elCoursesModal.style.display = "none";
+        const res = await apiPost("/api/courses/select", {
+          account_id: accId,
+          url,
+          title: title || "",
+          apply_all: !!applyAll
+        });
+        if (res && res.ok) {
+          showToast(applyAll ? "Đã mở môn cho các tài khoản đang mở" : ("Đang mở: " + (title || "môn học")));
+          requestImmediateRefresh();
+          setTimeout(loadState, 350);
+        }
+      }
+
       function activeAccount() {
         return state.accounts.find(a => a.id === state.active_account_id) || state.accounts[0] || null;
       }
@@ -831,6 +1067,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           elClock.classList.toggle("attn", !fin && isNeedsAttn(acc));
           elClock.style.color = fin ? "#4ADE80" : (acc.timer_paused ? "#FB923C" : "");
         }
+        syncLessonNavButtons(acc);
         if (viewMode === "timer") {
           for (const a of state.accounts) {
             const card = elTimerList.querySelector(`[data-tid="${a.id}"]`);
@@ -844,6 +1081,13 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             card.classList.toggle("idle", !a.initialized || !a.has_lesson_timer);
             card.querySelector(".timer-mmss").textContent = formatMmSs(a);
             card.querySelector(".prog-fill").style.width = progressPct(a) + "%";
+            const nextBtn = card.querySelector(".timer-next-btn");
+            if (nextBtn) {
+              const canNext = !!(a.initialized && a.can_next_lesson);
+              nextBtn.disabled = !canNext;
+              nextBtn.classList.toggle("done", canNext && fin);
+              nextBtn.classList.toggle("ready", canNext && !fin);
+            }
           }
         }
       }
@@ -880,6 +1124,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             elPhText.textContent = "Tài khoản này đang ở trạng thái ngủ (giữ sẵn cookie).";
           }
         }
+        syncLessonNavButtons(acc);
         const wantedPids = new Set(state.accounts.map(a => a.id));
         for (const node of [...elPills.children]) {
           if (!wantedPids.has(node.dataset.pid)) node.remove();
@@ -924,6 +1169,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         if (viewMode === "grid") renderGridShell();
         if (viewMode === "timer") renderTimerList();
         if (viewMode === "accounts") renderAccountsList();
+        if (elCoursesModal.style.display === "flex") renderCoursesModal();
       }
 
       function renderGridShell() {
@@ -977,6 +1223,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           card.className = cls;
           card.dataset.tid = a.id;
           const pct = progressPct(a);
+          const canNext = !!(a.initialized && a.can_next_lesson);
+          const nextCls = canNext ? (fin ? "timer-next-btn done" : "timer-next-btn ready") : "timer-next-btn";
           const subText = !a.initialized ? "Đang ngủ" : (a.timer_note || a.page_title || "Chưa vào bài học");
           card.innerHTML = `
             <div class="timer-top">
@@ -986,6 +1234,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             </div>
             <div class="timer-sub">
               <span class="timer-page">${escapeHtml(subText)}</span>
+              <button class="timer-courses-btn" type="button" title="Chọn môn học">📚</button>
+              <button class="${nextCls}" type="button" ${canNext ? "" : "disabled"}>Bài tiếp ⏭</button>
               <button class="timer-reset-btn" type="button">↻ Đồng bộ</button>
             </div>
             <div class="prog-track"><div class="prog-fill" style="width:${pct}%"></div></div>
@@ -993,6 +1243,14 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           card.onclick = () => {
             selectAccount(a.id);
             setViewMode("single");
+          };
+          card.querySelector(".timer-courses-btn").onclick = (ev) => {
+            ev.stopPropagation();
+            openCoursesModal(a.id);
+          };
+          card.querySelector(".timer-next-btn").onclick = async (ev) => {
+            ev.stopPropagation();
+            await triggerLessonSwitch("all", "next", true);
           };
           card.querySelector(".timer-reset-btn").onclick = async (ev) => {
             ev.stopPropagation();
@@ -1582,6 +1840,19 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       document.getElementById("btnFwd").onclick = () => { const a = activeAccount(); if (a) apiPost("/api/navigate", { account_id: a.id, action: "forward" }); };
       document.getElementById("btnReload").onclick = () => { const a = activeAccount(); if (a) apiPost("/api/navigate", { account_id: a.id, action: "reload" }); };
       document.getElementById("btnHome").onclick = () => { const a = activeAccount(); if (a) apiPost("/api/navigate", { account_id: a.id, action: "home" }); };
+      document.getElementById("btnCourses").onclick = () => openCoursesModal("");
+      document.getElementById("btnCloseCourses").onclick = () => { elCoursesModal.style.display = "none"; };
+      elCoursesModal.addEventListener("click", e => { if (e.target === elCoursesModal) elCoursesModal.style.display = "none"; });
+      document.getElementById("btnCoursesOpenPage").onclick = async () => {
+        const acc = accountById(courseTargetAccId) || activeAccount();
+        if (acc) await selectCourse(acc.id, COURSES_URL, "Danh sách môn học", !!elChkCoursesAll.checked);
+      };
+      document.getElementById("btnCoursesRefresh").onclick = async () => {
+        const acc = accountById(courseTargetAccId) || activeAccount();
+        await apiPost("/api/courses/refresh", { account_id: acc ? acc.id : "all" });
+        showToast("Đang tải lại danh sách môn học...");
+        await loadState();
+      };
       document.getElementById("btnMute").onclick = async () => {
         const a = activeAccount();
         if (!a) return;
@@ -1594,6 +1865,17 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         elFit.classList.toggle("active", fitMode === "width");
         showToast(fitMode === "width" ? "Phóng ngang: cuộn xem rõ, dùng ▲/▼ cuộn trang" : "Vừa khung màn hình");
       };
+      elBtnLessonPrev.onclick = () => {
+        triggerLessonSwitch("all", "prev", true);
+      };
+      elBtnLessonNext.onclick = () => {
+        triggerLessonSwitch("all", "next", true);
+      };
+      if (elBtnTimerSwitchAll) {
+        elBtnTimerSwitchAll.onclick = () => {
+          triggerLessonSwitch("all", "next", true);
+        };
+      }
       document.getElementById("btnScrollUp").onclick = () => {
         const a = activeAccount();
         if (a) {

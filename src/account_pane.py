@@ -7,7 +7,25 @@ import logging
 import time
 from typing import Callable, Optional
 
+from src.auto_login import AutoLoginState, is_canceled_web_error
 from src.config_store import DEFAULT_URL, LOGIN_URL, AccountItem, clamp_zoom
+from src.course_links import (
+    COURSES_URL,
+    COURSE_POLL_JS,
+    CourseItem,
+    CourseListState,
+    build_course_kickoff_js,
+    normalize_course_url,
+    parse_courses_payload,
+)
+from src.lesson_nav import (
+    LESSON_NAV_PROBE_JS,
+    LessonNavState,
+    build_lesson_nav_click_js,
+    normalize_nav_direction,
+    parse_nav_click_result,
+    parse_nav_probe_result,
+)
 from src.lesson_timer import (
     LESSON_TIMER_PROBE_JS,
     LessonTimerState,
@@ -54,6 +72,11 @@ _BORDER_ACTIVE = Color.FromArgb(255, 59, 130, 246)     # #3B82F6
 _BORDER_INACTIVE = Color.FromArgb(255, 30, 41, 59)     # #1E293B
 _TEXT_LIGHT = Color.FromArgb(255, 248, 250, 252)
 _TEXT_SUB = Color.FromArgb(255, 203, 213, 225)
+_NAV_READY_BG = Color.FromArgb(255, 2, 132, 199)        # #0284C7
+_NAV_READY_HOVER = Color.FromArgb(255, 14, 165, 233)    # #0EA5E9
+_NAV_DONE_BG = Color.FromArgb(255, 22, 163, 74)         # #16A34A
+_NAV_DONE_HOVER = Color.FromArgb(255, 34, 197, 94)      # #22C55E
+_NAV_DISABLED_FG = Color.FromArgb(255, 100, 116, 139)   # #64748B
 
 _WEB_BOOST_STYLE_ID = "__ecotek_btn_boost__"
 _WEB_BOOST_CSS = """
@@ -126,11 +149,13 @@ class AccountPane(WinForms.Panel):
         on_zoom_delta: Optional[Callable[[str, float], None]] = None,
         on_shortcut: Optional[Callable[[WinForms.KeyEventArgs], None]] = None,
         on_initialized: Optional[Callable[[str], None]] = None,
+        on_lesson_switch: Optional[Callable[[str, str], None]] = None,
     ) -> None:
         super().__init__()
         self.account_id = account.id
         self.account_name = account.name
         self.account_note = account.note
+        self.account_cccd = account.effective_cccd
         self.profile_name = account.profile_name
         self.index_1based = index_1based
         self.profiles_root = profiles_root
@@ -141,6 +166,7 @@ class AccountPane(WinForms.Panel):
         self._on_zoom_delta = on_zoom_delta
         self._on_shortcut = on_shortcut
         self._on_initialized = on_initialized
+        self._on_lesson_switch = on_lesson_switch
 
         self._init_started = False
         self._initialized = False
@@ -167,14 +193,29 @@ class AccountPane(WinForms.Panel):
         self.lesson_timer = LessonTimerState()
         self._timer_sync_in_flight: bool = False
         self._fast_timer_sync_ticks: int = 0
+        self.lesson_nav = LessonNavState()
+        self._nav_sync_in_flight: bool = False
+        self._nav_click_in_flight: bool = False
+        self._tool_tip: Optional[WinForms.ToolTip] = None
+        self.course_list = CourseListState()
+        self._course_sync_in_flight: bool = False
+        self._course_poll_attempts: int = 0
+        self._course_menu_handlers: list = []
+        self._course_menu_anchor: Optional[WinForms.Control] = None
+        self._course_poll_timer = WinForms.Timer()
+        self._course_poll_timer.Interval = 400
+        self._h_course_poll_tick = self._on_course_poll_tick
+        self._course_poll_timer.Tick += self._h_course_poll_tick
         self.scroll_pin = ScrollPinState()
         self._pin_scroll_enabled: bool = True
         self._scroll_restore_until_mono: float = 0.0
         self._scroll_capture_in_flight: bool = False
         self._initial_nav_url: str = DEFAULT_URL
-        self._pending_login_cccd: str = ""
-        self._login_attempts: int = 0
-        self.login_status: str = ""
+        self._auto_login = AutoLoginState()
+        self._login_retry_timer = WinForms.Timer()
+        self._login_retry_timer.Interval = 1500
+        self._h_login_retry_tick = self._on_login_retry_tick
+        self._login_retry_timer.Tick += self._h_login_retry_tick
 
         # Panel shell (1px frame using Padding for crisp active border).
         self.BackColor = _BORDER_INACTIVE
@@ -203,6 +244,9 @@ class AccountPane(WinForms.Panel):
         self.btn_fwd = self._make_mini_btn("→", "Tiến tới", self._handle_fwd_click, width=34)
         self.btn_reload = self._make_mini_btn("↻", "Tải lại", self._handle_reload_click, width=34)
         self.btn_home = self._make_mini_btn("🏠", "Trang chủ EcoTek", self._handle_home_click, width=34)
+        self.btn_courses = self._make_mini_btn(
+            "📚", "Chọn môn học EcoTek", self._handle_courses_click, width=32
+        )
         self.btn_mute = self._make_mini_btn("🔊", "Tắt/Bật tiếng", self._handle_mute_click, width=36)
         self.btn_reset_timer = self._make_mini_btn(
             "↺", "Đồng bộ giờ bài học", self._handle_reset_timer_click, width=34
@@ -213,6 +257,22 @@ class AccountPane(WinForms.Panel):
         self.btn_zoom_in = self._make_mini_btn(
             "+", "Phóng to chữ", self._handle_zoom_in_click, width=32, bold=True
         )
+        self.btn_prev_lesson = self._make_mini_btn(
+            "⏮",
+            "Bài trước (liên kết nút trên web)",
+            self._handle_prev_lesson_click,
+            width=32,
+            bold=True,
+        )
+        setattr(self.btn_prev_lesson, "_is_nav_btn", True)
+        self.btn_next_lesson = self._make_mini_btn(
+            "Tiếp ⏭",
+            "Bài tiếp theo (liên kết nút trên web)",
+            self._handle_next_lesson_click,
+            width=56,
+            bold=True,
+        )
+        setattr(self.btn_next_lesson, "_is_nav_btn", True)
         self.btn_more = self._make_mini_btn(
             "⋯", "Thêm thao tác cho ô này", self._handle_more_click, width=36, bold=True
         )
@@ -238,10 +298,13 @@ class AccountPane(WinForms.Panel):
             self.btn_fwd,
             self.btn_reload,
             self.btn_home,
+            self.btn_courses,
             self.btn_mute,
             self.btn_reset_timer,
             self.btn_zoom_out,
             self.btn_zoom_in,
+            self.btn_prev_lesson,
+            self.btn_next_lesson,
             self.btn_more,
             self.btn_promote,
             self.btn_expand,
@@ -249,11 +312,27 @@ class AccountPane(WinForms.Panel):
         for btn in self._mini_buttons:
             self.btn_panel.Controls.Add(btn)
 
+        self.courses_menu = WinForms.ContextMenuStrip()
         self.more_menu = WinForms.ContextMenuStrip()
+        self._menu_next_lesson = self._add_more_menu_item(
+            "⏭ Bài tiếp riêng ô này (web)", self._handle_single_next_lesson_click
+        )
+        self._menu_prev_lesson = self._add_more_menu_item(
+            "⏮ Bài trước riêng ô này (web)", self._handle_single_prev_lesson_click
+        )
+        self._add_more_menu_item(
+            "📚 Chọn môn học (EcoTek)...", self._handle_courses_from_more_click
+        )
+        self.more_menu.Items.Add(WinForms.ToolStripSeparator())
         self._add_more_menu_item("← Quay lại", self._handle_back_click)
         self._add_more_menu_item("→ Tiến tới", self._handle_fwd_click)
         self._add_more_menu_item("↻ Tải lại trang", self._handle_reload_click)
         self._add_more_menu_item("🏠 Về trang chủ EcoTek", self._handle_home_click)
+        self._add_more_menu_item("🔇 Tắt/Bật tiếng", self._handle_mute_click)
+        self._menu_retry_login = self._add_more_menu_item(
+            "🔐 Đăng nhập tự động lại (CCCD)", self._handle_retry_auto_login_click
+        )
+        self._menu_retry_login.Enabled = bool(self.account_cccd)
         self.more_menu.Items.Add(WinForms.ToolStripSeparator())
         self._add_more_menu_item("↻ Đồng bộ giờ bài học", self._handle_reset_timer_click)
         self._add_more_menu_item("📌 Bỏ ghim vị trí cuộn ô này", self._handle_clear_pin_click)
@@ -340,6 +419,7 @@ class AccountPane(WinForms.Panel):
 
         self._refresh_header_text()
         self._refresh_mute_button()
+        self._refresh_lesson_nav_buttons()
         self.update_header_density()
 
     def _make_mini_btn(
@@ -374,17 +454,20 @@ class AccountPane(WinForms.Panel):
 
     def _add_more_menu_item(
         self, text: str, handler: Callable[[object, object], None]
-    ) -> None:
+    ) -> WinForms.ToolStripMenuItem:
         item = WinForms.ToolStripMenuItem(text)
         item.Click += handler
         self._keep_handlers.append(handler)
         self.more_menu.Items.Add(item)
+        return item
 
     def attach_tooltip(self, tool_tip: WinForms.ToolTip) -> None:
+        self._tool_tip = tool_tip
         for btn in self._mini_buttons:
             tip = getattr(btn, "_tooltip_text", "")
             if tip:
                 tool_tip.SetToolTip(btn, tip)
+        self._refresh_lesson_nav_buttons()
 
     # ------------------------------------------------------------------
     # Mini button handlers
@@ -416,6 +499,11 @@ class AccountPane(WinForms.Panel):
     def _handle_home_click(self, sender, args) -> None:
         self._notify_activate_unless_side()
         self.go_home()
+
+    def _handle_retry_auto_login_click(self, sender, args) -> None:
+        self._notify_activate_unless_side()
+        if self.account_cccd:
+            self.start_auto_login(self.account_cccd)
 
     def _handle_mute_click(self, sender, args) -> None:
         self._notify_activate_unless_side()
@@ -452,6 +540,36 @@ class AccountPane(WinForms.Panel):
         if self._on_expand is not None:
             self._on_expand(self.account_id)
 
+    def _handle_next_lesson_click(self, sender, args) -> None:
+        self._notify_activate_unless_side()
+        if self._on_lesson_switch is not None:
+            self._on_lesson_switch(self.account_id, "next")
+        else:
+            self.click_lesson_switch("next")
+
+    def _handle_prev_lesson_click(self, sender, args) -> None:
+        self._notify_activate_unless_side()
+        if self._on_lesson_switch is not None:
+            self._on_lesson_switch(self.account_id, "prev")
+        else:
+            self.click_lesson_switch("prev")
+
+    def _handle_single_next_lesson_click(self, sender, args) -> None:
+        self._notify_activate_unless_side()
+        self.click_lesson_switch("next")
+
+    def _handle_single_prev_lesson_click(self, sender, args) -> None:
+        self._notify_activate_unless_side()
+        self.click_lesson_switch("prev")
+
+    def _handle_courses_click(self, sender, args) -> None:
+        self._notify_activate_unless_side()
+        self.show_courses_menu(self.btn_courses)
+
+    def _handle_courses_from_more_click(self, sender, args) -> None:
+        self._notify_activate_unless_side()
+        self.show_courses_menu(self.btn_more)
+
     # ------------------------------------------------------------------
     # Lifecycle & Initialization
     # ------------------------------------------------------------------
@@ -466,6 +584,10 @@ class AccountPane(WinForms.Panel):
     @property
     def is_muted(self) -> bool:
         return self._muted
+
+    @property
+    def login_status(self) -> str:
+        return self._auto_login.login_status
 
     def ensure_initialized(self) -> None:
         """Lazily initialize CoreWebView2 only after pane is visible."""
@@ -605,6 +727,11 @@ class AccountPane(WinForms.Panel):
         if url_changed and self._pin_scroll_enabled and is_lesson_url(self.current_url):
             self._scroll_restore_until_mono = time.monotonic() + 2.0
             self._install_and_restore_scroll_pin()
+        if url_changed:
+            self._fast_timer_sync_ticks = 5 if is_lesson_url(self.current_url) else 0
+            self.sync_lesson_timer()
+            self.sync_lesson_nav()
+            self.sync_courses(force=False)
 
     def _on_history_changed(self, sender, args) -> None:
         if self._disposing_cleanly or self.IsDisposed:
@@ -652,16 +779,52 @@ class AccountPane(WinForms.Panel):
     def _on_navigation_starting(self, sender, args) -> None:
         if self._disposing_cleanly or self.IsDisposed:
             return
+        nav_id = 0
+        is_redir = False
+        try:
+            nav_id = int(getattr(args, "NavigationId", 0) or 0)
+            is_redir = bool(getattr(args, "IsRedirected", False))
+        except Exception:
+            pass
+        self._auto_login.on_navigation_starting(nav_id, is_redirected=is_redir)
         self.status = "loading"
         self.lesson_timer.clear()
+        self.lesson_nav.clear()
+        self._refresh_lesson_nav_buttons()
         self._scroll_restore_until_mono = time.monotonic() + 3.0
         self._notify_state_change()
 
     def _on_navigation_completed(self, sender, args) -> None:
         if self._disposing_cleanly or self.IsDisposed:
             return
+        is_success = True
+        nav_id = 0
+        web_err = ""
+        http_status = 0
         try:
-            self.status = "ready" if args.IsSuccess else "error"
+            is_success = bool(getattr(args, "IsSuccess", True))
+            nav_id = int(getattr(args, "NavigationId", 0) or 0)
+            web_err = str(getattr(args, "WebErrorStatus", "") or "")
+            http_status = int(getattr(args, "HttpStatusCode", 0) or 0)
+        except Exception:
+            pass
+
+        if not is_success and (
+            is_canceled_web_error(web_err)
+            or self._auto_login.is_ignored_navigation_failure(nav_id, web_err)
+        ):
+            logger.info(
+                "Ignoring superseded/canceled navigation profile=%s nav_id=%s err=%s",
+                self.profile_name,
+                nav_id,
+                web_err,
+            )
+            if self.status != "loading":
+                self.status = "loading"
+            return
+
+        try:
+            self.status = "ready" if is_success else "error"
             new_url = str(sender.Source or self.current_url)
             new_title = str(sender.DocumentTitle or self.page_title).strip()
             if new_url != self._last_url or (new_title and new_title != self._last_title):
@@ -674,7 +837,7 @@ class AccountPane(WinForms.Panel):
             self.can_go_back = bool(sender.CanGoBack)
             self.can_go_forward = bool(sender.CanGoForward)
         except Exception:
-            self.status = "ready"
+            self.status = "ready" if is_success else "error"
         self._refresh_header_text()
         self._notify_state_change()
         if self._web_button_boost:
@@ -685,7 +848,10 @@ class AccountPane(WinForms.Panel):
             self._restore_pinned_scroll()
         self._fast_timer_sync_ticks = 5 if is_lesson_url(self.current_url) else 0
         self.sync_lesson_timer()
-        self._try_auto_login_step()
+        self.sync_lesson_nav()
+        if is_success and "/web/login" not in (self.current_url or "").lower():
+            self.sync_courses(force=False)
+        self._handle_auto_login_navigation(nav_id, is_success, web_err, http_status)
 
     def _on_webview_keydown(self, sender, args) -> None:
         if self._on_shortcut is not None:
@@ -804,38 +970,60 @@ class AccountPane(WinForms.Panel):
             return
         w = int(self.ClientSize.Width)
         if self._pane_role == "focus_side":
-            visible_set = {self.btn_mute, self.btn_more, self.btn_promote}
-            if w >= 280:
+            self.btn_next_lesson.Text = "⏭"
+            self.btn_next_lesson.Width = 36
+            visible_set = {
+                self.btn_courses,
+                self.btn_next_lesson,
+                self.btn_more,
+                self.btn_promote,
+            }
+            if w >= 270:
+                visible_set.add(self.btn_mute)
+            if w >= 320:
                 visible_set.add(self.btn_reload)
         elif w >= 540:
+            self.btn_next_lesson.Text = "Bài tiếp ⏭"
+            self.btn_next_lesson.Width = 78
             visible_set = {
                 self.btn_back,
                 self.btn_reload,
                 self.btn_home,
+                self.btn_courses,
                 self.btn_mute,
-                self.btn_reset_timer,
                 self.btn_zoom_out,
                 self.btn_zoom_in,
-                self.btn_expand,
-            }
-        elif w >= 310:
-            visible_set = {
-                self.btn_back,
-                self.btn_reload,
-                self.btn_mute,
+                self.btn_prev_lesson,
+                self.btn_next_lesson,
                 self.btn_more,
                 self.btn_expand,
             }
-        elif w >= 230:
+        elif w >= 310:
+            self.btn_next_lesson.Text = "Tiếp ⏭"
+            self.btn_next_lesson.Width = 56
             visible_set = {
-                self.btn_reload,
+                self.btn_courses,
                 self.btn_mute,
+                self.btn_next_lesson,
+                self.btn_more,
+                self.btn_expand,
+            }
+        elif w >= 260:
+            self.btn_next_lesson.Text = "⏭"
+            self.btn_next_lesson.Width = 38
+            visible_set = {
+                self.btn_courses,
+                self.btn_mute,
+                self.btn_next_lesson,
                 self.btn_more,
                 self.btn_expand,
             }
         else:
+            self.btn_next_lesson.Text = "⏭"
+            self.btn_next_lesson.Width = 34
             visible_set = {
-                self.btn_mute,
+                self.btn_courses,
+                self.btn_next_lesson,
                 self.btn_more,
                 self.btn_expand,
             }
@@ -920,6 +1108,8 @@ class AccountPane(WinForms.Panel):
         self.lbl_title.BackColor = bg
         self._update_border_padding()
         for btn in self._mini_buttons:
+            if getattr(btn, "_is_nav_btn", False):
+                continue
             if getattr(btn, "_is_accent", False):
                 btn.BackColor = accent_bg
                 btn.FlatAppearance.MouseOverBackColor = _ACCENT_BTN_HOVER
@@ -927,11 +1117,15 @@ class AccountPane(WinForms.Panel):
             else:
                 btn.BackColor = bg
                 btn.FlatAppearance.MouseOverBackColor = hover
+        self._refresh_lesson_nav_buttons()
 
     def update_metadata(self, index_1based: int, account: AccountItem) -> None:
         self.index_1based = index_1based
         self.account_name = account.name
         self.account_note = account.note
+        self.account_cccd = account.effective_cccd
+        if hasattr(self, "_menu_retry_login"):
+            self._menu_retry_login.Enabled = bool(self.account_cccd)
         self._refresh_header_text()
 
     def set_pin_scroll_enabled(self, enabled: bool) -> None:
@@ -1051,14 +1245,45 @@ class AccountPane(WinForms.Panel):
                 exc,
             )
 
+    def _stop_login_retry_timer(self) -> None:
+        try:
+            if hasattr(self, "_login_retry_timer") and self._login_retry_timer is not None:
+                self._login_retry_timer.Stop()
+        except Exception:
+            pass
+
+    def _on_login_retry_tick(self, sender, args) -> None:
+        self._stop_login_retry_timer()
+        if self._disposing_cleanly or self.IsDisposed:
+            return
+        if self._auto_login.pending_cccd and self._initialized:
+            logger.info(
+                "Auto-login executing scheduled navigation retry profile=%s",
+                self.profile_name,
+            )
+            self.navigate(LOGIN_URL)
+
+    def prepare_batch_login(self, cccd: str) -> bool:
+        """Mark account queued for staggered batch login and pre-target LOGIN_URL."""
+        self._stop_login_retry_timer()
+        if not self._auto_login.mark_queued(cccd):
+            return False
+        if not self._initialized:
+            self._initial_nav_url = LOGIN_URL
+        self._refresh_header_text()
+        self._notify_state_change()
+        return True
+
     def start_auto_login(self, cccd: str) -> bool:
         """Navigate to EcoTek login and submit the 12-digit CCCD once as user & password."""
-        digits = "".join(ch for ch in str(cccd or "") if ch.isdigit())
-        if len(digits) != 12:
+        self._stop_login_retry_timer()
+        if not self._auto_login.begin(cccd):
             return False
-        self._pending_login_cccd = digits
-        self._login_attempts = 0
-        self.login_status = "logging_in"
+        logger.info(
+            "Auto-login started profile=%s initialized=%s",
+            self.profile_name,
+            self._initialized,
+        )
         if self._initialized:
             self.navigate(LOGIN_URL)
         else:
@@ -1068,37 +1293,68 @@ class AccountPane(WinForms.Panel):
         self._notify_state_change()
         return True
 
-    def _try_auto_login_step(self) -> None:
-        if not self._pending_login_cccd or self._disposing_cleanly or self.IsDisposed:
+    def _handle_auto_login_navigation(
+        self,
+        nav_id: int,
+        is_success: bool,
+        web_err: str = "",
+        http_status: int = 0,
+    ) -> None:
+        if self._disposing_cleanly or self.IsDisposed:
             return
-        if self.status == "error":
-            self._pending_login_cccd = ""
-            self.login_status = "error"
+        action = self._auto_login.on_navigation_completed(
+            nav_id=nav_id,
+            is_success=is_success,
+            current_url=self.current_url,
+            web_error_status=web_err,
+            http_status=http_status,
+        )
+        if action == "ignore":
+            return
+        if action == "logged_in":
+            logger.info(
+                "Auto-login succeeded profile=%s url=%s",
+                self.profile_name,
+                self.current_url,
+            )
             self._refresh_header_text()
             self._notify_state_change()
             return
-
-        url_low = (self.current_url or "").lower()
-        if "/web/login" not in url_low:
-            self._pending_login_cccd = ""
-            self.login_status = "logged_in"
+        if action == "retry_nav":
+            logger.warning(
+                "Auto-login transient nav error profile=%s err=%s http=%s; scheduling 1 retry",
+                self.profile_name,
+                web_err,
+                http_status,
+            )
+            if not self.IsDisposed:
+                self._login_retry_timer.Start()
             self._refresh_header_text()
             self._notify_state_change()
             return
-
-        if self._login_attempts >= 1:
-            self._pending_login_cccd = ""
-            self.login_status = "error"
+        if action == "error":
+            logger.warning(
+                "Auto-login failed profile=%s reason=%s url=%s err=%s http=%s",
+                self.profile_name,
+                self._auto_login.last_error_reason,
+                self.current_url,
+                web_err,
+                http_status,
+            )
             self._refresh_header_text()
             self._notify_state_change()
             return
+        if action == "submit":
+            self._submit_auto_login_form(self._auto_login.pending_cccd)
 
+    def _submit_auto_login_form(self, cccd_val: str) -> None:
         core = self._core()
-        if core is None:
+        if core is None or not cccd_val:
+            self._auto_login.on_submit_js_result("error", "missing_core_or_cccd")
+            self._refresh_header_text()
+            self._notify_state_change()
             return
 
-        cccd_val = self._pending_login_cccd
-        self._login_attempts = 1
         cccd_js = json.dumps(cccd_val)
         script = (
             "(() => {"
@@ -1127,13 +1383,18 @@ class AccountPane(WinForms.Panel):
 
         def _on_login_js(task) -> None:
             res_status = "submitted"
+            err_msg = ""
             try:
                 if not task.IsFaulted and not task.IsCanceled:
                     parsed = parse_probe_result(str(task.Result or ""))
                     res_status = str(parsed.get("status") or "submitted")
+                else:
+                    res_status = "error"
+                    err_msg = "script_task_faulted"
             except Exception as exc:
                 logger.debug("Auto-login JS failed for %s: %s", self.profile_name, exc)
                 res_status = "error"
+                err_msg = str(exc)
             finally:
                 if done_ref:
                     self._release_delegate(done_ref[0])
@@ -1141,15 +1402,27 @@ class AccountPane(WinForms.Panel):
             def _apply() -> None:
                 if self._disposing_cleanly or self.IsDisposed:
                     return
-                if res_status == "captcha":
-                    self._pending_login_cccd = ""
-                    self.login_status = "captcha"
-                elif res_status == "no_form":
-                    self._pending_login_cccd = ""
-                    self.login_status = "logged_in"
-                elif res_status == "error":
-                    self._pending_login_cccd = ""
-                    self.login_status = "error"
+                final_status = self._auto_login.on_submit_js_result(
+                    res_status, error_text=err_msg
+                )
+                if final_status in ("captcha", "error"):
+                    logger.warning(
+                        "Auto-login JS result profile=%s status=%s reason=%s",
+                        self.profile_name,
+                        final_status,
+                        self._auto_login.last_error_reason,
+                    )
+                elif final_status == "logged_in":
+                    logger.info(
+                        "Auto-login already authenticated (no_form) profile=%s url=%s",
+                        self.profile_name,
+                        self.current_url,
+                    )
+                else:
+                    logger.info(
+                        "Auto-login form submitted profile=%s",
+                        self.profile_name,
+                    )
                 self._refresh_header_text()
                 self._notify_state_change()
 
@@ -1173,13 +1446,14 @@ class AccountPane(WinForms.Panel):
         except Exception as exc:
             if done_ref:
                 self._release_delegate(done_ref[0])
-            self._pending_login_cccd = ""
-            self.login_status = "error"
-            logger.debug(
+            self._auto_login.on_submit_js_result("error", str(exc))
+            logger.warning(
                 "ExecuteScriptAsync auto-login failed for %s: %s",
                 self.profile_name,
                 exc,
             )
+            self._refresh_header_text()
+            self._notify_state_change()
 
     def sync_lesson_timer(
         self, on_done: Optional[Callable[[], None]] = None
@@ -1245,6 +1519,512 @@ class AccountPane(WinForms.Panel):
                 exc,
             )
 
+    @property
+    def can_next_lesson(self) -> bool:
+        return self._initialized and self.lesson_nav.can_next
+
+    @property
+    def can_prev_lesson(self) -> bool:
+        return self._initialized and self.lesson_nav.can_prev
+
+    @property
+    def has_next_lesson(self) -> bool:
+        return self._initialized and self.lesson_nav.has_next
+
+    @property
+    def has_prev_lesson(self) -> bool:
+        return self._initialized and self.lesson_nav.has_prev
+
+    @property
+    def next_lesson_label(self) -> str:
+        return self.lesson_nav.next_label if self._initialized else ""
+
+    @property
+    def prev_lesson_label(self) -> str:
+        return self.lesson_nav.prev_label if self._initialized else ""
+
+    def _refresh_lesson_nav_buttons(self) -> None:
+        if self.IsDisposed:
+            return
+        can_next = self.can_next_lesson
+        can_prev = self.can_prev_lesson
+        has_next = self.has_next_lesson
+        is_done = self.is_lesson_finished()
+
+        hdr_bg = _HEADER_ACTIVE if self._active else _HEADER_INACTIVE
+        hdr_hover = _BTN_HOVER_ACTIVE if self._active else _BTN_HOVER_INACTIVE
+
+        self.btn_next_lesson.Enabled = can_next
+        if can_next and is_done:
+            self.btn_next_lesson.BackColor = _NAV_DONE_BG
+            self.btn_next_lesson.FlatAppearance.MouseOverBackColor = _NAV_DONE_HOVER
+            self.btn_next_lesson.ForeColor = Color.White
+        elif can_next:
+            self.btn_next_lesson.BackColor = _NAV_READY_BG
+            self.btn_next_lesson.FlatAppearance.MouseOverBackColor = _NAV_READY_HOVER
+            self.btn_next_lesson.ForeColor = Color.White
+        else:
+            self.btn_next_lesson.BackColor = hdr_bg
+            self.btn_next_lesson.FlatAppearance.MouseOverBackColor = hdr_hover
+            self.btn_next_lesson.ForeColor = _NAV_DISABLED_FG
+
+        self.btn_prev_lesson.Enabled = can_prev
+        self.btn_prev_lesson.BackColor = hdr_bg
+        self.btn_prev_lesson.FlatAppearance.MouseOverBackColor = hdr_hover
+        self.btn_prev_lesson.ForeColor = _TEXT_LIGHT if can_prev else _NAV_DISABLED_FG
+
+        if hasattr(self, "_menu_next_lesson"):
+            self._menu_next_lesson.Enabled = can_next
+        if hasattr(self, "_menu_prev_lesson"):
+            self._menu_prev_lesson.Enabled = can_prev
+
+        if self._tool_tip is not None:
+            if can_next:
+                lbl = self.next_lesson_label or "Bài tiếp"
+                next_tip = (
+                    f"Chuyển bài tiếp cho tất cả TK đang mở đủ điều kiện ({lbl})"
+                    if self._on_lesson_switch is not None
+                    else f"Chuyển bài tiếp theo trên web ({lbl})"
+                )
+            elif has_next:
+                next_tip = "Nút chuyển bài tiếp trên web đang khóa (chờ hết giờ/điều kiện)"
+            else:
+                next_tip = "Chuyển bài tiếp theo trên web (chưa phát hiện nút)"
+
+            if can_prev:
+                plbl = self.prev_lesson_label or "Bài trước"
+                prev_tip = (
+                    f"Chuyển bài trước cho tất cả TK đang mở đủ điều kiện ({plbl})"
+                    if self._on_lesson_switch is not None
+                    else f"Quay lại bài trước trên web ({plbl})"
+                )
+            else:
+                prev_tip = "Quay lại bài trước trên web (không khả dụng)"
+
+            try:
+                self._tool_tip.SetToolTip(self.btn_next_lesson, next_tip)
+                self._tool_tip.SetToolTip(self.btn_prev_lesson, prev_tip)
+            except Exception:
+                pass
+
+    def sync_lesson_nav(
+        self, on_done: Optional[Callable[[], None]] = None
+    ) -> None:
+        """Read-only sync of EcoTek prev/next lesson switch buttons from the active page."""
+        if self._disposing_cleanly or self.IsDisposed or self._nav_sync_in_flight:
+            return
+        core = self._core()
+        if core is None:
+            return
+
+        self._nav_sync_in_flight = True
+        done_ref: list = []
+
+        def _on_script_done(task) -> None:
+            raw_res = None
+            ok = False
+            try:
+                if not task.IsFaulted and not task.IsCanceled:
+                    raw_res = str(task.Result or "")
+                    ok = True
+            except Exception as exc:
+                logger.debug("Lesson nav probe error for %s: %s", self.profile_name, exc)
+            finally:
+                if done_ref:
+                    self._release_delegate(done_ref[0])
+
+            def _apply() -> None:
+                self._nav_sync_in_flight = False
+                if self._disposing_cleanly or self.IsDisposed:
+                    return
+                changed = False
+                if ok:
+                    parsed = parse_nav_probe_result(raw_res)
+                    changed = self.lesson_nav.update_from_probe(parsed)
+                self._refresh_lesson_nav_buttons()
+                if changed:
+                    self._notify_state_change()
+                if on_done is not None:
+                    on_done()
+
+            try:
+                if self.InvokeRequired:
+                    self.BeginInvoke(WinForms.MethodInvoker(_apply))
+                else:
+                    _apply()
+            except Exception:
+                self._nav_sync_in_flight = False
+
+        try:
+            action = Action[Task[String]](_on_script_done)
+            done_ref.append(action)
+            self._track_delegate(action)
+            task = core.ExecuteScriptAsync(LESSON_NAV_PROBE_JS)
+            if self._ui_scheduler is not None:
+                task.ContinueWith(action, self._ui_scheduler)
+            else:
+                task.ContinueWith(action)
+        except Exception as exc:
+            self._nav_sync_in_flight = False
+            if done_ref:
+                self._release_delegate(done_ref[0])
+            logger.debug(
+                "ExecuteScriptAsync lesson nav failed for %s: %s",
+                self.profile_name,
+                exc,
+            )
+
+    def click_lesson_switch(
+        self,
+        direction: str,
+        on_done: Optional[Callable[[dict], None]] = None,
+    ) -> bool:
+        """Click the EcoTek prev/next lesson switch button safely when rendered and enabled."""
+        norm = normalize_nav_direction(direction)
+        if norm is None:
+            if on_done is not None:
+                on_done({"clicked": False, "reason": "invalid_direction", "direction": "", "selector": "", "label": ""})
+            return False
+        if self._disposing_cleanly or self.IsDisposed or not self._initialized:
+            if on_done is not None:
+                on_done({"clicked": False, "reason": "not_initialized", "direction": norm, "selector": "", "label": ""})
+            return False
+        if self._nav_click_in_flight:
+            if on_done is not None:
+                on_done({"clicked": False, "reason": "busy", "direction": norm, "selector": "", "label": ""})
+            return False
+        core = self._core()
+        if core is None:
+            if on_done is not None:
+                on_done({"clicked": False, "reason": "not_initialized", "direction": norm, "selector": "", "label": ""})
+            return False
+
+        self._nav_click_in_flight = True
+        done_ref: list = []
+
+        def _on_clicked(task) -> None:
+            res = {
+                "clicked": False,
+                "reason": "script_error",
+                "direction": norm,
+                "selector": "",
+                "label": "",
+            }
+            try:
+                if not task.IsFaulted and not task.IsCanceled:
+                    res = parse_nav_click_result(str(task.Result or ""))
+                    if not res.get("direction"):
+                        res["direction"] = norm
+            except Exception as exc:
+                logger.debug("Lesson switch click failed for %s: %s", self.profile_name, exc)
+            finally:
+                if done_ref:
+                    self._release_delegate(done_ref[0])
+
+            def _apply() -> None:
+                self._nav_click_in_flight = False
+                if self._disposing_cleanly or self.IsDisposed:
+                    if on_done is not None:
+                        on_done(res)
+                    return
+                if res.get("clicked"):
+                    self.last_activity_ts = time.monotonic()
+                    self._fast_timer_sync_ticks = 5
+                    self.sync_lesson_nav()
+                    self.sync_lesson_timer()
+                    self._notify_state_change()
+                else:
+                    self.sync_lesson_nav()
+                if on_done is not None:
+                    on_done(res)
+
+            try:
+                if self.InvokeRequired:
+                    self.BeginInvoke(WinForms.MethodInvoker(_apply))
+                else:
+                    _apply()
+            except Exception:
+                self._nav_click_in_flight = False
+                if on_done is not None:
+                    on_done(res)
+
+        try:
+            script = build_lesson_nav_click_js(norm)
+            action = Action[Task[String]](_on_clicked)
+            done_ref.append(action)
+            self._track_delegate(action)
+            task = core.ExecuteScriptAsync(script)
+            if self._ui_scheduler is not None:
+                task.ContinueWith(action, self._ui_scheduler)
+            else:
+                task.ContinueWith(action)
+            return True
+        except Exception as exc:
+            self._nav_click_in_flight = False
+            if done_ref:
+                self._release_delegate(done_ref[0])
+            logger.debug(
+                "ExecuteScriptAsync lesson switch failed for %s: %s",
+                self.profile_name,
+                exc,
+            )
+            if on_done is not None:
+                on_done({"clicked": False, "reason": "exec_error", "direction": norm, "selector": "", "label": ""})
+            return False
+
+    def _stop_course_poll_timer(self) -> None:
+        try:
+            if hasattr(self, "_course_poll_timer") and self._course_poll_timer is not None:
+                self._course_poll_timer.Stop()
+        except Exception:
+            pass
+        self._course_poll_attempts = 0
+
+    def _on_course_poll_tick(self, sender, args) -> None:
+        if self._disposing_cleanly or self.IsDisposed:
+            self._stop_course_poll_timer()
+            return
+        self._course_poll_attempts += 1
+        if self._course_poll_attempts > 12:
+            self._stop_course_poll_timer()
+            self.course_list.loading = False
+            if self.courses_menu.Visible:
+                self._rebuild_courses_menu()
+            return
+        self._poll_courses_cache()
+
+    def _refresh_courses_button_tooltip(self) -> None:
+        if self._tool_tip is None or self.IsDisposed:
+            return
+        cur = self.course_list.current_course_title
+        cnt = len(self.course_list.courses)
+        if cur:
+            tip = f"Chọn môn học (Đang học: {cur})"
+        elif cnt > 0:
+            tip = f"Chọn môn học EcoTek ({cnt} môn)"
+        else:
+            tip = "Chọn môn học EcoTek"
+        try:
+            if getattr(self.btn_courses, "_last_tip", "") != tip:
+                setattr(self.btn_courses, "_last_tip", tip)
+                self._tool_tip.SetToolTip(self.btn_courses, tip)
+        except Exception:
+            pass
+
+    def sync_courses(
+        self, force: bool = False, on_done: Optional[Callable[[], None]] = None
+    ) -> None:
+        """Discover and cache EcoTek courses for this account without navigating away."""
+        if self._disposing_cleanly or self.IsDisposed or not self._initialized:
+            return
+        if self._course_sync_in_flight and not force:
+            return
+        core = self._core()
+        if core is None:
+            return
+
+        self._course_sync_in_flight = True
+        if force:
+            self.course_list.loading = True
+        done_ref: list = []
+
+        def _on_script_done(task) -> None:
+            raw_res = None
+            ok = False
+            try:
+                if not task.IsFaulted and not task.IsCanceled:
+                    raw_res = str(task.Result or "")
+                    ok = True
+            except Exception as exc:
+                logger.debug("Course kickoff error for %s: %s", self.profile_name, exc)
+            finally:
+                if done_ref:
+                    self._release_delegate(done_ref[0])
+
+            def _apply() -> None:
+                self._course_sync_in_flight = False
+                if self._disposing_cleanly or self.IsDisposed:
+                    return
+                if ok:
+                    parsed = parse_courses_payload(raw_res)
+                    status = str(parsed.get("status") or "").strip().lower()
+                    changed = self.course_list.update_from_payload(parsed)
+                    self._refresh_courses_button_tooltip()
+                    if status == "loading":
+                        self._course_poll_attempts = 0
+                        self._course_poll_timer.Start()
+                    else:
+                        self._stop_course_poll_timer()
+                    if changed:
+                        self._notify_state_change()
+                        if self.courses_menu.Visible:
+                            self._rebuild_courses_menu()
+                if on_done is not None:
+                    on_done()
+
+            try:
+                if self.InvokeRequired:
+                    self.BeginInvoke(WinForms.MethodInvoker(_apply))
+                else:
+                    _apply()
+            except Exception:
+                self._course_sync_in_flight = False
+
+        try:
+            action = Action[Task[String]](_on_script_done)
+            done_ref.append(action)
+            self._track_delegate(action)
+            task = core.ExecuteScriptAsync(build_course_kickoff_js(force=force))
+            if self._ui_scheduler is not None:
+                task.ContinueWith(action, self._ui_scheduler)
+            else:
+                task.ContinueWith(action)
+        except Exception as exc:
+            self._course_sync_in_flight = False
+            if done_ref:
+                self._release_delegate(done_ref[0])
+            logger.debug(
+                "ExecuteScriptAsync course kickoff failed for %s: %s",
+                self.profile_name,
+                exc,
+            )
+
+    def _poll_courses_cache(self) -> None:
+        if self._disposing_cleanly or self.IsDisposed or not self._initialized:
+            self._stop_course_poll_timer()
+            return
+        core = self._core()
+        if core is None:
+            self._stop_course_poll_timer()
+            return
+        done_ref: list = []
+
+        def _on_polled(task) -> None:
+            raw_res = None
+            ok = False
+            try:
+                if not task.IsFaulted and not task.IsCanceled:
+                    raw_res = str(task.Result or "")
+                    ok = True
+            except Exception:
+                pass
+            finally:
+                if done_ref:
+                    self._release_delegate(done_ref[0])
+
+            def _apply() -> None:
+                if self._disposing_cleanly or self.IsDisposed:
+                    self._stop_course_poll_timer()
+                    return
+                if not ok:
+                    return
+                parsed = parse_courses_payload(raw_res)
+                status = str(parsed.get("status") or "").strip().lower()
+                changed = self.course_list.update_from_payload(parsed)
+                self._refresh_courses_button_tooltip()
+                if status != "loading":
+                    self._stop_course_poll_timer()
+                if changed or status != "loading":
+                    self._notify_state_change()
+                    if self.courses_menu.Visible:
+                        self._rebuild_courses_menu()
+
+            try:
+                if self.InvokeRequired:
+                    self.BeginInvoke(WinForms.MethodInvoker(_apply))
+                else:
+                    _apply()
+            except Exception:
+                pass
+
+        try:
+            action = Action[Task[String]](_on_polled)
+            done_ref.append(action)
+            self._track_delegate(action)
+            task = core.ExecuteScriptAsync(COURSE_POLL_JS)
+            if self._ui_scheduler is not None:
+                task.ContinueWith(action, self._ui_scheduler)
+            else:
+                task.ContinueWith(action)
+        except Exception:
+            if done_ref:
+                self._release_delegate(done_ref[0])
+
+    def select_course(self, url: str) -> bool:
+        """Navigate this pane to a validated EcoTek course URL."""
+        target = normalize_course_url(url)
+        if not target:
+            return False
+        self.navigate(target)
+        return True
+
+    def open_courses_home(self) -> None:
+        """Open the EcoTek My Courses overview page in this pane."""
+        self.navigate(COURSES_URL)
+
+    def _rebuild_courses_menu(self) -> None:
+        if self._disposing_cleanly or self.IsDisposed:
+            return
+        self.courses_menu.SuspendLayout()
+        self._course_menu_handlers.clear()
+        self.courses_menu.Items.Clear()
+
+        header = WinForms.ToolStripMenuItem(f"📚 Môn học — #{self.index_1based} {self.account_name}")
+        header.Enabled = False
+        self.courses_menu.Items.Add(header)
+        self.courses_menu.Items.Add(WinForms.ToolStripSeparator())
+
+        if not self.course_list.logged_in:
+            item_out = WinForms.ToolStripMenuItem("🔒 Hãy đăng nhập EcoTek để xem môn học")
+            item_out.Enabled = False
+            self.courses_menu.Items.Add(item_out)
+        elif self.course_list.courses:
+            for course in self.course_list.courses:
+                is_cur = self.course_list.is_current(course)
+                prefix = "✓ " if is_cur else "• "
+                item = WinForms.ToolStripMenuItem(prefix + course.format_label())
+                item.Checked = is_cur
+                h = lambda s, e, u=course.url: self.select_course(u)
+                item.Click += h
+                self._course_menu_handlers.append(h)
+                self.courses_menu.Items.Add(item)
+        elif self.course_list.loading:
+            item_load = WinForms.ToolStripMenuItem("⏳ Đang tải danh sách môn học...")
+            item_load.Enabled = False
+            self.courses_menu.Items.Add(item_load)
+        else:
+            item_empty = WinForms.ToolStripMenuItem("Chưa có danh sách môn — bấm Tải lại bên dưới")
+            item_empty.Enabled = False
+            self.courses_menu.Items.Add(item_empty)
+
+        self.courses_menu.Items.Add(WinForms.ToolStripSeparator())
+
+        item_home = WinForms.ToolStripMenuItem("📋 Mở trang danh sách môn học (EcoTek)")
+        h_home = lambda s, e: self.open_courses_home()
+        item_home.Click += h_home
+        self._course_menu_handlers.append(h_home)
+        self.courses_menu.Items.Add(item_home)
+
+        item_ref = WinForms.ToolStripMenuItem("↻ Tải lại danh sách môn học")
+        h_ref = lambda s, e: self.sync_courses(force=True)
+        item_ref.Click += h_ref
+        self._course_menu_handlers.append(h_ref)
+        self.courses_menu.Items.Add(item_ref)
+
+        self.courses_menu.ResumeLayout(True)
+
+    def show_courses_menu(self, anchor: Optional[WinForms.Control] = None) -> None:
+        if self._disposing_cleanly or self.IsDisposed:
+            return
+        if not self.course_list.courses and self._initialized:
+            self.sync_courses(force=False)
+        self._rebuild_courses_menu()
+        target = anchor if (anchor is not None and not anchor.IsDisposed) else self.btn_courses
+        if target is None or target.IsDisposed or not target.Visible:
+            target = self.header_panel if self.header_panel.Visible else self
+        self._course_menu_anchor = target
+        self.courses_menu.Show(target, Point(0, target.Height))
+
     def has_lesson_timer(self) -> bool:
         return self._initialized and self.lesson_timer.has_lesson
 
@@ -1298,7 +2078,6 @@ class AccountPane(WinForms.Panel):
         """Refresh timestamp and trigger an immediate lesson countdown sync."""
         self.last_activity_ts = time.monotonic()
         self.sync_lesson_timer()
-        self._try_auto_login_step()
         self._refresh_header_text()
 
     def elapsed_seconds(self) -> int:
@@ -1316,6 +2095,7 @@ class AccountPane(WinForms.Panel):
     def update_elapsed_display(self, reminder_minutes: int) -> None:
         self._reminder_minutes = int(reminder_minutes)
         self._refresh_header_text()
+        self._refresh_lesson_nav_buttons()
 
     def _refresh_header_text(self) -> None:
         if self.IsDisposed:
@@ -1324,7 +2104,9 @@ class AccountPane(WinForms.Panel):
         countdown_badge = self.format_countdown_short()
         time_part = f" • {countdown_badge}" if countdown_badge else ""
         login_badge = ""
-        if self.login_status == "logging_in":
+        if self.login_status == "queued":
+            login_badge = " • 🔐 Chờ ĐN…"
+        elif self.login_status == "logging_in":
             login_badge = " • 🔐 Đang ĐN…"
         elif self.login_status == "error":
             login_badge = " • ⚠ Lỗi ĐN"
@@ -1365,6 +2147,14 @@ class AccountPane(WinForms.Panel):
 
     def clear_session_data(self) -> None:
         """Sign out / wipe browsing data for this account profile only."""
+        self._stop_login_retry_timer()
+        self._stop_course_poll_timer()
+        self._auto_login.clear()
+        self.lesson_nav.clear()
+        self.course_list.clear()
+        self._refresh_lesson_nav_buttons()
+        self._refresh_header_text()
+        self._notify_state_change()
         core = self._core()
         if core is None:
             return
@@ -1423,6 +2213,18 @@ class AccountPane(WinForms.Panel):
     def dispose_clean(self) -> None:
         """Dispose WebView2 cleanly without deleting profile data."""
         self._disposing_cleanly = True
+        self._stop_login_retry_timer()
+        self._stop_course_poll_timer()
+        try:
+            if hasattr(self, "_login_retry_timer") and self._login_retry_timer is not None:
+                self._login_retry_timer.Dispose()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "_course_poll_timer") and self._course_poll_timer is not None:
+                self._course_poll_timer.Dispose()
+        except Exception:
+            pass
         try:
             if not self.webview.IsDisposed:
                 self.webview.CoreWebView2InitializationCompleted -= self._init_completed_handler
@@ -1434,6 +2236,11 @@ class AccountPane(WinForms.Panel):
             pass
         try:
             self.more_menu.Dispose()
+        except Exception:
+            pass
+        try:
+            self._course_menu_handlers.clear()
+            self.courses_menu.Dispose()
         except Exception:
             pass
         try:

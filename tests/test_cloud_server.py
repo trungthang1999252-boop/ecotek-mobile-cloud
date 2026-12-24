@@ -108,6 +108,24 @@ class _FakeCloudManager:
                     "timer_finished": False,
                     "progress_pct": 0,
                     "timer_note": "",
+                    "has_prev_lesson": True,
+                    "can_prev_lesson": True,
+                    "prev_lesson_label": "Bài trước",
+                    "has_next_lesson": True,
+                    "can_next_lesson": True,
+                    "next_lesson_label": "Bài tiếp",
+                    "courses": [
+                        {
+                            "title": "Pháp luật GTĐB",
+                            "url": "https://hoclythuyetlaixe.eco-tek.com.vn/slides/phap-luat-1",
+                            "progress_pct": 50,
+                            "completed": False,
+                        }
+                    ],
+                    "current_course_url": "https://hoclythuyetlaixe.eco-tek.com.vn/slides/phap-luat-1",
+                    "current_course_title": "Pháp luật GTĐB",
+                    "courses_logged_in": True,
+                    "courses_loading": False,
                 }
             )
         return {
@@ -167,6 +185,72 @@ class _FakeCloudManager:
     async def dispatch_key(self, acc_id: str, key_name: str) -> bool:
         self.calls.append(("key", acc_id, key_name))
         return key_name in ("Enter", "Backspace", "Tab", "Escape")
+
+    async def switch_lesson(
+        self, acc_id: str, direction: str, apply_all: bool = False
+    ) -> dict:
+        self.calls.append(("switch_lesson", acc_id, direction, bool(apply_all)))
+        if apply_all or acc_id == "all":
+            return {
+                "ok": True,
+                "clicked": True,
+                "apply_all": True,
+                "switched_count": len(self.open_ids) or 1,
+                "open_count": len(self.open_ids) or 1,
+                "skipped_count": 0,
+                "reason": "ok",
+                "label": "Bài tiếp" if direction == "next" else "Bài trước",
+                "direction": direction,
+            }
+        if acc_id == "locked":
+            return {
+                "ok": False,
+                "clicked": False,
+                "apply_all": False,
+                "switched_count": 0,
+                "open_count": 1,
+                "skipped_count": 1,
+                "reason": "disabled",
+                "label": "Bài tiếp",
+                "direction": direction,
+            }
+        if self.store.get_account(acc_id) is None:
+            return {
+                "ok": False,
+                "clicked": False,
+                "apply_all": False,
+                "switched_count": 0,
+                "open_count": 0,
+                "skipped_count": 0,
+                "reason": "account_not_found",
+                "label": "",
+                "direction": direction,
+            }
+        return {
+            "ok": True,
+            "clicked": True,
+            "apply_all": False,
+            "switched_count": 1,
+            "open_count": 1,
+            "skipped_count": 0,
+            "reason": "ok",
+            "label": "Bài tiếp" if direction == "next" else "Bài trước",
+            "direction": direction,
+        }
+
+    async def refresh_courses(self, acc_id: str) -> dict:
+        self.calls.append(("refresh_courses", acc_id))
+        if acc_id != "all" and self.store.get_account(acc_id) is None:
+            return {"ok": False, "error": "account_not_found"}
+        return {"ok": True, "refreshed": 1}
+
+    async def select_course(
+        self, acc_id: str, url: str, title: str = "", apply_all: bool = False
+    ) -> dict:
+        self.calls.append(("select_course", acc_id, url, title, bool(apply_all)))
+        if not apply_all and self.store.get_account(acc_id) is None:
+            return {"ok": False, "error": "account_not_found"}
+        return {"ok": True, "applied_count": len(self.open_ids) if apply_all else 1, "url": url}
 
     async def zoom_account(self, acc_id: str, delta: float) -> bool:
         self.calls.append(("zoom", acc_id, round(delta, 2)))
@@ -475,6 +559,157 @@ class TestCloudServer(unittest.TestCase):
             apply_data = json.loads(r.read().decode("utf-8"))
             self.assertTrue(apply_data["ok"])
             self.assertEqual(apply_data["applied_count"], 1)
+
+    def test_lesson_switch_endpoint_and_cloud_ui_buttons(self) -> None:
+        headers = {"X-Auth-Token": self.token, "Content-Type": "application/json"}
+        with urllib.request.urlopen(f"{self.base}/?token={self.token}", timeout=3) as r:
+            html_text = r.read().decode("utf-8")
+            self.assertEqual(r.status, 200)
+            self.assertIn("btnLessonPrev", html_text)
+            self.assertIn("btnLessonNext", html_text)
+            self.assertIn("btnTimerSwitchAll", html_text)
+            self.assertIn("/api/lesson_switch", html_text)
+            self.assertIn("apply_all", html_text)
+
+        batch_req = urllib.request.Request(
+            f"{self.base}/api/lesson_switch",
+            data=json.dumps(
+                {"account_id": "all", "direction": "next", "apply_all": True}
+            ).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(batch_req, timeout=3) as r:
+            resp = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(r.status, 200)
+            self.assertTrue(resp["ok"])
+            self.assertTrue(resp["clicked"])
+            self.assertTrue(resp["apply_all"])
+            self.assertGreaterEqual(resp["switched_count"], 1)
+
+        acc_id = self.mgr.store.accounts[0].id
+        for direction in ("next", "prev"):
+            req = urllib.request.Request(
+                f"{self.base}/api/lesson_switch",
+                data=json.dumps({"account_id": acc_id, "direction": direction}).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=3) as r:
+                resp = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(r.status, 200)
+                self.assertTrue(resp["ok"])
+                self.assertTrue(resp["clicked"])
+                self.assertEqual(resp["reason"], "ok")
+                self.assertEqual(resp["direction"], direction)
+
+        # Locked button -> 200 with clicked=False, reason=disabled
+        locked_req = urllib.request.Request(
+            f"{self.base}/api/lesson_switch",
+            data=json.dumps({"account_id": "locked", "direction": "next"}).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(locked_req, timeout=3) as r:
+            resp = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(r.status, 200)
+            self.assertFalse(resp["ok"])
+            self.assertFalse(resp["clicked"])
+            self.assertEqual(resp["reason"], "disabled")
+
+        # Invalid direction -> 400
+        bad_req = urllib.request.Request(
+            f"{self.base}/api/lesson_switch",
+            data=json.dumps({"account_id": acc_id, "direction": "jump"}).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+            urllib.request.urlopen(bad_req, timeout=3)
+        self.assertEqual(ctx_bad.exception.code, 400)
+        ctx_bad.exception.close()
+
+        # Unknown account -> 404
+        miss_req = urllib.request.Request(
+            f"{self.base}/api/lesson_switch",
+            data=json.dumps({"account_id": "nonexistent", "direction": "next"}).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx_miss:
+            urllib.request.urlopen(miss_req, timeout=3)
+        self.assertEqual(ctx_miss.exception.code, 404)
+        ctx_miss.exception.close()
+
+    def test_course_links_endpoints_and_cloud_ui_modal(self) -> None:
+        headers = {"X-Auth-Token": self.token, "Content-Type": "application/json"}
+        with urllib.request.urlopen(f"{self.base}/?token={self.token}", timeout=3) as r:
+            html_text = r.read().decode("utf-8")
+            self.assertEqual(r.status, 200)
+            self.assertIn("btnCourses", html_text)
+            self.assertIn("coursesModal", html_text)
+            self.assertIn("/api/courses/select", html_text)
+            self.assertIn("/api/courses/refresh", html_text)
+
+        acc_id = self.mgr.store.accounts[0].id
+        ref_req = urllib.request.Request(
+            f"{self.base}/api/courses/refresh",
+            data=json.dumps({"account_id": acc_id}).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(ref_req, timeout=3) as r:
+            resp = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(r.status, 200)
+            self.assertTrue(resp["ok"])
+
+        for apply_all in (False, True):
+            sel_req = urllib.request.Request(
+                f"{self.base}/api/courses/select",
+                data=json.dumps(
+                    {
+                        "account_id": acc_id,
+                        "url": "/slides/phap-luat-1",
+                        "title": "Pháp luật GTĐB",
+                        "apply_all": apply_all,
+                    }
+                ).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(sel_req, timeout=3) as r:
+                resp = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(r.status, 200)
+                self.assertTrue(resp["ok"])
+                self.assertEqual(
+                    resp["url"],
+                    "https://hoclythuyetlaixe.eco-tek.com.vn/slides/phap-luat-1",
+                )
+
+        for bad_url in ("javascript:alert(1)", "https://evil.example.com/slides/phish"):
+            bad_req = urllib.request.Request(
+                f"{self.base}/api/courses/select",
+                data=json.dumps({"account_id": acc_id, "url": bad_url}).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                urllib.request.urlopen(bad_req, timeout=3)
+            self.assertEqual(ctx_bad.exception.code, 400)
+            ctx_bad.exception.close()
+
+        miss_req = urllib.request.Request(
+            f"{self.base}/api/courses/select",
+            data=json.dumps(
+                {"account_id": "nonexistent", "url": "/slides/phap-luat-1"}
+            ).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx_miss:
+            urllib.request.urlopen(miss_req, timeout=3)
+        self.assertEqual(ctx_miss.exception.code, 404)
+        ctx_miss.exception.close()
 
 
 if __name__ == "__main__":
