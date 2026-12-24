@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextvars
 import hashlib
@@ -147,6 +148,7 @@ def create_app(
     app = FastAPI(title="EcoTek Cloud Mobile Studio", lifespan=lifespan)
     app.state.manager = mgr
     app.state.access_token = active_token
+    ocr_lock = asyncio.Lock()
 
     @app.get("/healthz")
     async def healthz() -> JSONResponse:
@@ -799,14 +801,52 @@ def create_app(
                 decoded.append((name, raw_bytes))
 
         if not decoded:
-            return _json({"ok": False, "error": "invalid_image_data"}, status_code=400)
+            return _json(
+                {
+                    "ok": False,
+                    "error": "invalid_image_data",
+                    "message": "Dữ liệu ảnh không hợp lệ hoặc quá dung lượng.",
+                },
+                status_code=400,
+            )
 
-        result = await scan_image_bytes_subprocess(decoded, timeout=90.0)
-        return _json(
-            result,
-            status_code=200 if result.get("ok") else 500,
-            cookie_tok=cookie_tok,
-        )
+        async with ocr_lock:
+            is_low_mem = bool(getattr(mgr, "low_mem", False))
+            prep: dict[str, Any] = {}
+            if hasattr(mgr, "prepare_for_ocr"):
+                prep = await mgr.prepare_for_ocr()
+                if isinstance(prep, dict) and not prep.get("ok", True):
+                    return _json(
+                        {
+                            "ok": False,
+                            "error": str(prep.get("error") or "low_ram_for_ocr"),
+                            "message": str(
+                                prep.get("message")
+                                or "RAM Cloud đang cao, hãy ngủ sâu bớt tab rồi thử lại."
+                            ),
+                            "slept_tabs_for_ram": int(prep.get("slept_tabs", 0)),
+                            "entries": [],
+                            "duplicates_removed": 0,
+                            "warnings": [],
+                            "engines_used": [],
+                        },
+                        status_code=503,
+                        cookie_tok=cookie_tok,
+                    )
+
+            try:
+                result = await scan_image_bytes_subprocess(
+                    decoded, timeout=110.0, low_mem=is_low_mem
+                )
+            except TypeError:
+                result = await scan_image_bytes_subprocess(decoded, timeout=110.0)
+            if isinstance(prep, dict) and isinstance(result, dict):
+                result["slept_tabs_for_ram"] = int(prep.get("slept_tabs", 0))
+            return _json(
+                result,
+                status_code=200 if result.get("ok") else 500,
+                cookie_tok=cookie_tok,
+            )
 
     @app.post("/api/cccd/apply_login")
     async def api_cccd_apply_login(request: Request) -> JSONResponse:

@@ -550,42 +550,45 @@ class CloudBrowserPane:
         if req_mode not in ("auto", "background", "deep"):
             req_mode = "auto"
 
+        effective_mode = "deep"
         async with self.lock:
             if not self.initialized or self.page is None or self.page.is_closed():
                 self.background_sleep = False
                 self.status = "idle"
-                return (True, "deep")
-
-            if (self.current_url or "").startswith(("http://", "https://")):
-                self.last_url = self.current_url
-
-            await self._save_storage_state_unlocked()
-
-            if req_mode == "deep":
-                effective_mode = "deep"
-            elif req_mode == "background":
-                effective_mode = "background"
             else:
-                is_logged = self.is_logged_in_session() or await self._detect_logged_in_dom_unlocked()
-                effective_mode = "background" if is_logged else "deep"
+                if (self.current_url or "").startswith(("http://", "https://")):
+                    self.last_url = self.current_url
 
-            if effective_mode == "background":
-                self.background_sleep = True
-                self.status = "sleeping"
-                self.invalidate_frame_cache()
-                try:
-                    await self.page.evaluate(
-                        "() => { document.querySelectorAll('video, audio').forEach(el => { el.muted = true; }); }"
-                    )
-                except Exception:
-                    pass
-                return (True, "background")
+                await self._save_storage_state_unlocked()
 
-            self.background_sleep = False
-            await self._close_context_unlocked()
-            self.lesson_timer.clear()
-            self.lesson_nav.clear()
-            return (True, "deep")
+                if req_mode == "deep":
+                    effective_mode = "deep"
+                elif req_mode == "background":
+                    effective_mode = "background"
+                else:
+                    is_logged = self.is_logged_in_session() or await self._detect_logged_in_dom_unlocked()
+                    effective_mode = "background" if is_logged else "deep"
+
+                if effective_mode == "background":
+                    self.background_sleep = True
+                    self.status = "sleeping"
+                    self.invalidate_frame_cache()
+                    try:
+                        await self.page.evaluate(
+                            "() => { document.querySelectorAll('video, audio').forEach(el => { el.muted = true; }); }"
+                        )
+                    except Exception:
+                        pass
+                    return (True, "background")
+
+                self.background_sleep = False
+                await self._close_context_unlocked()
+                self.lesson_timer.clear()
+                self.lesson_nav.clear()
+
+        if effective_mode == "deep" and self._manager.low_mem and self._manager.open_tab_count() == 0:
+            await self._manager.close_idle_browser()
+        return (True, "deep")
 
     async def wake_tab(self) -> tuple[bool, str]:
         woke_existing = False
@@ -1166,6 +1169,68 @@ class CloudSessionManager:
 
     def open_tab_count(self) -> int:
         return sum(1 for p in self._panes.values() if p.initialized)
+
+    async def close_idle_browser(self) -> bool:
+        """Close the Playwright Chromium process when zero tabs are open to free RAM."""
+        async with self._browser_lock:
+            if self.open_tab_count() > 0 or self._browser is None:
+                return False
+            browser = self._browser
+            self._browser = None
+            try:
+                await browser.close()
+                logger.info("Closed idle Playwright Chromium process to free RAM")
+            except Exception as exc:
+                logger.debug("close_idle_browser warning: %s", exc)
+            return True
+
+    async def prepare_for_ocr(self) -> dict[str, Any]:
+        """Reclaim idle browser RAM before launching OCR subprocess on low-mem hosts."""
+        if not self.low_mem:
+            return {"ok": True, "slept_tabs": 0, "browser_closed": False}
+
+        had_browser = self._browser is not None
+        slept_tabs = 0
+        for pane in list(self._panes.values()):
+            if pane.initialized and not pane.lesson_timer.has_lesson:
+                ok, mode = await pane.sleep_tab(mode="deep")
+                if ok and mode == "deep":
+                    slept_tabs += 1
+
+        if self.open_tab_count() == 0:
+            await self.close_idle_browser()
+        browser_closed = had_browser and (self._browser is None)
+
+        if slept_tabs > 0 or browser_closed:
+            await asyncio.sleep(0.2)
+
+        ram_used_mb, ram_limit_mb = detect_memory_limits()
+        if (
+            ram_limit_mb > 0
+            and (ram_limit_mb - ram_used_mb) < 200
+            and self.open_tab_count() > 0
+        ):
+            return {
+                "ok": False,
+                "error": "low_ram_for_ocr",
+                "message": (
+                    f"RAM Cloud đang cao ({ram_used_mb}/{ram_limit_mb} MB do "
+                    f"{self.open_tab_count()} tab đang đếm giờ). Hãy ngủ sâu bớt tab "
+                    "hoặc chờ xong bài rồi quét ảnh CCCD."
+                ),
+                "slept_tabs": slept_tabs,
+                "browser_closed": browser_closed,
+                "ram_used_mb": ram_used_mb,
+                "ram_limit_mb": ram_limit_mb,
+            }
+
+        return {
+            "ok": True,
+            "slept_tabs": slept_tabs,
+            "browser_closed": browser_closed,
+            "ram_used_mb": ram_used_mb,
+            "ram_limit_mb": ram_limit_mb,
+        }
 
     async def ensure_tab_capacity(
         self, exclude_id: str, auto_sleep_idle: bool = True

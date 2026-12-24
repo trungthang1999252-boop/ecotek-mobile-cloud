@@ -94,6 +94,50 @@ class TestCccdScanner(unittest.TestCase):
             else:
                 self.assertIn(entry.status, ("verified", "high"))
 
+    def test_scan_cccd_images_low_mem_tiled_and_dedup(self) -> None:
+        img = Image.new("RGB", (1400, 1800), "white")
+        draw = ImageDraw.Draw(img)
+        try:
+            font = ImageFont.truetype("arial.ttf", 24)
+        except OSError:
+            font = ImageFont.load_default()
+
+        rows = [
+            ("1", "Nguyen Van An", "038095001234"),
+            ("2", "Tran Thi Binh", "001198004567"),
+            ("3", "Le Van Cuong", "079201008912"),
+            ("4", "Pham Thi Dung", "034196002345"),
+            ("5", "Hoang Van Em", "040092003456"),
+            ("6", "Vu Thi Phuong", "031199004567"),
+            ("7", "Do Van Giang", "027094005678"),
+            ("8", "Bui Thi Hoa", "036197006789"),
+            ("9", "Dang Van Khanh", "048093007890"),
+            ("10", "Ngo Thi Lan", "092195008901"),
+            # Intentional duplicate inside lower strips
+            ("11", "Nguyen Van An", "038095001234"),
+        ]
+        draw.text((36, 30), "STT   Ho va ten             So CCCD            Ghi chu", fill="black", font=font)
+        for idx, (stt, name, cccd) in enumerate(rows):
+            y = 110 + idx * 145
+            draw.text((36, y), f"{stt:<4}  {name:<20}  {cccd}       0912345678", fill="black", font=font)
+
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        res = scan_cccd_images([buf.getvalue()], low_mem=True)
+
+        expected_codes = [r[2] for r in rows[:-1]]
+        self.assertEqual([e.cccd for e in res.entries], expected_codes)
+        self.assertGreaterEqual(res.duplicates_removed, 1)
+        self.assertEqual(res.engines_used, ["RapidOCR"])
+
+        for entry, (_, expected_name, _) in zip(res.entries, rows[:-1]):
+            self.assertTrue(entry.valid_vn)
+            self.assertIn(entry.status, ("verified", "high"))
+            self.assertGreater(len(entry.crop_png), 0)
+            self.assertIn(expected_name.lower(), entry.name.lower())
+            # Ensure overlap deduplication did not duplicate the student's name
+            self.assertEqual(entry.name.lower().count(expected_name.lower()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

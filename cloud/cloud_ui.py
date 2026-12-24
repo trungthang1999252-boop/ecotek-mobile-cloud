@@ -828,6 +828,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       let bannerDismissedFor = "";
       let updatingApp = false;
       let scannedCccdRows = [];
+      let cccdScanBusy = false;
       let autoWokeOnce = false;
       let pendingDeleteId = "";
       let loadedFrameAccId = "";
@@ -2014,7 +2015,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       elImg.addEventListener("pointercancel", () => { touchInfo = null; });
 
       // CCCD photo upload & downscale helper
-      function readAndResizeImageB64(file, maxWidth = 2400) {
+      function readAndResizeImageB64(file, maxWidth = 1600, maxHeight = 2800, quality = 0.88) {
         return new Promise((resolve, reject) => {
           const reader = new FileReader();
           reader.onerror = () => reject(new Error("read_failed"));
@@ -2024,16 +2025,19 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             img.onload = () => {
               let w = img.naturalWidth || img.width;
               let h = img.naturalHeight || img.height;
-              if (w > maxWidth && w > 0) {
-                h = Math.max(1, Math.round(h * (maxWidth / w)));
-                w = maxWidth;
+              if (w > 0 && h > 0) {
+                const scale = Math.min(1, maxWidth / w, maxHeight / h);
+                if (scale < 1) {
+                  w = Math.max(1, Math.round(w * scale));
+                  h = Math.max(1, Math.round(h * scale));
+                }
               }
               const canvas = document.createElement("canvas");
               canvas.width = w;
               canvas.height = h;
               const ctx = canvas.getContext("2d");
               ctx.drawImage(img, 0, 0, w, h);
-              const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
+              const dataUrl = canvas.toDataURL("image/jpeg", quality);
               const b64 = dataUrl.split(",", 2)[1] || "";
               resolve({ name: file.name || "cccd.jpg", data_b64: b64 });
             };
@@ -2085,30 +2089,72 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       }
 
       document.getElementById("cccdFileInput").addEventListener("change", async (e) => {
-        const files = Array.from(e.target.files || []);
-        if (!files.length) return;
+        const inputEl = e.target;
+        const files = Array.from(inputEl.files || []);
+        if (!files.length || cccdScanBusy) return;
+        cccdScanBusy = true;
+        inputEl.disabled = true;
         const stEl = document.getElementById("cccdScanStatus");
         stEl.style.display = "block";
         stEl.textContent = `⏳ Đang xử lý & quét OCR ${files.length} ảnh...`;
         try {
+          const isLowMem = Boolean(state.server_info && state.server_info.low_mem);
+          const maxW = isLowMem ? 1280 : 1800;
+          const maxH = isLowMem ? 2400 : 3000;
+          const q = isLowMem ? 0.84 : 0.90;
           const images = [];
           for (const f of files.slice(0, 8)) {
-            images.push(await readAndResizeImageB64(f));
+            images.push(await readAndResizeImageB64(f, maxW, maxH, q));
           }
-          const resp = await apiPost("/api/cccd/scan", { images });
-          if (resp && resp.ok) {
-            scannedCccdRows = (resp.entries || []).map(it => Object.assign({ selected: true }, it));
+          const res = await fetch("/api/cccd/scan", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ images })
+          });
+          if (res.status === 401) {
+            window.location.href = "/";
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data && data.ok) {
+            elReconnect.style.display = "none";
+            scannedCccdRows = (data.entries || []).map(it => Object.assign({ selected: true }, it));
             renderCccdPreview();
+            const sleptCount = Number(data.slept_tabs_for_ram || 0);
+            const sleptNote = sleptCount > 0
+              ? ` (đã tạm ngủ ${sleptCount} tab rảnh để tiết kiệm RAM)`
+              : "";
             stEl.textContent = scannedCccdRows.length
-              ? `✅ Tìm thấy ${scannedCccdRows.length} số CCCD (đã lọc trùng ${resp.duplicates_removed || 0}).`
-              : "⚠ Không tìm thấy số CCCD 12 chữ số trong ảnh.";
+              ? `✅ Tìm thấy ${scannedCccdRows.length} số CCCD (đã lọc trùng ${data.duplicates_removed || 0})${sleptNote}.`
+              : `⚠ Không tìm thấy số CCCD 12 chữ số trong ảnh${sleptNote}.`;
+            if (sleptCount > 0) await loadState();
           } else {
-            stEl.textContent = "❌ Quét ảnh thất bại.";
+            const errCode = (data && data.error) ? String(data.error) : "";
+            if ((res.status === 502 || res.status === 503 || res.status === 504) && errCode !== "low_ram_for_ocr") {
+              elReconnect.style.display = "flex";
+            }
+            const reason = (data && (data.message || data.error)) || ("HTTP " + res.status);
+            stEl.textContent = "❌ " + reason;
+            showToast(reason);
+            if (data && Number(data.slept_tabs_for_ram || 0) > 0) {
+              await loadState();
+            }
           }
         } catch (err) {
-          stEl.textContent = "❌ Không đọc được ảnh chọn.";
+          const msg = String((err && err.message) || "");
+          if (msg === "read_failed" || msg === "img_decode_failed") {
+            stEl.textContent = "❌ Không đọc được file ảnh vừa chọn.";
+          } else {
+            elReconnect.style.display = "flex";
+            const netMsg = "Mất kết nối tới Cloud khi đang quét ảnh (máy chủ đang khởi động lại hoặc quá tải). Chờ vài giây rồi thử lại với 1 ảnh rõ nét.";
+            stEl.textContent = "❌ " + netMsg;
+            showToast("Mất kết nối tới Cloud khi đang quét ảnh");
+          }
         } finally {
-          e.target.value = "";
+          cccdScanBusy = false;
+          inputEl.disabled = false;
+          inputEl.value = "";
         }
       });
 

@@ -16,6 +16,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from unittest import mock
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -556,13 +557,19 @@ class TestCloudServer(unittest.TestCase):
     def test_ocr_subprocess_and_cccd_endpoints(self) -> None:
         png_bytes = _make_cccd_png("Nguyen Van Minh", "038095001234")
 
-        # 1. Direct async subprocess helper
+        # 1. Direct async subprocess helper (standard and low-mem)
         direct_res = asyncio.run(
             scan_image_bytes_subprocess([("roster.png", png_bytes)], timeout=60.0)
         )
         self.assertTrue(direct_res["ok"], direct_res)
         codes = [e["cccd"] for e in direct_res["entries"]]
         self.assertIn("038095001234", codes)
+
+        low_mem_res = asyncio.run(
+            scan_image_bytes_subprocess([("roster.png", png_bytes)], timeout=60.0, low_mem=True)
+        )
+        self.assertTrue(low_mem_res["ok"], low_mem_res)
+        self.assertIn("038095001234", [e["cccd"] for e in low_mem_res["entries"]])
 
         # 2. HTTP /api/cccd/scan + /api/cccd/apply_login
         headers = {"X-Auth-Token": self.token, "Content-Type": "application/json"}
@@ -1178,6 +1185,126 @@ class TestCloudBackgroundSleep(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p2.status, "sleeping")
         self.assertTrue(p2.background_sleep)
         self.assertEqual(len(nav_calls), 2)
+
+    async def test_prepare_for_ocr_sleeps_idle_tabs_and_guards_low_ram(self) -> None:
+        self.mgr.low_mem = True
+        acc1, acc2 = self.mgr.store.accounts[0], self.mgr.store.accounts[1]
+        p1, p2 = self.mgr._panes[acc1.id], self.mgr._panes[acc2.id]
+
+        # Attach idle non-timer tab (p1) and fake browser
+        ctx1, _ = self._attach_fake_session(
+            p1,
+            url="https://hoclythuyetlaixe.eco-tek.com.vn/web/login",
+            tag="IDLE",
+            remaining_sec=None,
+            logged_in=False,
+        )
+
+        class _FakeBrowser:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def is_connected(self) -> bool:
+                return not self.closed
+
+            async def close(self) -> None:
+                self.closed = True
+
+        fake_browser = _FakeBrowser()
+        self.mgr._browser = fake_browser  # type: ignore[assignment]
+
+        with mock.patch("cloud.session_manager.detect_memory_limits", return_value=(160, 512)):
+            prep1 = await self.mgr.prepare_for_ocr()
+
+        self.assertTrue(prep1["ok"])
+        self.assertEqual(prep1["slept_tabs"], 1)
+        self.assertTrue(prep1["browser_closed"])
+        self.assertTrue(ctx1.closed)
+        self.assertTrue(fake_browser.closed)
+        self.assertFalse(p1.initialized)
+
+        # Now attach an active lesson-timer tab (p2) and simulate low free RAM (< 200 MB free)
+        self._attach_fake_session(
+            p2,
+            url="https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/timer-1",
+            tag="TMR",
+            remaining_sec=180.0,
+            logged_in=True,
+        )
+        with mock.patch("cloud.session_manager.detect_memory_limits", return_value=(380, 512)):
+            prep2 = await self.mgr.prepare_for_ocr()
+
+        self.assertFalse(prep2["ok"])
+        self.assertEqual(prep2["error"], "low_ram_for_ocr")
+        self.assertIn("380/512 MB", prep2["message"])
+        self.assertTrue(p2.initialized)
+
+    def test_cccd_scan_endpoint_returns_503_on_low_ram_and_ui_has_error_handlers(self) -> None:
+        from cloud.cloud_ui import render_cloud_html
+
+        html_out = render_cloud_html("tok_test")
+        self.assertIn("low_ram_for_ocr", html_out)
+        self.assertIn("slept_tabs_for_ram", html_out)
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ecotek_test_lowram_"))
+        try:
+            mgr = _FakeCloudManager(tmp_dir)
+
+            async def _reject_ocr() -> dict:
+                return {
+                    "ok": False,
+                    "error": "low_ram_for_ocr",
+                    "message": "RAM Cloud đang cao (390/512 MB). Hãy ngủ sâu bớt tab.",
+                    "slept_tabs": 2,
+                }
+
+            mgr.prepare_for_ocr = _reject_ocr  # type: ignore[attr-defined]
+            app = create_app(data_dir=tmp_dir, access_token="tok_lowram", manager=mgr)
+            port = _free_port()
+            cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+            srv = uvicorn.Server(cfg)
+            th = threading.Thread(target=srv.run, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{port}"
+            for _ in range(40):
+                try:
+                    with urllib.request.urlopen(f"{base}/healthz", timeout=2) as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.1)
+
+            try:
+                png_bytes = _make_cccd_png("Test Low Ram", "038095001234")
+                req = urllib.request.Request(
+                    f"{base}/api/cccd/scan",
+                    data=json.dumps(
+                        {
+                            "images": [
+                                {
+                                    "name": "roster.png",
+                                    "data_b64": base64.b64encode(png_bytes).decode("ascii"),
+                                }
+                            ]
+                        }
+                    ).encode("utf-8"),
+                    headers={"X-Auth-Token": "tok_lowram", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=10)
+                self.assertEqual(ctx.exception.code, 503)
+                body = json.loads(ctx.exception.read().decode("utf-8"))
+                ctx.exception.close()
+                self.assertFalse(body["ok"])
+                self.assertEqual(body["error"], "low_ram_for_ocr")
+                self.assertEqual(body["slept_tabs_for_ram"], 2)
+                self.assertIn("390/512 MB", body["message"])
+            finally:
+                srv.should_exit = True
+                th.join(timeout=5.0)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

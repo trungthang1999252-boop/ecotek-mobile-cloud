@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import logging
 import re
@@ -59,11 +60,29 @@ _OCR_DIGIT_MAP = str.maketrans(
 
 _RAPID_LOCK = threading.Lock()
 _RAPID_INSTANCE: Any = None
+_RAPID_LOW_MEM_INSTANCE: Any = None
 
 
-def _get_rapid_ocr() -> Any:
+def _get_rapid_ocr(low_mem: bool = False) -> Any:
     """Lazy thread-safe RapidOCR loader so app startup stays fast."""
-    global _RAPID_INSTANCE
+    global _RAPID_INSTANCE, _RAPID_LOW_MEM_INSTANCE
+    if low_mem:
+        if _RAPID_LOW_MEM_INSTANCE is None:
+            with _RAPID_LOCK:
+                if _RAPID_LOW_MEM_INSTANCE is None:
+                    from rapidocr_onnxruntime import RapidOCR
+
+                    _RAPID_LOW_MEM_INSTANCE = RapidOCR(
+                        intra_op_num_threads=1,
+                        inter_op_num_threads=1,
+                        use_cls=False,
+                        det_limit_type="max",
+                        det_limit_side_len=736,
+                        max_side_len=1024,
+                        rec_batch_num=1,
+                    )
+        return _RAPID_LOW_MEM_INSTANCE
+
     if _RAPID_INSTANCE is None:
         with _RAPID_LOCK:
             if _RAPID_INSTANCE is None:
@@ -232,8 +251,32 @@ def _upscale_image(pil_img: Image.Image) -> Image.Image:
     return pil_img
 
 
-def _run_rapid_boxes(ocr: Any, img_np: np.ndarray) -> list[tuple[float, float, float, float, str, float]]:
-    res, _ = ocr(img_np)
+def _prepare_low_mem_image(pil_img: Image.Image) -> Image.Image:
+    """Resize image into a compact resolution suitable for 512 MB Cloud containers."""
+    w, h = pil_img.size
+    if w <= 0 or h <= 0:
+        return pil_img
+    if w > 1280 or h > 2800:
+        scale = min(1280.0 / float(w), 2800.0 / float(h))
+        target_w = max(1, int(round(w * scale)))
+        target_h = max(1, int(round(h * scale)))
+        return pil_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    if w < 720:
+        target_w = min(1080, int(round(w * 1.5)))
+        scale = target_w / float(w)
+        target_h = max(1, int(round(h * scale)))
+        if target_h > 2400:
+            scale = 2400.0 / float(h)
+            target_h = 2400
+            target_w = max(1, int(round(w * scale)))
+        return pil_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    return pil_img
+
+
+def _run_rapid_boxes(
+    ocr: Any, img_np: np.ndarray, use_cls: Optional[bool] = None
+) -> list[tuple[float, float, float, float, str, float]]:
+    res, _ = ocr(img_np, use_cls=False) if use_cls is False else ocr(img_np)
     boxes: list[tuple[float, float, float, float, str, float]] = []
     if not res:
         return boxes
@@ -247,6 +290,61 @@ def _run_rapid_boxes(ocr: Any, img_np: np.ndarray) -> list[tuple[float, float, f
         ys = [float(pt[1]) for pt in bbox]
         boxes.append((min(xs), min(ys), max(xs), max(ys), str(text or ""), float(score or 0.0)))
     return boxes
+
+
+def _dedupe_tiled_boxes(
+    boxes: list[tuple[float, float, float, float, str, float]],
+) -> list[tuple[float, float, float, float, str, float]]:
+    """Deduplicate overlapping boxes from adjacent horizontal strips."""
+    deduped: list[tuple[float, float, float, float, str, float]] = []
+    for box in boxes:
+        x1, y1, x2, y2, text, score = box
+        cy = (y1 + y2) * 0.5
+        bh = max(1.0, y2 - y1)
+        bw = max(1.0, x2 - x1)
+        cleaned = re.sub(r"\s+", " ", text).strip()
+        replaced = False
+        for idx, prev in enumerate(deduped):
+            px1, py1, px2, py2, ptext, pscore = prev
+            pcy = (py1 + py2) * 0.5
+            pbh = max(1.0, py2 - py1)
+            pbw = max(1.0, px2 - px1)
+            x_ov = min(x2, px2) - max(x1, px1)
+            if abs(cy - pcy) <= 0.55 * max(bh, pbh) and x_ov >= 0.5 * min(bw, pbw):
+                pcleaned = re.sub(r"\s+", " ", ptext).strip()
+                if (score, len(cleaned)) > (pscore, len(pcleaned)):
+                    deduped[idx] = box
+                replaced = True
+                break
+        if not replaced:
+            deduped.append(box)
+    return deduped
+
+
+def _run_rapid_boxes_tiled(
+    ocr: Any,
+    img_np: np.ndarray,
+    strip_h: int = 480,
+    overlap: int = 120,
+) -> list[tuple[float, float, float, float, str, float]]:
+    """Run RapidOCR in overlapping horizontal strips to cap peak ONNX activation RAM."""
+    h = int(img_np.shape[0])
+    if h <= strip_h + 60:
+        return _run_rapid_boxes(ocr, img_np, use_cls=False)
+
+    step = max(120, strip_h - overlap)
+    raw_boxes: list[tuple[float, float, float, float, str, float]] = []
+    y0 = 0
+    while y0 < h:
+        y1 = min(h, y0 + strip_h)
+        tile = np.ascontiguousarray(img_np[y0:y1, :])
+        for bx1, by1, bx2, by2, txt, sc in _run_rapid_boxes(ocr, tile, use_cls=False):
+            raw_boxes.append((bx1, by1 + y0, bx2, by2 + y0, txt, sc))
+        del tile
+        if y1 >= h:
+            break
+        y0 += step
+    return _dedupe_tiled_boxes(raw_boxes)
 
 
 def _build_enhanced_image(rgb_np: np.ndarray) -> np.ndarray:
@@ -312,13 +410,14 @@ def _status_rank(status: str) -> int:
 
 def scan_cccd_images(
     sources: list[Union[str, Path, bytes, Image.Image]],
+    low_mem: bool = False,
 ) -> ScanResult:
     """Scan 1 or more images for Vietnamese 12-digit CCCDs using dual-engine OCR."""
     result = ScanResult()
     if not sources:
         return result
 
-    ocr = _get_rapid_ocr()
+    ocr = _get_rapid_ocr(low_mem=low_mem)
     engines_used: list[str] = ["RapidOCR"]
     winrt_checked = False
     winrt_available = False
@@ -332,30 +431,44 @@ def scan_cccd_images(
             result.warnings.append(f"Không đọc được ảnh ({src}): {exc}")
             continue
 
-        pil_up = _upscale_image(pil_orig)
+        pil_up = _prepare_low_mem_image(pil_orig) if low_mem else _upscale_image(pil_orig)
         rgb_np = np.array(pil_up)
         img_h, img_w = rgb_np.shape[:2]
 
-        # Pass 1: RapidOCR on upscaled RGB image.
-        pass1_boxes = _run_rapid_boxes(ocr, rgb_np)
-        pass1_merged = pass1_boxes + _merge_adjacent_numeric_boxes(pass1_boxes)
+        if low_mem:
+            # Low-mem Pass 1: RapidOCR over overlapping horizontal strips.
+            pass1_boxes = _run_rapid_boxes_tiled(ocr, rgb_np)
+            pass1_merged = pass1_boxes + _merge_adjacent_numeric_boxes(pass1_boxes)
+            pass2_merged: list[tuple[float, float, float, float, str, float]] = []
+            has_pass1_cands = any(normalize_cccd_token(b[4]) for b in pass1_merged)
+            if not has_pass1_cands:
+                # Low-mem Pass 2 fallback: CLAHE enhanced strips only if Pass 1 found nothing.
+                enh_np = _build_enhanced_image(rgb_np)
+                pass2_boxes = _run_rapid_boxes_tiled(ocr, enh_np)
+                pass2_merged = pass2_boxes + _merge_adjacent_numeric_boxes(pass2_boxes)
+                del enh_np
+            winrt_full_set: set[str] = set()
+        else:
+            # Pass 1: RapidOCR on upscaled RGB image.
+            pass1_boxes = _run_rapid_boxes(ocr, rgb_np)
+            pass1_merged = pass1_boxes + _merge_adjacent_numeric_boxes(pass1_boxes)
 
-        # Pass 2: RapidOCR on CLAHE contrast-enhanced sharpened image.
-        enh_np = _build_enhanced_image(rgb_np)
-        pass2_boxes = _run_rapid_boxes(ocr, enh_np)
-        pass2_merged = pass2_boxes + _merge_adjacent_numeric_boxes(pass2_boxes)
+            # Pass 2: RapidOCR on CLAHE contrast-enhanced sharpened image.
+            enh_np = _build_enhanced_image(rgb_np)
+            pass2_boxes = _run_rapid_boxes(ocr, enh_np)
+            pass2_merged = pass2_boxes + _merge_adjacent_numeric_boxes(pass2_boxes)
 
-        # Pass 3: Windows native WinRT full-image OCR.
-        winrt_lines = _run_winrt_ocr_lines(pil_up)
-        if not winrt_checked:
-            winrt_checked = True
-            winrt_available = bool(winrt_lines)
-            if winrt_available:
-                engines_used.append("WinRT")
-        winrt_full_set: set[str] = set()
-        for line in winrt_lines:
-            for cand in normalize_cccd_token(line):
-                winrt_full_set.add(cand)
+            # Pass 3: Windows native WinRT full-image OCR.
+            winrt_lines = _run_winrt_ocr_lines(pil_up)
+            if not winrt_checked:
+                winrt_checked = True
+                winrt_available = bool(winrt_lines)
+                if winrt_available:
+                    engines_used.append("WinRT")
+            winrt_full_set = set()
+            for line in winrt_lines:
+                for cand in normalize_cccd_token(line):
+                    winrt_full_set.add(cand)
 
         # Cluster candidate CCCD boxes across Pass 1 and Pass 2.
         clusters: list[dict[str, Any]] = []
@@ -424,33 +537,54 @@ def scan_cccd_images(
 
             if crop_rgb.size > 0:
                 ch, cw = crop_rgb.shape[:2]
-                zoom_scale = min(max(3.0, 72.0 / max(1, ch)), 220.0 / max(1, ch))
-                if zoom_scale > 1.05:
-                    new_w = max(1, int(round(cw * zoom_scale)))
-                    new_h = max(1, int(round(ch * zoom_scale)))
-                    zoomed = cv2.resize(crop_rgb, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
+                if low_mem:
+                    zoom_scale = min(2.0, 96.0 / max(1, ch))
+                    if zoom_scale > 1.05:
+                        new_w = max(1, int(round(cw * zoom_scale)))
+                        new_h = max(1, int(round(ch * zoom_scale)))
+                        zoomed = cv2.resize(crop_rgb, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
+                    else:
+                        zoomed = crop_rgb
+                    bordered = cv2.copyMakeBorder(
+                        zoomed, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=(255, 255, 255)
+                    )
+                    crop_png = _encode_png(bordered)
+
+                    has_strong_valid = any(
+                        is_valid_vn_cccd(cand) and sc >= 0.90 for cand, sc, _, _ in votes
+                    )
+                    if not has_strong_valid:
+                        for _, _, _, _, txt, sc in _run_rapid_boxes(ocr, bordered, use_cls=False):
+                            for cand in normalize_cccd_token(txt):
+                                votes.append((cand, sc, "rapid", "p4_rapid"))
                 else:
-                    zoomed = crop_rgb
-                bordered = cv2.copyMakeBorder(
-                    zoomed, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=(255, 255, 255)
-                )
-                crop_png = _encode_png(bordered)
+                    zoom_scale = min(max(3.0, 72.0 / max(1, ch)), 220.0 / max(1, ch))
+                    if zoom_scale > 1.05:
+                        new_w = max(1, int(round(cw * zoom_scale)))
+                        new_h = max(1, int(round(ch * zoom_scale)))
+                        zoomed = cv2.resize(crop_rgb, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
+                    else:
+                        zoomed = crop_rgb
+                    bordered = cv2.copyMakeBorder(
+                        zoomed, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=(255, 255, 255)
+                    )
+                    crop_png = _encode_png(bordered)
 
-                # Pass 4a: RapidOCR on 3x zoomed padded crop.
-                for _, _, _, _, txt, sc in _run_rapid_boxes(ocr, bordered):
-                    for cand in normalize_cccd_token(txt):
-                        votes.append((cand, sc, "rapid", "p4_rapid"))
+                    # Pass 4a: RapidOCR on 3x zoomed padded crop.
+                    for _, _, _, _, txt, sc in _run_rapid_boxes(ocr, bordered):
+                        for cand in normalize_cccd_token(txt):
+                            votes.append((cand, sc, "rapid", "p4_rapid"))
 
-                # Pass 4b: WinRT OCR on 3x zoomed padded crop.
-                crop_pil = Image.fromarray(bordered)
-                crop_winrt_lines = _run_winrt_ocr_lines(crop_pil)
-                if crop_winrt_lines and not winrt_available:
-                    winrt_available = True
-                    if "WinRT" not in engines_used:
-                        engines_used.append("WinRT")
-                for line in crop_winrt_lines:
-                    for cand in normalize_cccd_token(line):
-                        votes.append((cand, 0.95, "winrt", "p4_winrt"))
+                    # Pass 4b: WinRT OCR on 3x zoomed padded crop.
+                    crop_pil = Image.fromarray(bordered)
+                    crop_winrt_lines = _run_winrt_ocr_lines(crop_pil)
+                    if crop_winrt_lines and not winrt_available:
+                        winrt_available = True
+                        if "WinRT" not in engines_used:
+                            engines_used.append("WinRT")
+                    for line in crop_winrt_lines:
+                        for cand in normalize_cccd_token(line):
+                            votes.append((cand, 0.95, "winrt", "p4_winrt"))
 
             # Add Pass 3 full-image WinRT votes for any candidate matching this cell.
             existing_cands = {v[0] for v in votes}
@@ -503,7 +637,10 @@ def scan_cccd_images(
 
             if valid_vn and agree_both:
                 status = "verified"
-            elif valid_vn and winner_st["count"] >= 2 and winner_st["best_score"] >= 0.92:
+            elif valid_vn and (
+                (winner_st["count"] >= 2 and winner_st["best_score"] >= 0.92)
+                or (low_mem and winner_st["best_score"] >= 0.90)
+            ):
                 status = "high"
             else:
                 status = "check"
@@ -598,6 +735,10 @@ def scan_cccd_images(
                         existing.name = entry.name
                     if not existing.crop_png and entry.crop_png:
                         existing.crop_png = entry.crop_png
+
+        if low_mem:
+            del rgb_np, pil_up, pil_orig
+            gc.collect()
 
     result.entries = list(by_cccd.values())
     result.engines_used = engines_used
