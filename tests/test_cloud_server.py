@@ -3680,6 +3680,7 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
                 p.ensure_initialized = _fake_ensure  # type: ignore[method-assign]
 
             # Case 1: ect_completed rotates out with 0s grace even when grace=5.0s
+            mgr.auto_rotate_next_lesson = False
             now1 = time.monotonic()
             panes[0].initialized = True
             panes[0].current_url = ls1_url
@@ -4089,6 +4090,7 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
                     },
                     now_mono=time.monotonic(),
                 )
+                mgr1.auto_rotate_next_lesson = False
                 mgr1._rotation_active = True
                 mgr1._rotation_action = "select_course"
                 mgr1._rotation_target_url = c1_url
@@ -4682,6 +4684,185 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(cat), 1)
             self.assertIsNone(cat[0]["progress_pct"])
             self.assertFalse(cat[0]["completed"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    async def test_pipelined_next_round_keeps_3_tabs_saturated_and_does_not_skip_straggler(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_pipe_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            mgr.low_mem = False
+            mgr.max_open_tabs = 3
+            mgr.auto_rotate_enabled = True
+            mgr.auto_rotate_next_lesson = True
+            mgr.auto_rotate_next_course = False
+            mgr.auto_rotate_finish_grace_sec = 0.0
+            await mgr.apply_cccd_batch(
+                [
+                    ("HV 1", "052205001001"),
+                    ("HV 2", "052205001002"),
+                    ("HV 3", "052205001003"),
+                    ("HV 4", "052205001004"),
+                ],
+                remove_empty_placeholders=True,
+                auto_login=False,
+            )
+            panes = [mgr._panes[acc.id] for acc in mgr.store.accounts]
+            mgr.store.set_active_account(panes[0].account_id, save=False)
+
+            course_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-pipe-1"
+            ls1_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/pipe-bai-1-101"
+            ls2_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/pipe-bai-2-102"
+            lesson_by_id = {p.account_id: 0 for p in panes}
+
+            class _FakePage:
+                def is_closed(self) -> bool:
+                    return False
+
+            for p in panes:
+                p.state_file.parent.mkdir(parents=True, exist_ok=True)
+                p.state_file.write_text('{"cookies":[{"name":"sid","value":"ok"}]}', encoding="utf-8")
+                p.login_status = "logged_in"
+                p.course_list.update_from_payload(
+                    {
+                        "status": "ready",
+                        "logged_in": True,
+                        "courses": [
+                            {
+                                "title": "Môn Pipe",
+                                "url": course_url,
+                                "first_lesson_url": ls1_url,
+                                "lessons": [
+                                    {"title": "Bài 1", "url": ls1_url, "completed": False},
+                                    {"title": "Bài 2", "url": ls2_url, "completed": False},
+                                ],
+                            }
+                        ],
+                    }
+                )
+
+                async def _fake_nav(action: str, url: str = "", _p=p) -> bool:
+                    lesson_by_id[_p.account_id] = 1
+                    _p.initialized = True
+                    _p.page = _FakePage()  # type: ignore[assignment]
+                    _p.background_sleep = False
+                    _p.current_url = url or ls1_url
+                    _p.last_url = _p.current_url
+                    _p.lesson_timer.update_from_probe(
+                        {
+                            "found": True,
+                            "source": "ect_countdown",
+                            "remaining_sec": 900,
+                            "total_sec": 900,
+                            "paused": False,
+                            "finished": False,
+                            "slide_key": "/slides/slide/pipe-bai-1-101",
+                        },
+                        now_mono=100.0,
+                    )
+                    return True
+
+                async def _fake_ensure(initial_url: str | None = None, auto_sleep_idle: bool = True, _p=p) -> tuple[bool, str]:
+                    _p.initialized = True
+                    _p.page = _FakePage()  # type: ignore[assignment]
+                    _p.background_sleep = False
+                    cur = initial_url or (ls1_url if lesson_by_id[_p.account_id] <= 1 else ls2_url)
+                    _p.current_url = cur
+                    _p.last_url = cur
+                    return (True, "")
+
+                async def _fake_sleep(mode: str = "auto", close_browser_if_idle: bool = True, _p=p) -> tuple[bool, str]:
+                    if mode == "background":
+                        _p.background_sleep = True
+                        return (True, "background")
+                    _p.initialized = False
+                    _p.background_sleep = False
+                    return (True, "deep")
+
+                async def _fake_switch(direction: str, _p=p) -> dict:
+                    if lesson_by_id[_p.account_id] < 2:
+                        lesson_by_id[_p.account_id] = 2
+                        _p.current_url = ls2_url
+                        _p.last_url = ls2_url
+                        return {"ok": True, "clicked": True, "reason": "ok", "label": "Bài tiếp", "direction": direction}
+                    return {"ok": False, "clicked": False, "reason": "not_found", "label": "", "direction": direction}
+
+                async def _fake_wait(prev_url: str, _p=p) -> None:
+                    _p.lesson_timer.update_from_probe(
+                        {
+                            "found": True,
+                            "source": "ect_countdown",
+                            "remaining_sec": 900,
+                            "total_sec": 900,
+                            "paused": False,
+                            "finished": False,
+                            "slide_key": "/slides/slide/pipe-bai-2-102",
+                        },
+                        now_mono=200.0,
+                    )
+
+                p.navigate = _fake_nav  # type: ignore[method-assign]
+                p.ensure_initialized = _fake_ensure  # type: ignore[method-assign]
+                p.sleep_tab = _fake_sleep  # type: ignore[method-assign]
+                p.switch_lesson = _fake_switch  # type: ignore[method-assign]
+                p._wait_after_lesson_switch = _fake_wait  # type: ignore[method-assign]
+
+            # Start Round 1: HV1, HV2, HV3 open on Lesson 1; HV4 queued
+            res = await mgr.select_course("all", course_url, "Môn Pipe", apply_all=True, enter_first_lesson=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual(mgr.open_tab_count(), 3)
+            self.assertEqual(mgr.get_rotation_state()["round"], 1)
+
+            # Finish HV1 & HV2 on Lesson 1 while HV3 stays open on Lesson 1
+            now1 = 300.0
+            for p in (panes[0], panes[1]):
+                p.lesson_timer.update_from_probe(
+                    {"found": True, "source": "ect_countdown", "remaining_sec": 0, "total_sec": 300, "paused": False, "finished": True, "slide_key": "/slides/slide/pipe-bai-1-101"},
+                    now_mono=now1,
+                )
+            st1 = await mgr.run_auto_rotation_step(now_mono=now1 + 1.0)
+            # HV4 rotated in on Lesson 1, AND Phase B.5 immediately pipelined Round 2 opening HV1 on Lesson 2!
+            self.assertTrue(st1["advanced_round"])
+            self.assertEqual(st1["round"], 2)
+            self.assertEqual(mgr.open_tab_count(), 3)
+            self.assertTrue(panes[0].initialized)
+            self.assertEqual(lesson_by_id[panes[0].account_id], 2)  # HV1 jumped straight into Lesson 2
+            self.assertTrue(panes[2].initialized)
+            self.assertEqual(lesson_by_id[panes[2].account_id], 1)  # HV3 still finishing Lesson 1
+            self.assertTrue(panes[3].initialized)
+            self.assertEqual(lesson_by_id[panes[3].account_id], 1)  # HV4 still finishing Lesson 1
+            self.assertEqual(mgr._rotation_prev_round_ids, {panes[2].account_id, panes[3].account_id})
+            self.assertEqual(mgr._rotation_queue, [panes[1].account_id])  # HV2 queued for Lesson 2
+
+            # Checkpoint preserves prev_round_keys
+            cp = mgr.export_learning_checkpoint()
+            self.assertEqual(len(cp["auto_rotate"]["prev_round_keys"]), 2)
+
+            # Finish HV3 (straggler from Lesson 1): must queue for Lesson 2, NOT be marked completed for Round 2!
+            now2 = 400.0
+            panes[2].lesson_timer.update_from_probe(
+                {"found": True, "source": "ect_countdown", "remaining_sec": 0, "total_sec": 300, "paused": False, "finished": True, "slide_key": "/slides/slide/pipe-bai-1-101"},
+                now_mono=now2,
+            )
+            await mgr.run_auto_rotation_step(now_mono=now2 + 1.0)
+            self.assertNotIn(panes[2].account_id, mgr._rotation_completed_ids)
+            self.assertIn(panes[2].account_id, mgr._rotation_queue)
+            self.assertTrue(panes[1].initialized)
+            self.assertEqual(lesson_by_id[panes[1].account_id], 2)  # HV2 opened on Lesson 2
+            self.assertEqual(mgr.open_tab_count(), 3)
+
+            # Finish HV4 (straggler from Lesson 1): HV3 opens on Lesson 2, HV4 queues for Lesson 2
+            now3 = 500.0
+            panes[3].lesson_timer.update_from_probe(
+                {"found": True, "source": "ect_countdown", "remaining_sec": 0, "total_sec": 300, "paused": False, "finished": True, "slide_key": "/slides/slide/pipe-bai-1-101"},
+                now_mono=now3,
+            )
+            await mgr.run_auto_rotation_step(now_mono=now3 + 1.0)
+            self.assertNotIn(panes[3].account_id, mgr._rotation_completed_ids)
+            self.assertIn(panes[3].account_id, mgr._rotation_queue)
+            self.assertTrue(panes[2].initialized)
+            self.assertEqual(lesson_by_id[panes[2].account_id], 2)  # HV3 opened on Lesson 2
+            self.assertEqual(mgr.open_tab_count(), 3)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

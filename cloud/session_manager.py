@@ -1617,6 +1617,7 @@ class CloudSessionManager:
         self._rotation_participants: list[str] = []
         self._rotation_queue: list[str] = []
         self._rotation_completed_ids: set[str] = set()
+        self._rotation_prev_round_ids: set[str] = set()
         self._rotation_total: int = 0
         self._rotation_round: int = 0
         self._rotation_round_progressed: bool = False
@@ -2313,6 +2314,11 @@ class CloudSessionManager:
             k = self._pane_progress_key(self._panes.get(aid))
             if k and k not in completed_keys:
                 completed_keys.append(k)
+        prev_round_keys: list[str] = []
+        for aid in sorted(self._rotation_prev_round_ids):
+            k = self._pane_progress_key(self._panes.get(aid))
+            if k and k not in prev_round_keys:
+                prev_round_keys.append(k)
 
         students: dict[str, Any] = {}
         total_completed_lessons = 0
@@ -2413,6 +2419,7 @@ class CloudSessionManager:
                 "participant_keys": participant_keys,
                 "queue_keys": queue_keys,
                 "completed_keys": completed_keys,
+                "prev_round_keys": prev_round_keys,
                 "courses_catalog": courses_catalog,
             },
             "students": students,
@@ -2549,6 +2556,13 @@ class CloudSessionManager:
                     p.resume_lesson_url = ""
             self._rotation_completed_ids = completed_ids
 
+            prev_round_ids: set[str] = set()
+            for prk in ar.get("prev_round_keys") or []:
+                p = self._find_pane_by_progress_key(str(prk))
+                if p is not None:
+                    prev_round_ids.add(p.account_id)
+            self._rotation_prev_round_ids = prev_round_ids
+
             participants: list[str] = []
             for pk in ar.get("participant_keys") or []:
                 p = self._find_pane_by_progress_key(str(pk))
@@ -2621,6 +2635,7 @@ class CloudSessionManager:
         self._completed_course_paths.clear()
         self._rotation_visited_course_paths.clear()
         self._rotation_completed_ids.clear()
+        self._rotation_prev_round_ids.clear()
         self._pending_resume_after_login = False
         try:
             if self.rotation_state_file.exists():
@@ -2729,6 +2744,9 @@ class CloudSessionManager:
         self._rotation_completed_ids = {
             aid for aid in self._rotation_completed_ids if aid in valid_ids
         }
+        self._rotation_prev_round_ids = {
+            aid for aid in self._rotation_prev_round_ids if aid in valid_ids
+        }
 
     def get_rotation_state(self) -> dict[str, Any]:
         self._prune_rotation_ids()
@@ -2773,6 +2791,7 @@ class CloudSessionManager:
             self._rotation_active = False
             self._rotation_queue.clear()
             self._rotation_participants.clear()
+            self._rotation_prev_round_ids.clear()
             self._rotation_visited_course_paths.clear()
             self._rotation_course_index = 0
             self._rotation_current_course_url = ""
@@ -2785,6 +2804,7 @@ class CloudSessionManager:
         self._rotation_active = False
         self._rotation_queue.clear()
         self._rotation_participants.clear()
+        self._rotation_prev_round_ids.clear()
         self._rotation_retry_counts.clear()
         self._rotation_visited_course_paths.clear()
         self._rotation_course_index = 0
@@ -2831,6 +2851,7 @@ class CloudSessionManager:
         self._rotation_participants = [p.account_id for p in all_p]
         self._rotation_queue = [p.account_id for p in saved_panes]
         self._rotation_completed_ids = set()
+        self._rotation_prev_round_ids.clear()
         self._rotation_total = len(all_p)
         self._rotation_round = 1
         self._rotation_round_progressed = True
@@ -2996,6 +3017,7 @@ class CloudSessionManager:
         self._rotation_shared_first_url = nxt["first_lesson_url"]
         self._rotation_queue = list(next_participants)
         self._rotation_completed_ids = set()
+        self._rotation_prev_round_ids.clear()
         self._rotation_retry_counts.clear()
         self._rotation_total = len(next_participants)
         self._rotation_round = 1
@@ -3462,10 +3484,7 @@ class CloudSessionManager:
                     )
                     if ok_s and mode_s == "deep":
                         pane.resume_lesson_url = ""
-                        self._rotation_completed_ids.add(pane.account_id)
-                        self._rotation_queue = [
-                            aid for aid in self._rotation_queue if aid != pane.account_id
-                        ]
+                        self._mark_pane_finished_round_unlocked(pane.account_id)
                         self._save_rotation_state()
                     healed += 1
                     continue
@@ -3557,13 +3576,29 @@ class CloudSessionManager:
                                 if fin_lp and is_lesson_slide_url(fin_url):
                                     pane.completed_lesson_paths.add(fin_lp)
                                 pane.resume_lesson_url = ""
-                                self._rotation_completed_ids.add(pane.account_id)
-                                self._rotation_queue = [
-                                    aid for aid in self._rotation_queue if aid != pane.account_id
-                                ]
+                                self._mark_pane_finished_round_unlocked(pane.account_id)
                                 self._save_rotation_state()
                                 healed += 1
         return healed
+
+    def _mark_pane_finished_round_unlocked(self, account_id: str) -> bool:
+        """Record a pane finishing its current lesson.
+        If it was a straggler from the previous round, enqueue it for the active next round
+        instead of marking it completed for the active round. Returns True if requeued."""
+        if account_id in self._rotation_prev_round_ids:
+            self._rotation_prev_round_ids.discard(account_id)
+            if (
+                self._rotation_active
+                and account_id not in self._rotation_queue
+                and account_id not in self._rotation_completed_ids
+            ):
+                self._rotation_queue.append(account_id)
+            return True
+        self._rotation_completed_ids.add(account_id)
+        self._rotation_queue = [
+            aid for aid in self._rotation_queue if aid != account_id
+        ]
+        return False
 
     async def run_auto_rotation_step(
         self, now_mono: Optional[float] = None
@@ -3631,22 +3666,82 @@ class CloudSessionManager:
                         if fin_lp and is_lesson_slide_url(fin_url):
                             pane.completed_lesson_paths.add(fin_lp)
                         pane.resume_lesson_url = ""
-                        self._rotation_completed_ids.add(pane.account_id)
-                        self._rotation_queue = [
-                            aid for aid in self._rotation_queue if aid != pane.account_id
-                        ]
-                        rotated_out += 1
-                        logger.info(
-                            "Rotation OUT (finished): %s (completed=%d/%d)",
-                            pane.account_name,
-                            len(self._rotation_completed_ids),
-                            self._rotation_total,
+                        requeued_prev = self._mark_pane_finished_round_unlocked(
+                            pane.account_id
                         )
+                        rotated_out += 1
+                        if requeued_prev:
+                            logger.info(
+                                "Rotation OUT (prev round finished): %s -> queued for round %d",
+                                pane.account_name,
+                                self._rotation_round,
+                            )
+                        else:
+                            logger.info(
+                                "Rotation OUT (finished): %s (completed=%d/%d)",
+                                pane.account_name,
+                                len(self._rotation_completed_ids),
+                                self._rotation_total,
+                            )
             if rotated_out > 0:
                 self._save_rotation_state()
 
             # Phase B: Fill open tab slots up to max_open_tabs from rotation queue.
             rotated_in += await self._fill_rotation_slots_unlocked(now)
+
+            # Phase B.5: Pipelined next-round fill — if current queue is empty and slots are free (< max_open_tabs),
+            # immediately start Round N+1 for already-completed students so all max_open_tabs stay busy.
+            if (
+                self._rotation_active
+                and self.auto_rotate_next_lesson
+                and not self._rotation_queue
+                and 0 < self.open_tab_count() < self.max_open_tabs
+                and self._rotation_completed_ids
+                and self._rotation_round_progressed
+            ):
+                can_pipeline = True
+                if self.low_mem and self.open_tab_count() >= 2:
+                    if time.monotonic() < self._ram_relief_until_mono:
+                        can_pipeline = False
+                    else:
+                        ram_used, ram_limit = detect_memory_limits()
+                        if self.is_ram_pressured(ram_used, ram_limit, hard=False):
+                            can_pipeline = False
+                if can_pipeline:
+                    ready_next = [
+                        aid
+                        for aid in self._rotation_participants
+                        if aid in self._rotation_completed_ids
+                        and aid in self._panes
+                        and not self._panes[aid].initialized
+                        and self._is_course_eligible_pane(self._panes[aid])
+                    ]
+                    if ready_next:
+                        still_open = {
+                            p.account_id
+                            for p in self._panes.values()
+                            if p.initialized
+                        }
+                        self._rotation_prev_round_ids.update(still_open)
+                        self._rotation_round += 1
+                        self._rotation_action = "switch_lesson"
+                        self._rotation_direction = "next"
+                        self._rotation_target_url = ""
+                        self._rotation_target_title = ""
+                        self._rotation_queue = list(ready_next)
+                        self._rotation_completed_ids = set()
+                        self._rotation_retry_counts.clear()
+                        self._rotation_total = len(self._rotation_participants)
+                        self._rotation_round_progressed = False
+                        advanced_round = True
+                        logger.info(
+                            "Rotation PIPELINE NEXT LESSON: round=%d, ready=%d, prev_round_open=%d",
+                            self._rotation_round,
+                            len(ready_next),
+                            len(still_open),
+                        )
+                        self._save_rotation_state()
+                        rotated_in += await self._fill_rotation_slots_unlocked(now)
 
             # Phase C: Advance to next lesson round, or next course, or stop cleanly.
             if (
@@ -3673,6 +3768,7 @@ class CloudSessionManager:
                         self._rotation_target_title = ""
                         self._rotation_queue = list(next_participants)
                         self._rotation_completed_ids = set()
+                        self._rotation_prev_round_ids.clear()
                         self._rotation_retry_counts.clear()
                         self._rotation_total = len(next_participants)
                         self._rotation_round_progressed = False
@@ -4051,6 +4147,7 @@ class CloudSessionManager:
                     self._rotation_participants = [p.account_id for p in ordered_panes]
                     self._rotation_queue = [p.account_id for p in waiting_panes]
                     self._rotation_completed_ids = set()
+                    self._rotation_prev_round_ids.clear()
                     self._rotation_retry_counts.clear()
                     self._rotation_total = len(ordered_panes)
                     self._rotation_round = 1
@@ -4458,6 +4555,7 @@ class CloudSessionManager:
                         p.account_id for p in waiting_panes + failed_run_panes
                     ]
                     self._rotation_completed_ids = {p.account_id for p in already_done_panes}
+                    self._rotation_prev_round_ids.clear()
                     self._rotation_retry_counts.clear()
                     self._rotation_total = len(ordered_panes)
                     self._rotation_round = 1
@@ -4706,6 +4804,7 @@ class CloudSessionManager:
         ]
         self._rotation_queue = [aid for aid in self._rotation_queue if aid != acc_id]
         self._rotation_completed_ids.discard(acc_id)
+        self._rotation_prev_round_ids.discard(acc_id)
         self._sync_panes_from_store()
         if ok:
             self.mark_remote_sync_dirty()
