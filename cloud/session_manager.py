@@ -1711,6 +1711,10 @@ class CloudSessionManager:
         self._batch_login_retried: set[str] = set()
         self._rotation_retry_counts: dict[str, int] = {}
         self._course_recheck_counts: dict[tuple[str, str], int] = {}
+        self.auto_sync_progress_on_startup: bool = bool(
+            os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+            or os.environ.get("ECOTEK_AUTO_SYNC_PROGRESS", "").strip() == "1"
+        )
         self._progress_sync_task: Optional[asyncio.Task] = None
         self._progress_sync_state: dict[str, Any] = {
             "running": False,
@@ -1773,6 +1777,8 @@ class CloudSessionManager:
                 self.max_open_tabs,
                 len(self._rotation_queue),
             )
+            if self.auto_sync_progress_on_startup and not self._stop_event.is_set():
+                self.start_sync_all_students_progress("all")
         except asyncio.CancelledError:
             pass
         except Exception as exc:
@@ -3597,8 +3603,24 @@ class CloudSessionManager:
                 if idx < len(target_ids):
                     await asyncio.sleep(0.15)
             self._progress_sync_state["error"] = ""
+            samples: list[str] = []
+            for aid in target_ids[:3]:
+                p = self._panes.get(aid)
+                if p is None:
+                    continue
+                chs = [c for c in p.course_list.courses if is_course_channel_url(c.url)]
+                if not chs:
+                    samples.append(f"{p.account_name}: 0 môn")
+                    continue
+                with_pct = [c for c in chs if c.progress_pct is not None or c.is_100_complete()]
+                pick = with_pct[0] if with_pct else chs[0]
+                pct_lbl = "100% Complete" if pick.is_100_complete() else (f"{pick.progress_pct}%" if pick.progress_pct is not None else "--%")
+                samples.append(f"{p.account_name}: {pick.title[:28]}={pct_lbl} ({len(chs)} môn)")
             logger.info(
-                "Synced course %% progress for %d/%d students", updated, len(target_ids)
+                "Synced course %% progress for %d/%d students%s",
+                updated,
+                len(target_ids),
+                (f" | sample: {'; '.join(samples)}" if samples else ""),
             )
         except asyncio.CancelledError:
             pass
@@ -4090,6 +4112,15 @@ class CloudSessionManager:
                                 pane.account_name,
                                 len(self._rotation_completed_ids),
                                 self._rotation_total,
+                            )
+                        if (
+                            self.auto_sync_progress_on_startup
+                            and not self._stop_event.is_set()
+                            and pane.state_file.exists()
+                        ):
+                            asyncio.create_task(
+                                self.sync_student_course_progress(pane.account_id),
+                                name=f"EcoTekSyncPct_{pane.account_id}",
                             )
             if rotated_out > 0:
                 self._save_rotation_state()

@@ -1607,7 +1607,15 @@ _HTML_LOGIN_FORM_RE = re.compile(
     re.IGNORECASE,
 )
 _HTML_COMPLETE_RE = re.compile(
-    r"o_wslides_channel_completion_completed|\bcompleted?\b|hoàn\s*thành|đã\s*hoàn\s*tất",
+    r"o_wslides_channel_completion_completed",
+    re.IGNORECASE,
+)
+_HTML_COMPLETE_TEXT_RE = re.compile(
+    r"\bcompleted?\b|hoàn\s*thành|đã\s*hoàn\s*tất",
+    re.IGNORECASE,
+)
+_HTML_PROGRESS_BAR_TAG_RE = re.compile(
+    r"<[^>]*\b(?:progress-bar|progressbar)\b[^>]*>",
     re.IGNORECASE,
 )
 _HTML_ARIA_PCT_RE = re.compile(r'aria-valuenow=["\'](\d{1,3}(?:\.\d+)?)["\']', re.IGNORECASE)
@@ -1632,13 +1640,22 @@ def _strip_html_text(fragment: str) -> str:
 
 def _extract_card_progress_html(card_html: str, card_text: str) -> tuple[Optional[int], bool]:
     pct: Optional[int] = None
-    m_aria = _HTML_ARIA_PCT_RE.search(card_html)
-    if m_aria:
-        pct = max(0, min(100, int(round(float(m_aria.group(1))))))
+    bar_tags = _HTML_PROGRESS_BAR_TAG_RE.findall(card_html)
+    for tag in bar_tags:
+        m_aria = _HTML_ARIA_PCT_RE.search(tag)
+        if m_aria:
+            pct = max(0, min(100, int(round(float(m_aria.group(1))))))
+            break
     if pct is None:
-        m_w = _HTML_WIDTH_PCT_RE.search(card_html)
-        if m_w:
-            pct = max(0, min(100, int(round(float(m_w.group(1))))))
+        for tag in bar_tags:
+            m_w = _HTML_WIDTH_PCT_RE.search(tag)
+            if m_w:
+                pct = max(0, min(100, int(round(float(m_w.group(1))))))
+                break
+    if pct is None:
+        m_aria_any = _HTML_ARIA_PCT_RE.search(card_html)
+        if m_aria_any:
+            pct = max(0, min(100, int(round(float(m_aria_any.group(1))))))
     if pct is None:
         m_t = _HTML_TEXT_PCT_RE.search(card_text)
         if m_t:
@@ -1648,7 +1665,7 @@ def _extract_card_progress_html(card_html: str, card_text: str) -> tuple[Optiona
     completed = bool(
         (pct is not None and pct >= 100)
         or _HTML_COMPLETE_RE.search(card_html)
-        or _HTML_COMPLETE_RE.search(card_text)
+        or _HTML_COMPLETE_TEXT_RE.search(card_text)
     )
     if completed and pct is None:
         pct = 100

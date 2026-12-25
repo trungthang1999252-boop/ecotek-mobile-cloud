@@ -77,6 +77,7 @@ class TestCourseLinks(unittest.TestCase):
             </div>
           </div>
           <div class="card o_wslides_course_card">
+            <img src="/course.png" style="width: 100%" />
             <div class="card-body">
               <a href="/slides/dao-duc-nguoi-lai-xe-2"><h5 class="card-title">Đạo đức người lái xe</h5></a>
             </div>
