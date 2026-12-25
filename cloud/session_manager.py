@@ -1565,6 +1565,8 @@ class CloudSessionManager:
         self._pending_autopilot_after_login: bool = False
         self._user_paused_rotation: bool = False
         self._ram_relief_until_mono: float = 0.0
+        self._batch_login_retried: set[str] = set()
+        self._rotation_retry_counts: dict[str, int] = {}
         self._panes: dict[str, CloudBrowserPane] = {}
         self._batch_login_queue: list[tuple[str, str]] = []
         self._sync_panes_from_store()
@@ -1997,6 +1999,18 @@ class CloudSessionManager:
             self._run_batch_login_worker(), name="EcoTekCloudBatchLogin"
         )
 
+    def _can_auto_relogin_pane(self, pane: Optional[CloudBrowserPane]) -> bool:
+        if pane is None:
+            return False
+        digits = "".join(ch for ch in str(pane.account_cccd or "") if ch.isdigit())
+        if len(digits) != 12:
+            return False
+        if pane.login_status == "captcha":
+            return False
+        if str(pane.login_error or "").startswith("EcoTek báo lỗi:"):
+            return False
+        return True
+
     async def _run_batch_login_worker(self) -> None:
         delay = 1.2 if self.low_mem else 0.8
         while self._batch_login_queue and not self._stop_event.is_set():
@@ -2006,6 +2020,18 @@ class CloudSessionManager:
                 async with self._login_lock:
                     if not self._stop_event.is_set():
                         status = await pane.start_auto_login(cccd)
+                        should_retry = (
+                            status == "error"
+                            and acc_id not in self._batch_login_retried
+                            and self._can_auto_relogin_pane(pane)
+                        )
+                        if status == "logged_in":
+                            self._batch_login_retried.discard(acc_id)
+                        elif should_retry:
+                            self._batch_login_retried.add(acc_id)
+                            pane.login_status = "queued"
+                            pane.login_error = ""
+                            self._batch_login_queue.append((acc_id, cccd))
                         has_more = bool(self._batch_login_queue)
                         if (
                             status == "logged_in"
@@ -2017,7 +2043,7 @@ class CloudSessionManager:
                             )
                         elif (
                             status == "error"
-                            and has_more
+                            and (has_more or should_retry)
                             and pane.initialized
                             and not pane.is_active_learning_session()
                         ):
@@ -2216,6 +2242,7 @@ class CloudSessionManager:
         if not isinstance(checkpoint, dict):
             return {"ok": False, "error": "invalid_checkpoint"}
         self._user_paused_rotation = False
+        self._rotation_retry_counts.clear()
 
         raw_students = checkpoint.get("students")
         restored_students = 0
@@ -2534,6 +2561,7 @@ class CloudSessionManager:
         self._rotation_active = False
         self._rotation_queue.clear()
         self._rotation_participants.clear()
+        self._rotation_retry_counts.clear()
         self._rotation_visited_course_paths.clear()
         self._rotation_course_index = 0
         self._rotation_current_course_url = ""
@@ -2544,6 +2572,7 @@ class CloudSessionManager:
     async def start_auto_rotation_now(self) -> dict[str, Any]:
         self._user_paused_rotation = False
         self.auto_rotate_enabled = True
+        self._rotation_retry_counts.clear()
         self._prune_rotation_ids()
         open_panes: list[CloudBrowserPane] = []
         saved_panes: list[CloudBrowserPane] = []
@@ -2724,6 +2753,7 @@ class CloudSessionManager:
         self._rotation_shared_first_url = nxt["first_lesson_url"]
         self._rotation_queue = list(next_participants)
         self._rotation_completed_ids = set()
+        self._rotation_retry_counts.clear()
         self._rotation_total = len(next_participants)
         self._rotation_round = 1
         self._rotation_round_progressed = False
@@ -2742,15 +2772,29 @@ class CloudSessionManager:
                     break
             next_id = self._rotation_queue.pop(0)
             pane = self._panes.get(next_id)
-            if (
-                pane is None
-                or pane.initialized
-                or not self._is_course_eligible_pane(pane)
-            ):
+            if pane is None or pane.initialized:
+                continue
+            if not self._is_course_eligible_pane(pane):
+                if (
+                    self._can_auto_relogin_pane(pane)
+                    and self._rotation_retry_counts.get(next_id, 0) < 1
+                ):
+                    self._rotation_retry_counts[next_id] = 1
+                    try:
+                        re_st = await pane.start_auto_login(pane.account_cccd)
+                    except Exception:
+                        re_st = "error"
+                    if pane.initialized and not pane.is_active_learning_session():
+                        await pane.sleep_tab(
+                            mode="deep", close_browser_if_idle=False
+                        )
+                    if re_st == "logged_in":
+                        self._rotation_queue.insert(0, next_id)
                 continue
 
             ok = False
             skipped_completed = False
+            last_switch_reason = ""
             if pane.resume_lesson_url:
                 try:
                     ok, _ = await pane.ensure_initialized(
@@ -2857,6 +2901,7 @@ class CloudSessionManager:
                         )
                     except Exception:
                         res_sw = {"clicked": False, "reason": "script_error"}
+                    last_switch_reason = str(res_sw.get("reason") or "")
                     if res_sw.get("clicked"):
                         pane.lesson_timer.clear()
                         try:
@@ -2875,6 +2920,7 @@ class CloudSessionManager:
                             prev_u2 = pane.current_url
                             res_sw2 = await pane.switch_lesson("next")
                             if not res_sw2.get("clicked"):
+                                last_switch_reason = str(res_sw2.get("reason") or "")
                                 ok = False
                                 break
                             pane.lesson_timer.clear()
@@ -2914,6 +2960,38 @@ class CloudSessionManager:
                 if not ok and pane.init_error in ("low_ram", "max_tabs_reached"):
                     self._rotation_queue.insert(0, next_id)
                     break
+                if (
+                    "/web/login" in cur_low
+                    and self._can_auto_relogin_pane(pane)
+                    and self._rotation_retry_counts.get(next_id, 0) < 1
+                ):
+                    self._rotation_retry_counts[next_id] = 1
+                    try:
+                        re_st = await pane.start_auto_login(pane.account_cccd)
+                    except Exception:
+                        re_st = "error"
+                    if pane.initialized and not pane.is_active_learning_session():
+                        await pane.sleep_tab(
+                            mode="deep", close_browser_if_idle=False
+                        )
+                    if re_st == "logged_in":
+                        self._rotation_queue.insert(0, next_id)
+                    continue
+                is_end_of_course = (
+                    self._rotation_action == "switch_lesson"
+                    and last_switch_reason == "not_found"
+                )
+                if (
+                    not ok
+                    and not is_end_of_course
+                    and "/web/login" not in cur_low
+                    and self._rotation_retry_counts.get(next_id, 0) < 1
+                ):
+                    self._rotation_retry_counts[next_id] = 1
+                    if next_id not in self._rotation_queue:
+                        self._rotation_queue.append(next_id)
+                    if len(self._rotation_queue) == 1:
+                        break
                 continue
 
             active_pane = self._panes.get(self.store.active_account_id)
@@ -3025,6 +3103,7 @@ class CloudSessionManager:
                         self._rotation_target_title = ""
                         self._rotation_queue = list(next_participants)
                         self._rotation_completed_ids = set()
+                        self._rotation_retry_counts.clear()
                         self._rotation_total = len(next_participants)
                         self._rotation_round_progressed = False
                         advanced_round = True
@@ -3389,6 +3468,7 @@ class CloudSessionManager:
                     self._rotation_participants = [p.account_id for p in ordered_panes]
                     self._rotation_queue = [p.account_id for p in waiting_panes]
                     self._rotation_completed_ids = set()
+                    self._rotation_retry_counts.clear()
                     self._rotation_total = len(ordered_panes)
                     self._rotation_round = 1
                     self._rotation_round_progressed = True
@@ -3706,6 +3786,7 @@ class CloudSessionManager:
 
                 run_panes = todo_panes[: self.max_open_tabs]
                 waiting_panes = todo_panes[self.max_open_tabs :]
+                failed_run_panes: list[CloudBrowserPane] = []
                 applied_count = 0
                 background_slept_count = 0
                 entered_lesson_count = 0
@@ -3763,9 +3844,18 @@ class CloudSessionManager:
                             )
                             if ok_bg and mode_bg == "background":
                                 background_slept_count += 1
+                    elif not is_index:
+                        if pane.initialized:
+                            await pane.sleep_tab(
+                                mode="deep", close_browser_if_idle=False
+                            )
+                        failed_run_panes.append(pane)
 
                 if not is_index and self.auto_rotate_enabled and (
-                    waiting_panes or self.auto_rotate_next_lesson or self.auto_rotate_next_course
+                    waiting_panes
+                    or failed_run_panes
+                    or self.auto_rotate_next_lesson
+                    or self.auto_rotate_next_course
                 ):
                     self._user_paused_rotation = False
                     self._rotation_active = True
@@ -3776,8 +3866,11 @@ class CloudSessionManager:
                     self._rotation_shared_lessons = list(shared_lessons)
                     self._rotation_shared_first_url = shared_first_url
                     self._rotation_participants = [p.account_id for p in ordered_panes]
-                    self._rotation_queue = [p.account_id for p in waiting_panes]
+                    self._rotation_queue = [
+                        p.account_id for p in waiting_panes + failed_run_panes
+                    ]
                     self._rotation_completed_ids = {p.account_id for p in already_done_panes}
+                    self._rotation_retry_counts.clear()
                     self._rotation_total = len(ordered_panes)
                     self._rotation_round = 1
                     self._rotation_round_progressed = True
@@ -4161,6 +4254,7 @@ class CloudSessionManager:
             ):
                 pane.login_status = "queued"
                 pane.login_error = ""
+                self._batch_login_retried.discard(acc.id)
                 self._batch_login_queue.append((acc.id, digits))
                 queued_login.append(acc.id)
 
@@ -4217,6 +4311,7 @@ class CloudSessionManager:
                 if pane is not None:
                     pane.login_status = "queued"
                     pane.login_error = ""
+                self._batch_login_retried.discard(acc.id)
                 self._batch_login_queue.append((acc.id, cccd))
                 queued_ids.append(acc.id)
             if queued_ids:

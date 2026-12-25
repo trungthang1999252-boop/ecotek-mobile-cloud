@@ -3921,6 +3921,120 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    async def test_batch_login_and_rotation_auto_retry_and_relogin_on_expired_cookie(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_retry_relogin_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            mgr.low_mem = False
+            mgr.max_open_tabs = 2
+            mgr.auto_rotate_enabled = True
+            entries = [
+                ("HV 1", "052205000601"),
+                ("HV 2", "052205000602"),
+                ("HV 3", "052205000603"),
+            ]
+            await mgr.apply_cccd_batch(entries, remove_empty_placeholders=True, auto_login=False)
+            panes = [mgr._panes[acc.id] for acc in mgr.store.accounts]
+            login_attempts = {p.account_id: 0 for p in panes}
+
+            # 1. Batch login transient retry:
+            # HV1 fails once transiently then succeeds; HV2 succeeds; HV3 fails with explicit wrong password (no retry)
+            for idx, p in enumerate(panes):
+                async def _fake_login(cccd: str, _p=p, _idx=idx) -> str:
+                    login_attempts[_p.account_id] += 1
+                    if _idx == 0 and login_attempts[_p.account_id] == 1:
+                        _p.login_status = "error"
+                        _p.login_error = "EcoTek phản hồi chậm"
+                        return "error"
+                    if _idx == 2:
+                        _p.login_status = "error"
+                        _p.login_error = "EcoTek báo lỗi: Sai tài khoản hoặc mật khẩu"
+                        return "error"
+                    _p.login_status = "logged_in"
+                    _p.login_error = ""
+                    return "logged_in"
+
+                p.start_auto_login = _fake_login  # type: ignore[method-assign]
+
+            await mgr.apply_cccd_batch(entries, remove_empty_placeholders=True, auto_login=True)
+            self.assertIsNotNone(mgr._batch_login_task)
+            await mgr._batch_login_task
+
+            self.assertEqual(login_attempts[panes[0].account_id], 2)
+            self.assertEqual(panes[0].login_status, "logged_in")
+            self.assertEqual(login_attempts[panes[1].account_id], 1)
+            self.assertEqual(panes[1].login_status, "logged_in")
+            self.assertEqual(login_attempts[panes[2].account_id], 1)
+            self.assertEqual(panes[2].login_status, "error")
+
+            # 2. Rotation expired cookie auto-relogin + transient nav retry:
+            c1_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-601"
+            ls1_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-601"
+            sel_attempts = {panes[0].account_id: 0, panes[1].account_id: 0}
+
+            for idx in (0, 1):
+                p = panes[idx]
+                p.state_file.parent.mkdir(parents=True, exist_ok=True)
+                p.state_file.write_text(
+                    json.dumps({"cookies": [{"name": "session_id", "value": f"RT{idx}"}]}),
+                    encoding="utf-8",
+                )
+
+                async def _fake_sleep(mode: str = "auto", close_browser_if_idle: bool = True, _p=p) -> tuple[bool, str]:
+                    if mode == "background":
+                        _p.background_sleep = True
+                        _p.status = "sleeping"
+                        return (True, "background")
+                    _p.initialized = False
+                    _p.background_sleep = False
+                    _p.status = "sleeping"
+                    return (True, "deep")
+
+                async def _fake_sel(url: str, title: str = "", enter_first_lesson: bool = True, _p=p, _idx=idx) -> bool:
+                    sel_attempts[_p.account_id] += 1
+                    if _idx == 0 and sel_attempts[_p.account_id] == 1:
+                        # Simulate expired session redirecting to /web/login
+                        _p.initialized = True
+                        _p.current_url = "https://hoclythuyetlaixe.eco-tek.com.vn/web/login"
+                        return False
+                    if _idx == 1 and sel_attempts[_p.account_id] == 1:
+                        # Simulate transient network failure
+                        _p.initialized = False
+                        _p.current_url = ""
+                        return False
+                    _p.initialized = True
+                    _p.status = "ready"
+                    _p.current_url = ls1_url
+                    _p.last_url = ls1_url
+                    return True
+
+                p.sleep_tab = _fake_sleep  # type: ignore[method-assign]
+                p.select_course = _fake_sel  # type: ignore[method-assign]
+
+            mgr._rotation_active = True
+            mgr._rotation_action = "select_course"
+            mgr._rotation_target_url = c1_url
+            mgr._rotation_target_title = "Môn 601"
+            mgr._rotation_participants = [panes[0].account_id, panes[1].account_id]
+            mgr._rotation_queue = [panes[0].account_id, panes[1].account_id]
+            mgr._rotation_retry_counts.clear()
+
+            # Step 1: HV1 hits /web/login -> auto-relogins & succeeds immediately; HV2 fails transiently -> requeued at back
+            st1 = await mgr.run_auto_rotation_step(now_mono=time.monotonic())
+            self.assertTrue(panes[0].initialized)
+            self.assertEqual(panes[0].current_url, ls1_url)
+            self.assertEqual(login_attempts[panes[0].account_id], 3)
+            self.assertEqual(mgr._rotation_queue, [panes[1].account_id])
+
+            # Step 2 (next bg tick): HV2 retries once and succeeds!
+            st2 = await mgr.run_auto_rotation_step(now_mono=time.monotonic() + 2.0)
+            self.assertEqual(st2["rotated_in"], 1)
+            self.assertTrue(panes[1].initialized)
+            self.assertEqual(panes[1].current_url, ls1_url)
+            self.assertEqual(mgr._rotation_queue, [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
