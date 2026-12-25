@@ -5022,6 +5022,198 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    async def test_student_with_stale_tag_url_or_different_course_set_enters_own_course_in_switch_lesson(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_stale_tag_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            mgr.low_mem = False
+            mgr.max_open_tabs = 3
+            mgr.auto_rotate_enabled = True
+            mgr.auto_rotate_next_lesson = True
+            mgr.auto_rotate_next_course = True
+            await mgr.apply_cccd_batch(
+                [
+                    ("HV 1", "052205001201"),
+                    ("PHAMVANACH", "052205001202"),
+                    ("HV Foreign403", "052205001203"),
+                ],
+                remove_empty_placeholders=True,
+                auto_login=False,
+            )
+            p_hv1, p_ach, p_403 = [mgr._panes[acc.id] for acc in mgr.store.accounts]
+            tt14_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/tt14-pl-1"
+            tt14_ls2 = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/tt14-bai-2-102"
+            hangc_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/hang-c-pl-99"
+            hangc_ls1 = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/hang-c-bai-1-901"
+            stale_tag_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/all/tag/co-ban-1?my=1"
+            foreign_slide = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/foreign-403-slide-55"
+            own_403_course = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/own-course-403-77"
+            own_403_ls1 = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/own-403-bai-1-771"
+
+            for p in (p_hv1, p_ach, p_403):
+                p.state_file.parent.mkdir(parents=True, exist_ok=True)
+                p.state_file.write_text('{"cookies":[{"name":"sid","value":"ok"}]}', encoding="utf-8")
+                p.login_status = "logged_in"
+
+            checkpoint = {
+                "version": 1,
+                "saved_at": 1700001000,
+                "auto_rotate": {
+                    "enabled": True,
+                    "auto_next_lesson": True,
+                    "auto_next_course": True,
+                    "active": True,
+                    "action": "switch_lesson",
+                    "direction": "next",
+                    "round": 4,
+                    "course_index": 1,
+                    "current_course_url": tt14_url,
+                    "current_course_title": "[TT14] Pháp luật",
+                    "target_url": "",
+                    "target_title": "",
+                    "participant_keys": ["c:052205001201", "c:052205001202", "c:052205001203"],
+                    "queue_keys": ["c:052205001203"],
+                    "completed_keys": ["c:052205001202"],
+                },
+                "students": {
+                    "c:052205001201": {
+                        "last_url": tt14_ls2,
+                        "current_course_url": tt14_url,
+                        "current_course_title": "[TT14] Pháp luật",
+                        "in_progress": True,
+                        "completed_lesson_paths": ["/slides/slide/tt14-bai-1-101"],
+                        "courses_progress": [
+                            {"title": "[TT14] Pháp luật", "url": tt14_url, "progress_pct": 8, "completed": False}
+                        ],
+                    },
+                    "c:052205001202": {
+                        "last_url": stale_tag_url,
+                        "current_course_url": stale_tag_url,
+                        "current_course_title": "Cơ bản",
+                        "in_progress": False,
+                        "completed_lesson_paths": [],
+                        "courses_progress": [
+                            {"title": "[Hạng C] Pháp luật", "url": hangc_url, "progress_pct": None, "completed": False}
+                        ],
+                    },
+                    "c:052205001203": {
+                        "last_url": foreign_slide,
+                        "current_course_url": tt14_url,
+                        "current_course_title": "[TT14] Pháp luật",
+                        "in_progress": False,
+                        "completed_lesson_paths": [],
+                        "courses_progress": [
+                            {"title": "Môn riêng 403", "url": own_403_course, "progress_pct": 0, "completed": False}
+                        ],
+                    },
+                },
+            }
+
+            res = mgr.restore_learning_checkpoint(checkpoint, resume_after_login=False)
+            self.assertTrue(res["ok"])
+            # Stale /tag/ URLs must be rejected on restore
+            self.assertEqual(p_ach.last_url, "")
+            self.assertEqual(p_ach.course_list.current_course_url, "")
+            # Catch-up priority puts 0% behind PHAMVANACH right behind active mid-lesson HV 1
+            self.assertEqual(
+                mgr._rotation_queue[0],
+                p_hv1.account_id,
+            )
+            self.assertEqual(
+                mgr._rotation_queue[1],
+                p_ach.account_id,
+            )
+            self.assertNotIn(p_ach.account_id, mgr._rotation_completed_ids)
+
+            class _FakePage:
+                def is_closed(self) -> bool:
+                    return False
+
+            # Mock HV 1 resuming tt14_ls2
+            async def _hv1_ensure(initial_url: str | None = None, auto_sleep_idle: bool = True) -> tuple[bool, str]:
+                p_hv1.initialized = True
+                p_hv1.page = _FakePage()  # type: ignore[assignment]
+                p_hv1.current_url = initial_url or tt14_ls2
+                p_hv1.last_url = p_hv1.current_url
+                p_hv1.page_title = "Bài 2 | EcoTek"
+                return (True, "")
+
+            p_hv1.ensure_initialized = _hv1_ensure  # type: ignore[method-assign]
+
+            # Mock PHAMVANACH entering own course [Hạng C] Pháp luật
+            ach_selected: list[str] = []
+
+            async def _ach_select(url: str, title: str = "", enter_first_lesson: bool = True) -> bool:
+                ach_selected.append(url)
+                p_ach.initialized = True
+                p_ach.page = _FakePage()  # type: ignore[assignment]
+                p_ach.current_url = hangc_ls1
+                p_ach.last_url = hangc_ls1
+                p_ach.page_title = "Bài 1 Hạng C | EcoTek"
+                p_ach.course_list.current_course_url = url
+                p_ach.course_list.current_course_title = title
+                return True
+
+            p_ach.select_course = _ach_select  # type: ignore[method-assign]
+
+            # Mock HV Foreign403 hitting 403 | EcoTek during switch_lesson and recovering onto own_403_course
+            f403_selected: list[str] = []
+
+            async def _f403_ensure(initial_url: str | None = None, auto_sleep_idle: bool = True) -> tuple[bool, str]:
+                p_403.initialized = True
+                p_403.page = _FakePage()  # type: ignore[assignment]
+                p_403.current_url = initial_url or foreign_slide
+                p_403.last_url = p_403.current_url
+                p_403.page_title = "403 | EcoTek"
+                return (True, "")
+
+            async def _f403_refresh() -> dict:
+                p_403.course_list.update_from_payload(
+                    {
+                        "status": "ready",
+                        "logged_in": True,
+                        "courses": [{"title": "Môn riêng 403", "url": own_403_course, "progress_pct": 0, "completed": False}],
+                    }
+                )
+                return {"ok": True, "count": 1, "logged_in": True}
+
+            async def _f403_select(url: str, title: str = "", enter_first_lesson: bool = True) -> bool:
+                f403_selected.append(url)
+                p_403.current_url = own_403_ls1
+                p_403.last_url = own_403_ls1
+                p_403.page_title = "Bài 1 Môn riêng | EcoTek"
+                p_403.course_list.current_course_url = url
+                p_403.course_list.current_course_title = title
+                return True
+
+            async def _fail_if_switch_called(_dir: str) -> dict:
+                raise AssertionError("switch_lesson must NOT be called on a 403 page!")
+
+            p_403.ensure_initialized = _f403_ensure  # type: ignore[method-assign]
+            p_403.refresh_courses = _f403_refresh  # type: ignore[method-assign]
+            p_403.select_course = _f403_select  # type: ignore[method-assign]
+            p_403.switch_lesson = _fail_if_switch_called  # type: ignore[method-assign]
+
+            for p in (p_hv1, p_ach, p_403):
+                async def _fake_sleep(mode: str = "auto", close_browser_if_idle: bool = True, _p=p) -> tuple[bool, str]:
+                    if mode == "background":
+                        _p.background_sleep = True
+                        return (True, "background")
+                    _p.initialized = False
+                    return (True, "deep")
+
+                p.sleep_tab = _fake_sleep  # type: ignore[method-assign]
+
+            step = await mgr.run_auto_rotation_step(now_mono=500.0)
+            self.assertEqual(step["rotated_in"], 3)
+            self.assertEqual(p_hv1.current_url, tt14_ls2)
+            self.assertEqual(ach_selected, [hangc_url])
+            self.assertEqual(p_ach.current_url, hangc_ls1)
+            self.assertEqual(f403_selected, [own_403_course])
+            self.assertEqual(p_403.current_url, own_403_ls1)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

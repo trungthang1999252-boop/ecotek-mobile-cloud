@@ -2594,20 +2594,20 @@ class CloudSessionManager:
                     pane._absorb_ecotek_completed_flags()
 
                 last_u = normalize_course_url(str(sdata.get("last_url") or ""))
-                if last_u and not pane.last_url:
+                if last_u and (is_lesson_slide_url(last_u) or is_course_channel_url(last_u)) and not pane.last_url:
                     pane.last_url = last_u
                 cur_cu = normalize_course_url(str(sdata.get("current_course_url") or ""))
                 cur_ct = str(sdata.get("current_course_title") or "")
-                if cur_cu and not pane.course_list.current_course_url:
+                if cur_cu and is_course_channel_url(cur_cu) and not pane.course_list.current_course_url:
                     pane.course_list.current_course_url = cur_cu
-                if cur_ct and not pane.course_list.current_course_title:
-                    pane.course_list.current_course_title = cur_ct
+                    if cur_ct and not pane.course_list.current_course_title:
+                        pane.course_list.current_course_title = cur_ct
                 cur_lu = normalize_course_url(str(sdata.get("current_lesson_url") or ""))
                 cur_lt = str(sdata.get("current_lesson_title") or "")
-                if cur_lu and not pane.course_list.current_lesson_url:
+                if cur_lu and is_lesson_slide_url(cur_lu) and not pane.course_list.current_lesson_url:
                     pane.course_list.current_lesson_url = cur_lu
-                if cur_lt and not pane.course_list.current_lesson_title:
-                    pane.course_list.current_lesson_title = cur_lt
+                    if cur_lt and not pane.course_list.current_lesson_title:
+                        pane.course_list.current_lesson_title = cur_lt
 
                 if (
                     bool(sdata.get("in_progress"))
@@ -2691,6 +2691,37 @@ class CloudSessionManager:
                 if p is not None and p.account_id not in queue_ids_from_cp:
                     queue_ids_from_cp.append(p.account_id)
 
+            any_peer_has_pct = any(
+                any(
+                    (c.progress_pct or 0) > 0 or c.is_100_complete()
+                    for c in q.course_list.courses
+                    if is_course_channel_url(c.url)
+                )
+                for q in self._panes.values()
+            )
+
+            def _is_zero_pct_behind(aid: str) -> bool:
+                if not any_peer_has_pct:
+                    return False
+                p = self._panes.get(aid)
+                if p is None:
+                    return False
+                chs = [c for c in p.course_list.courses if is_course_channel_url(c.url)]
+                return bool(
+                    chs
+                    and not p.resume_lesson_url
+                    and len(p.completed_lesson_paths) == 0
+                    and all(
+                        (c.progress_pct or 0) == 0 and not c.is_100_complete()
+                        for c in chs
+                    )
+                )
+
+            if any_peer_has_pct:
+                for aid in participants:
+                    if _is_zero_pct_behind(aid):
+                        completed_ids.discard(aid)
+
             rebuilt_queue: list[str] = []
             # Priority 1: Interrupted in-progress students first so they finish remaining time.
             for aid in participants + queue_ids_from_cp:
@@ -2699,6 +2730,14 @@ class CloudSessionManager:
                 p = self._panes.get(aid)
                 if p is not None and p.resume_lesson_url:
                     rebuilt_queue.append(aid)
+
+            # Priority 1.5: Catch-up priority for enrolled students still at 0% while peers already progressed.
+            if any_peer_has_pct:
+                for aid in participants:
+                    if aid in completed_ids or aid in rebuilt_queue:
+                        continue
+                    if _is_zero_pct_behind(aid):
+                        rebuilt_queue.append(aid)
 
             # Priority 2: Explicitly queued students.
             for aid in queue_ids_from_cp:
@@ -3289,72 +3328,85 @@ class CloudSessionManager:
                                 [ls.to_dict() for ls in m_after.lessons]
                             )
             elif self._rotation_action == "switch_lesson":
-                prev_url = pane.last_url or pane.current_url
-                try:
-                    ok_init, _ = await pane.ensure_initialized(
-                        initial_url=pane.last_url or None
+                if not is_lesson_slide_url(pane.last_url):
+                    ok, skipped_completed = await self._enter_student_own_course_unlocked(
+                        pane, now
                     )
-                except Exception:
-                    ok_init = False
-                if ok_init:
+                else:
+                    prev_url = pane.last_url or pane.current_url
                     try:
-                        res_sw = await pane.switch_lesson(
-                            self._rotation_direction or "next"
+                        ok_init, _ = await pane.ensure_initialized(
+                            initial_url=pane.last_url or None
                         )
                     except Exception:
-                        res_sw = {"clicked": False, "reason": "script_error"}
-                    last_switch_reason = str(res_sw.get("reason") or "")
-                    if res_sw.get("clicked"):
-                        pane.lesson_timer.clear()
-                        try:
-                            await pane._wait_after_lesson_switch(prev_url)
-                        except Exception:
-                            pass
-                        ok = True
-                        for _hop in range(15):
-                            cur_lp = canonical_course_path(pane.current_url)
-                            if (
-                                not is_lesson_slide_url(pane.current_url)
-                                or not cur_lp
-                                or cur_lp not in pane.completed_lesson_paths
-                            ):
-                                break
-                            prev_u2 = pane.current_url
-                            res_sw2 = await pane.switch_lesson("next")
-                            if not res_sw2.get("clicked"):
-                                last_switch_reason = str(res_sw2.get("reason") or "")
-                                ok = False
-                                break
-                            pane.lesson_timer.clear()
-                            try:
-                                await pane._wait_after_lesson_switch(prev_u2)
-                            except Exception:
-                                pass
+                        ok_init = False
+                    if ok_init and pane.is_http_error_page():
+                        ok = await self._recover_from_http_error_unlocked(
+                            pane,
+                            self._rotation_current_course_title
+                            or self._rotation_target_title,
+                        )
                         if ok:
                             self._rotation_round_progressed = True
-                    elif res_sw.get("reason") == "disabled" or (
-                        pane.lesson_timer.has_lesson
-                        and not pane.lesson_timer.is_finished(now_mono=now)
-                    ):
-                        ok = True
-                        self._rotation_round_progressed = True
-                    elif last_switch_reason == "not_found":
-                        adv_status = await self._verify_and_advance_student_course_unlocked(
-                            pane, now
-                        )
-                        if adv_status in ("advanced_course", "looped_incomplete"):
-                            ok = True
-                        elif adv_status == "student_all_done":
-                            await pane.sleep_tab(
-                                mode="deep", close_browser_if_idle=False
+                    elif ok_init:
+                        try:
+                            res_sw = await pane.switch_lesson(
+                                self._rotation_direction or "next"
                             )
-                            self._mark_pane_finished_round_unlocked(pane.account_id)
-                            skipped_completed = True
-                            ok = False
+                        except Exception:
+                            res_sw = {"clicked": False, "reason": "script_error"}
+                        last_switch_reason = str(res_sw.get("reason") or "")
+                        if res_sw.get("clicked"):
+                            pane.lesson_timer.clear()
+                            try:
+                                await pane._wait_after_lesson_switch(prev_url)
+                            except Exception:
+                                pass
+                            ok = True
+                            for _hop in range(15):
+                                cur_lp = canonical_course_path(pane.current_url)
+                                if (
+                                    not is_lesson_slide_url(pane.current_url)
+                                    or not cur_lp
+                                    or cur_lp not in pane.completed_lesson_paths
+                                ):
+                                    break
+                                prev_u2 = pane.current_url
+                                res_sw2 = await pane.switch_lesson("next")
+                                if not res_sw2.get("clicked"):
+                                    last_switch_reason = str(res_sw2.get("reason") or "")
+                                    ok = False
+                                    break
+                                pane.lesson_timer.clear()
+                                try:
+                                    await pane._wait_after_lesson_switch(prev_u2)
+                                except Exception:
+                                    pass
+                            if ok:
+                                self._rotation_round_progressed = True
+                        elif res_sw.get("reason") == "disabled" or (
+                            pane.lesson_timer.has_lesson
+                            and not pane.lesson_timer.is_finished(now_mono=now)
+                        ):
+                            ok = True
+                            self._rotation_round_progressed = True
+                        elif last_switch_reason == "not_found":
+                            adv_status = await self._verify_and_advance_student_course_unlocked(
+                                pane, now
+                            )
+                            if adv_status in ("advanced_course", "looped_incomplete"):
+                                ok = True
+                            elif adv_status == "student_all_done":
+                                await pane.sleep_tab(
+                                    mode="deep", close_browser_if_idle=False
+                                )
+                                self._mark_pane_finished_round_unlocked(pane.account_id)
+                                skipped_completed = True
+                                ok = False
+                            else:
+                                ok = False
                         else:
                             ok = False
-                    else:
-                        ok = False
             else:
                 try:
                     ok, _ = await pane.ensure_initialized(
@@ -3437,6 +3489,99 @@ class CloudSessionManager:
             )
         return rotated_in
 
+    async def _enter_student_own_course_unlocked(
+        self, pane: CloudBrowserPane, now: float
+    ) -> tuple[bool, bool]:
+        """Open a student's own enrolled course when last_url is missing/stale (e.g. /tag/ or index)."""
+        if not any(is_course_channel_url(c.url) for c in pane.course_list.courses):
+            if pane.state_file.exists() and not pane.initialized:
+                try:
+                    await pane.sync_courses_via_http()
+                except Exception:
+                    pass
+            if not any(is_course_channel_url(c.url) for c in pane.course_list.courses):
+                try:
+                    await pane.refresh_courses()
+                except Exception:
+                    pass
+
+        target_c: Optional[CourseItem] = None
+        if is_course_channel_url(pane.course_list.current_course_url):
+            m = pane.course_list.find_matching_course(
+                pane.course_list.current_course_url,
+                pane.course_list.current_course_title,
+            )
+            if m is not None and is_course_channel_url(m.url) and not m.is_100_complete():
+                target_c = m
+        if target_c is None and (
+            self._rotation_current_course_url or self._rotation_current_course_title
+        ):
+            m = pane.course_list.find_matching_course(
+                self._rotation_current_course_url,
+                self._rotation_current_course_title,
+            )
+            if m is not None and is_course_channel_url(m.url) and not m.is_100_complete():
+                target_c = m
+        if target_c is None:
+            target_c = self._pick_next_course_for_student(pane)
+
+        if target_c is None:
+            if any(is_course_channel_url(c.url) for c in pane.course_list.courses):
+                if pane.initialized:
+                    await pane.sleep_tab(mode="deep", close_browser_if_idle=False)
+                self._mark_pane_finished_round_unlocked(pane.account_id)
+                return (False, True)
+            return (False, False)
+
+        try:
+            ok_sel = bool(
+                await pane.select_course(
+                    target_c.url, title=target_c.title, enter_first_lesson=True
+                )
+            )
+        except Exception:
+            ok_sel = False
+        if ok_sel and pane.is_http_error_page():
+            ok_sel = await self._recover_from_http_error_unlocked(pane, target_c.title)
+        if not ok_sel or "/web/login" in (pane.current_url or "").lower():
+            return (False, False)
+
+        for _hop in range(15):
+            cur_lp = canonical_course_path(pane.current_url)
+            if (
+                not is_lesson_slide_url(pane.current_url)
+                or not cur_lp
+                or cur_lp not in pane.completed_lesson_paths
+            ):
+                break
+            prev_u = pane.current_url
+            res_sw = await pane.switch_lesson("next")
+            if not res_sw.get("clicked"):
+                adv = await self._verify_and_advance_student_course_unlocked(pane, now)
+                if adv in ("advanced_course", "looped_incomplete"):
+                    ok_sel = True
+                    break
+                if adv == "student_all_done":
+                    await pane.sleep_tab(mode="deep", close_browser_if_idle=False)
+                    self._mark_pane_finished_round_unlocked(pane.account_id)
+                    return (False, True)
+                return (False, False)
+            pane.lesson_timer.clear()
+            try:
+                await pane._wait_after_lesson_switch(prev_u)
+            except Exception:
+                pass
+
+        self._rotation_round_progressed = True
+        self._save_rotation_state()
+        logger.info(
+            "Entered own course '%s' for %s (%s)",
+            pane.course_list.current_course_title or target_c.title,
+            pane.account_name,
+            pane.current_url,
+        )
+        return (True, False)
+
     def _pick_next_course_for_student(
         self, pane: CloudBrowserPane, exclude_path: str = ""
     ) -> Optional[CourseItem]:
@@ -3473,24 +3618,57 @@ class CloudSessionManager:
         except Exception:
             pass
 
-        cur_u = (
-            pane.course_list.current_course_url
-            or self._rotation_current_course_url
-            or self._rotation_target_url
-        )
-        cur_t = (
-            pane.course_list.current_course_title
-            or self._rotation_current_course_title
-            or self._rotation_target_title
-        )
-        cur_c = pane.course_list.find_matching_course(cur_u, cur_t)
-        if cur_c is None and cur_u:
-            cur_cp_fallback = canonical_course_path(cur_u)
-            for c in pane.course_list.courses:
-                if canonical_course_path(c.url) == cur_cp_fallback:
-                    cur_c = c
-                    break
+        cur_c: Optional[CourseItem] = None
+        if is_course_channel_url(pane.course_list.current_course_url):
+            cur_c = pane.course_list.find_matching_course(
+                pane.course_list.current_course_url,
+                pane.course_list.current_course_title,
+            )
+            if cur_c is None:
+                cur_cp_own = canonical_course_path(pane.course_list.current_course_url)
+                for c in pane.course_list.courses:
+                    if canonical_course_path(c.url) == cur_cp_own:
+                        cur_c = c
+                        break
         if cur_c is None:
+            rot_u = self._rotation_current_course_url or self._rotation_target_url
+            rot_t = self._rotation_current_course_title or self._rotation_target_title
+            if rot_u or rot_t:
+                cur_c = pane.course_list.find_matching_course(rot_u, rot_t)
+                if cur_c is None and rot_u:
+                    cur_cp_fallback = canonical_course_path(rot_u)
+                    for c in pane.course_list.courses:
+                        if canonical_course_path(c.url) == cur_cp_fallback:
+                            cur_c = c
+                            break
+        if cur_c is None:
+            own_c = self._pick_next_course_for_student(pane)
+            if own_c is not None:
+                try:
+                    ok_own = bool(
+                        await pane.select_course(
+                            own_c.url, title=own_c.title, enter_first_lesson=True
+                        )
+                    )
+                except Exception:
+                    ok_own = False
+                if (
+                    ok_own
+                    and not pane.is_http_error_page()
+                    and "/web/login" not in (pane.current_url or "").lower()
+                ):
+                    pane._no_timer_since_mono = None
+                    pane._no_timer_reloaded = False
+                    self._rotation_round_progressed = True
+                    self._save_rotation_state()
+                    logger.info(
+                        "Student %s enrolled in different course set — entering own course '%s'",
+                        pane.account_name,
+                        own_c.title,
+                    )
+                    return "advanced_course"
+            elif any(is_course_channel_url(c.url) for c in pane.course_list.courses):
+                return "student_all_done"
             return "none"
 
         cur_cp = canonical_course_path(cur_c.url)
@@ -3567,6 +3745,33 @@ class CloudSessionManager:
                             target_ls.title,
                         )
                         return "looped_incomplete"
+        elif not cur_c.is_100_complete() and cur_c.progress_pct is None:
+            key = (pane.account_id, cur_cp)
+            attempts = self._course_recheck_counts.get(key, 0)
+            if attempts < 3 and not cur_c.lessons:
+                self._course_recheck_counts[key] = attempts + 1
+                try:
+                    await pane.fetch_course_lessons(cur_c.url)
+                except Exception:
+                    pass
+            cur_c_ref = pane.course_list.find_matching_course(cur_c.url, cur_c.title) or cur_c
+            nxt_ls = cur_c_ref.next_uncompleted_lesson(pane.completed_lesson_paths)
+            if nxt_ls is not None and is_lesson_slide_url(nxt_ls.url):
+                try:
+                    ok_go = bool(await pane.navigate("goto", nxt_ls.url))
+                except Exception:
+                    ok_go = False
+                if ok_go and not pane.is_http_error_page():
+                    pane.lesson_timer.clear()
+                    self._rotation_round_progressed = True
+                    self._save_rotation_state()
+                    logger.info(
+                        "Course '%s' (no %% yet) for %s — entering next uncompleted lesson '%s'",
+                        cur_c_ref.title,
+                        pane.account_name,
+                        nxt_ls.title,
+                    )
+                    return "looped_incomplete"
         return "none"
 
     async def sync_student_course_progress(self, acc_id: str) -> dict[str, Any]:
@@ -3582,10 +3787,21 @@ class CloudSessionManager:
             return {"ok": False, "error": "no_session"}
         if res.get("ok"):
             self._save_rotation_state()
+        elif (
+            res.get("error") == "logged_out"
+            and not pane.initialized
+            and self._can_auto_relogin_pane(pane)
+        ):
+            logger.warning(
+                "Progress sync detected expired session for %s — queuing auto-relogin",
+                pane.account_name,
+            )
+            self.queue_auto_login_accounts([pane.account_id], auto_start_learning=False)
         return res
 
     async def _run_sync_all_students_progress(self, target_ids: list[str]) -> None:
         updated = 0
+        statuses: dict[str, str] = {}
         try:
             for idx, aid in enumerate(target_ids, start=1):
                 if self._stop_event.is_set():
@@ -3598,29 +3814,38 @@ class CloudSessionManager:
                 res = await self.sync_student_course_progress(aid)
                 if res.get("ok"):
                     updated += 1
+                    chs = [c for c in pane.course_list.courses if is_course_channel_url(c.url)]
+                    if not chs:
+                        statuses[aid] = f"{pane.account_name}:0m"
+                    else:
+                        best = max(
+                            chs,
+                            key=lambda c: (
+                                100
+                                if c.is_100_complete()
+                                else (int(c.progress_pct) if c.progress_pct is not None else -1)
+                            ),
+                        )
+                        if best.is_100_complete():
+                            pct_lbl = "100%"
+                        elif best.progress_pct is not None:
+                            pct_lbl = f"{int(best.progress_pct)}%"
+                        else:
+                            pct_lbl = "--%"
+                        statuses[aid] = f"{pane.account_name}:{pct_lbl}({len(chs)})"
+                else:
+                    statuses[aid] = f"{pane.account_name}:{res.get('error') or 'err'}"
                 self._progress_sync_state["done"] = idx
                 self._progress_sync_state["updated"] = updated
                 if idx < len(target_ids):
                     await asyncio.sleep(0.15)
             self._progress_sync_state["error"] = ""
-            samples: list[str] = []
-            for aid in target_ids[:3]:
-                p = self._panes.get(aid)
-                if p is None:
-                    continue
-                chs = [c for c in p.course_list.courses if is_course_channel_url(c.url)]
-                if not chs:
-                    samples.append(f"{p.account_name}: 0 môn")
-                    continue
-                with_pct = [c for c in chs if c.progress_pct is not None or c.is_100_complete()]
-                pick = with_pct[0] if with_pct else chs[0]
-                pct_lbl = "100% Complete" if pick.is_100_complete() else (f"{pick.progress_pct}%" if pick.progress_pct is not None else "--%")
-                samples.append(f"{p.account_name}: {pick.title[:28]}={pct_lbl} ({len(chs)} môn)")
+            detail = ", ".join(statuses[aid] for aid in target_ids[:15] if aid in statuses)
             logger.info(
                 "Synced course %% progress for %d/%d students%s",
                 updated,
                 len(target_ids),
-                (f" | sample: {'; '.join(samples)}" if samples else ""),
+                (f" | {detail}" if detail else ""),
             )
         except asyncio.CancelledError:
             pass
