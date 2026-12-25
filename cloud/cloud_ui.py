@@ -334,10 +334,31 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
     .grid-card.attn .grid-meta .elapsed { color: #FDE68A; }
 
     /* Timer View */
-    #timerView, #accountsView {
+    #timerView, #progressView, #accountsView {
       display: none; width: 100%; height: 100%; overflow-y: auto;
       padding: 10px; flex-direction: column; gap: 10px;
     }
+    .pv-student-card {
+      background: var(--surface); border: 1.5px solid #1E293B; border-radius: 12px;
+      padding: 10px 12px; display: flex; flex-direction: column; gap: 7px;
+    }
+    .pv-course-row {
+      display: flex; flex-direction: column; gap: 3px; padding: 6px 8px;
+      background: #020617; border: 1px solid #1E293B; border-radius: 8px;
+    }
+    .pv-course-top {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px;
+    }
+    .pv-course-title {
+      flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #E2E8F0;
+    }
+    .pv-course-pct {
+      flex-shrink: 0; font-weight: 700; font-size: 11.5px; color: #93C5FD; font-family: ui-monospace, monospace;
+    }
+    .pv-course-pct.done { color: #4ADE80; }
+    .pv-bar-track { width: 100%; height: 6px; border-radius: 4px; background: #1E293B; overflow: hidden; }
+    .pv-bar-fill { height: 100%; background: #3B82F6; transition: width 0.25s; }
+    .pv-bar-fill.done { background: #22C55E; }
     .panel-card {
       background: var(--surface); border: 1px solid #1E293B; border-radius: 12px;
       padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
@@ -566,6 +587,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         <button id="modeSingle" class="active" type="button">Học</button>
         <button id="modeGrid" type="button">Lưới</button>
         <button id="modeTimer" type="button">Giờ</button>
+        <button id="modeProgress" type="button">%</button>
         <button id="modeAccounts" type="button">TK</button>
       </div>
       <button id="btnMenu" type="button" title="Tùy chọn">⋯</button>
@@ -614,6 +636,22 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         </div>
       </div>
       <div id="timerList" class="timer-list"></div>
+    </div>
+
+    <div id="progressView">
+      <div class="panel-card">
+        <div class="row" style="justify-content:space-between;">
+          <span style="font-size:13.5px;font-weight:700;">📊 Tiến độ % từng môn &amp; học viên</span>
+          <span id="progressSyncBadge" class="badge">Sẵn sàng</span>
+        </div>
+        <div id="progressSyncSummary" style="font-size:12px;color:#94A3B8;line-height:1.4;">
+          Tự học lặp từng môn đến khi đạt <b>100% Complete</b> rồi từng học viên tự chuyển môn kế tiếp.
+        </div>
+        <button id="btnSyncAllProgress" type="button" style="height:38px;background:var(--primary);color:#fff;font-size:13px;">
+          🔄 Đồng bộ % tất cả học viên
+        </button>
+      </div>
+      <div id="progressStudentsList" style="display:flex;flex-direction:column;gap:8px;"></div>
     </div>
 
     <div id="accountsView">
@@ -858,6 +896,11 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       const elSingle = document.getElementById("singleView");
       const elGrid = document.getElementById("gridView");
       const elTimerView = document.getElementById("timerView");
+      const elProgressView = document.getElementById("progressView");
+      const elProgressStudentsList = document.getElementById("progressStudentsList");
+      const elProgressSyncBadge = document.getElementById("progressSyncBadge");
+      const elProgressSyncSummary = document.getElementById("progressSyncSummary");
+      const elBtnSyncAllProgress = document.getElementById("btnSyncAllProgress");
       const elAccountsView = document.getElementById("accountsView");
       const elTimerList = document.getElementById("timerList");
       const elAccountsList = document.getElementById("accountsList");
@@ -1938,8 +1981,109 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         renderHealth();
         if (viewMode === "grid") renderGridShell();
         if (viewMode === "timer") renderTimerList();
+        if (viewMode === "progress") renderProgressView();
         if (viewMode === "accounts") renderAccountsList();
         if (elCoursesModal.style.display === "flex") renderCoursesModal();
+      }
+
+      function renderProgressView() {
+        const si = (state && state.server_info) || {};
+        const ps = si.progress_sync || {};
+        const running = !!ps.running;
+        if (elProgressSyncBadge) {
+          elProgressSyncBadge.className = "badge " + (running ? "info" : (ps.error ? "err" : (ps.last_at ? "ok" : "")));
+          elProgressSyncBadge.textContent = running
+            ? `Đang đồng bộ ${ps.done || 0}/${ps.total || 0}`
+            : (ps.error ? "Có lỗi" : (ps.last_at ? "Đã đồng bộ" : "Sẵn sàng"));
+        }
+        if (elBtnSyncAllProgress) {
+          elBtnSyncAllProgress.disabled = running;
+          elBtnSyncAllProgress.textContent = running
+            ? `⏳ Đang đồng bộ (${ps.done || 0}/${ps.total || 0}${ps.current_name ? " • " + ps.current_name : ""})...`
+            : "🔄 Đồng bộ % tất cả học viên";
+        }
+        if (elProgressSyncSummary) {
+          if (running) {
+            elProgressSyncSummary.textContent = `Đang đọc % trực tiếp từ EcoTek cho ${ps.current_name || "..."} (${ps.updated || 0} HV đã cập nhật).`;
+          } else if (ps.last_at) {
+            const dt = new Date(Number(ps.last_at) * 1000);
+            const hhmm = dt.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+            elProgressSyncSummary.textContent = `Lần đồng bộ gần nhất: ${hhmm} • Cập nhật ${ps.updated || 0}/${ps.total || 0} học viên. Đạt 100% Complete tự chuyển môn riêng.`;
+          } else {
+            elProgressSyncSummary.textContent = "Bấm đồng bộ để lấy % từng môn của tất cả học viên (không tốn RAM, không ngắt tab đang học).";
+          }
+        }
+        if (!elProgressStudentsList) return;
+        elProgressStudentsList.innerHTML = "";
+        for (const a of (state.accounts || [])) {
+          const card = document.createElement("div");
+          card.className = "pv-student-card";
+          const courses = Array.isArray(a.courses) ? a.courses : [];
+          const doneCount = courses.filter(c => c.completed || Number(c.progress_pct) >= 100).length;
+          const totalCount = courses.length;
+          const top = document.createElement("div");
+          top.className = "row";
+          top.style.justifyContent = "space-between";
+          const titleSpan = document.createElement("span");
+          titleSpan.style.cssText = "font-size:13.5px;font-weight:700;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+          titleSpan.textContent = `#${a.index} ${a.name}`;
+          const rightWrap = document.createElement("div");
+          rightWrap.className = "row";
+          rightWrap.style.gap = "6px";
+          const badge = document.createElement("span");
+          badge.className = "badge " + (totalCount > 0 && doneCount === totalCount ? "ok" : (doneCount > 0 ? "info" : ""));
+          badge.textContent = totalCount > 0 ? `${doneCount}/${totalCount} Complete` : "Chưa sync";
+          const syncBtn = document.createElement("button");
+          syncBtn.type = "button";
+          syncBtn.style.cssText = "height:26px;padding:0 8px;font-size:11.5px;";
+          syncBtn.textContent = "↻";
+          syncBtn.title = "Đồng bộ % riêng học viên này";
+          syncBtn.onclick = async () => {
+            syncBtn.disabled = true;
+            syncBtn.textContent = "…";
+            const r = await apiPost("/api/courses/sync_progress", { account_id: a.id });
+            if (r && r.ok) showToast(`Đã đồng bộ % cho ${a.name}`);
+            await loadState();
+          };
+          rightWrap.appendChild(badge);
+          rightWrap.appendChild(syncBtn);
+          top.appendChild(titleSpan);
+          top.appendChild(rightWrap);
+          card.appendChild(top);
+          if (!courses.length) {
+            const empty = document.createElement("div");
+            empty.style.cssText = "font-size:11.5px;color:#94A3B8;";
+            empty.textContent = a.has_saved_session || a.initialized ? "Chưa có dữ liệu % — bấm ↻ hoặc Đồng bộ tất cả." : "Chưa đăng nhập EcoTek.";
+            card.appendChild(empty);
+          } else {
+            for (const c of courses) {
+              const isDone = !!(c.completed || (c.progress_pct !== null && c.progress_pct !== undefined && Number(c.progress_pct) >= 100));
+              const pctVal = isDone ? 100 : (c.progress_pct !== null && c.progress_pct !== undefined ? Math.max(0, Math.min(100, Number(c.progress_pct))) : 0);
+              const row = document.createElement("div");
+              row.className = "pv-course-row";
+              const rTop = document.createElement("div");
+              rTop.className = "pv-course-top";
+              const rTitle = document.createElement("span");
+              rTitle.className = "pv-course-title";
+              rTitle.textContent = c.title || "Môn học";
+              const rPct = document.createElement("span");
+              rPct.className = "pv-course-pct" + (isDone ? " done" : "");
+              rPct.textContent = isDone ? "✅ 100% Complete" : (c.progress_pct !== null && c.progress_pct !== undefined ? `${pctVal}%` : "--%");
+              rTop.appendChild(rTitle);
+              rTop.appendChild(rPct);
+              const track = document.createElement("div");
+              track.className = "pv-bar-track";
+              const fill = document.createElement("div");
+              fill.className = "pv-bar-fill" + (isDone ? " done" : "");
+              fill.style.width = `${pctVal}%`;
+              track.appendChild(fill);
+              row.appendChild(rTop);
+              row.appendChild(track);
+              card.appendChild(row);
+            }
+          }
+          elProgressStudentsList.appendChild(card);
+        }
       }
 
       function renderGridShell() {
@@ -2195,15 +2339,18 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         document.getElementById("modeSingle").classList.toggle("active", mode === "single");
         document.getElementById("modeGrid").classList.toggle("active", mode === "grid");
         document.getElementById("modeTimer").classList.toggle("active", mode === "timer");
+        document.getElementById("modeProgress").classList.toggle("active", mode === "progress");
         document.getElementById("modeAccounts").classList.toggle("active", mode === "accounts");
         elSingle.style.display = mode === "single" ? "flex" : "none";
         elGrid.style.display = mode === "grid" ? "grid" : "none";
         elTimerView.style.display = mode === "timer" ? "flex" : "none";
+        if (elProgressView) elProgressView.style.display = mode === "progress" ? "flex" : "none";
         elAccountsView.style.display = mode === "accounts" ? "flex" : "none";
         if (elSingleNavBar) elSingleNavBar.style.display = mode === "single" ? "flex" : "none";
         syncBatchBarVisibility();
         if (mode === "grid") renderGridShell();
         if (mode === "timer") renderTimerList();
+        if (mode === "progress") renderProgressView();
         if (mode === "accounts") renderAccountsList();
         scheduleNextFrame(10);
       }
@@ -2675,7 +2822,17 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       document.getElementById("modeSingle").onclick = () => setViewMode("single");
       document.getElementById("modeGrid").onclick = () => setViewMode("grid");
       document.getElementById("modeTimer").onclick = () => setViewMode("timer");
+      document.getElementById("modeProgress").onclick = () => setViewMode("progress");
       document.getElementById("modeAccounts").onclick = () => setViewMode("accounts");
+      if (elBtnSyncAllProgress) {
+        elBtnSyncAllProgress.onclick = async () => {
+          const r = await apiPost("/api/courses/sync_progress", { account_id: "all" });
+          if (r && r.ok) {
+            showToast(r.already_running ? "Đang đồng bộ rồi — chờ vài giây..." : "🔄 Đang đồng bộ % tất cả học viên...");
+            await loadState();
+          }
+        };
+      }
       elWakeActive.onclick = async () => {
         const a = activeAccount();
         if (!a) return;
@@ -2917,7 +3074,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       // Boot
       try {
         const savedView = sessionStorage.getItem("ecotek_saved_view");
-        if (savedView && ["single", "grid", "timer", "accounts"].includes(savedView)) {
+        if (savedView && ["single", "grid", "timer", "progress", "accounts"].includes(savedView)) {
           sessionStorage.removeItem("ecotek_saved_view");
           setViewMode(savedView);
         }

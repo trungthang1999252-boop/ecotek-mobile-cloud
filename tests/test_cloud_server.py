@@ -4866,6 +4866,162 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    async def test_per_student_progress_sync_loop_until_100_complete_and_independent_course_switch(self) -> None:
+        from cloud.cloud_ui import render_cloud_html
+
+        html_out = render_cloud_html("tok_test")
+        for marker in ("modeProgress", "progressView", "btnSyncAllProgress", "progressStudentsList"):
+            self.assertIn(marker, html_out)
+
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_pct_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            mgr.low_mem = False
+            mgr.max_open_tabs = 3
+            mgr.auto_rotate_enabled = True
+            mgr.auto_rotate_next_lesson = True
+            mgr.auto_rotate_next_course = True
+            await mgr.apply_cccd_batch(
+                [
+                    ("HV 1", "052205001101"),
+                    ("HV 2", "052205001102"),
+                ],
+                remove_empty_placeholders=True,
+                auto_login=False,
+            )
+            p1, p2 = [mgr._panes[acc.id] for acc in mgr.store.accounts]
+            c1 = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-1-10"
+            c2 = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-2-20"
+            c1_ls1 = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/c1-bai-1"
+            c1_ls2 = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/c1-bai-2"
+            c2_ls1 = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/c2-bai-1"
+
+            for p in (p1, p2):
+                p.state_file.parent.mkdir(parents=True, exist_ok=True)
+                p.state_file.write_text('{"cookies":[{"name":"sid","value":"ok"}]}', encoding="utf-8")
+                p.login_status = "logged_in"
+
+            # Case 1: HV 1 reaches end of Course 1 at 75% (<100%) -> loops back to incomplete lesson c1_ls1
+            p1.course_list.update_from_payload(
+                {
+                    "status": "ready",
+                    "logged_in": True,
+                    "current_course_url": c1,
+                    "current_course_title": "Môn 1",
+                    "courses": [
+                        {
+                            "title": "Môn 1",
+                            "url": c1,
+                            "progress_pct": 75,
+                            "completed": False,
+                            "lessons": [
+                                {"title": "Bài 1", "url": c1_ls1, "completed": False},
+                                {"title": "Bài 2", "url": c1_ls2, "completed": True},
+                            ],
+                        },
+                        {"title": "Môn 2", "url": c2, "progress_pct": 0, "completed": False},
+                    ],
+                }
+            )
+            p2.course_list.update_from_payload(
+                {
+                    "status": "ready",
+                    "logged_in": True,
+                    "current_course_url": c1,
+                    "current_course_title": "Môn 1",
+                    "courses": [
+                        {"title": "Môn 1", "url": c1, "progress_pct": 30, "completed": False},
+                        {"title": "Môn 2", "url": c2, "progress_pct": 0, "completed": False},
+                    ],
+                }
+            )
+
+            navs: list[tuple[str, str]] = []
+
+            async def _p1_http_sync() -> dict:
+                return {"ok": True, "logged_in": True, "count": len(p1.course_list.courses)}
+
+            async def _p1_fetch_lessons(url: str) -> dict:
+                return {
+                    "ok": True,
+                    "lessons": [
+                        {"title": "Bài 1", "url": c1_ls1, "completed": False},
+                        {"title": "Bài 2", "url": c1_ls2, "completed": True},
+                    ],
+                }
+
+            async def _p1_nav(action: str, url: str = "") -> bool:
+                navs.append(("nav", url))
+                p1.current_url = url
+                p1.last_url = url
+                return True
+
+            async def _p1_sel(url: str, title: str = "", enter_first_lesson: bool = True) -> bool:
+                navs.append(("sel", url))
+                p1.current_url = c2_ls1 if url == c2 else url
+                p1.last_url = p1.current_url
+                p1.course_list.current_course_url = url
+                p1.course_list.current_course_title = title
+                return True
+
+            p1.sync_courses_via_http = _p1_http_sync  # type: ignore[method-assign]
+            p1.fetch_course_lessons = _p1_fetch_lessons  # type: ignore[method-assign]
+            p1.navigate = _p1_nav  # type: ignore[method-assign]
+            p1.select_course = _p1_sel  # type: ignore[method-assign]
+            p1.completed_lesson_paths.add("/slides/slide/c1-bai-1")
+
+            r_loop = await mgr._verify_and_advance_student_course_unlocked(p1, 100.0)
+            self.assertEqual(r_loop, "looped_incomplete")
+            self.assertEqual(navs[-1], ("nav", c1_ls1))
+            self.assertNotIn("/slides/slide/c1-bai-1", p1.completed_lesson_paths)
+
+            # Case 2: HV 1 reaches 100% Complete on Course 1 (while HV 2 stays at 30%) -> HV 1 independently jumps to Course 2!
+            p1.course_list.update_from_payload(
+                {
+                    "status": "ready",
+                    "logged_in": True,
+                    "current_course_url": c1,
+                    "current_course_title": "Môn 1",
+                    "courses": [
+                        {"title": "Môn 1", "url": c1, "progress_pct": 100, "completed": True},
+                        {"title": "Môn 2", "url": c2, "progress_pct": 0, "completed": False},
+                    ],
+                }
+            )
+            r_adv = await mgr._verify_and_advance_student_course_unlocked(p1, 200.0)
+            self.assertEqual(r_adv, "advanced_course")
+            self.assertEqual(navs[-1], ("sel", c2))
+            self.assertIn("/slides/mon-1-10", p1.completed_course_paths)
+            # HV 2 MUST stay untouched at 30% on Course 1!
+            self.assertNotIn("/slides/mon-1-10", p2.completed_course_paths)
+            self.assertEqual(p2.course_list.courses[0].progress_pct, 30)
+
+            # Case 3: Checkpoint preserves each student's independent courses_progress
+            cp = mgr.export_learning_checkpoint()
+            mgr2 = CloudSessionManager(Path(tempfile.mkdtemp(prefix="ecotek_pct_dst_")))
+            try:
+                await mgr2.apply_cccd_batch(
+                    [("HV 1", "052205001101"), ("HV 2", "052205001102")],
+                    remove_empty_placeholders=True,
+                    auto_login=False,
+                )
+                mgr2.restore_learning_checkpoint(cp, resume_after_login=False)
+                q1, q2 = [mgr2._panes[acc.id] for acc in mgr2.store.accounts]
+                self.assertEqual(q1.course_list.courses[0].progress_pct, 100)
+                self.assertTrue(q1.course_list.courses[0].completed)
+                self.assertEqual(q2.course_list.courses[0].progress_pct, 30)
+                self.assertFalse(q2.course_list.courses[0].completed)
+            finally:
+                shutil.rmtree(mgr2.data_dir, ignore_errors=True)
+
+            # Case 4: Matrix API + HTTP endpoints
+            mat = mgr.get_progress_matrix()
+            self.assertEqual(len(mat["students"]), 2)
+            self.assertEqual(mat["students"][0]["completed_courses"], 1)
+            self.assertEqual(mat["students"][1]["completed_courses"], 0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

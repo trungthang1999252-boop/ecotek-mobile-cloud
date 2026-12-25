@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html as _html
 import json
 import re
 import unicodedata
@@ -214,6 +215,13 @@ class CourseItem:
         self.first_lesson_url = normalize_course_url(self.first_lesson_url)
         if not self.first_lesson_url and self.lessons:
             self.first_lesson_url = self.lessons[0].url
+
+    def is_100_complete(self) -> bool:
+        """Return True when course is explicitly marked Complete/Hoàn thành or at 100%."""
+        return bool(
+            self.completed
+            or (self.progress_pct is not None and int(self.progress_pct) >= 100)
+        )
 
     def preferred_entry_url(self, enter_first_lesson: bool = True) -> str:
         """Return the first lesson URL when enter_first_lesson is True and available, else course URL."""
@@ -734,9 +742,10 @@ _SHARED_COURSE_PARSER_JS = r"""
       if (
         card.querySelector(".o_wslides_channel_completion_completed")
         || progress_pct === 100
-        || /hoàn\s*thành|completed/i.test(CLEAN_SPACE(card.textContent || ""))
+        || /\bcompleted?\b|hoàn\s*thành|đã\s*hoàn\s*tất/i.test(CLEAN_SPACE(card.textContent || ""))
       ) {
         completed = true;
+        if (progress_pct === null) progress_pct = 100;
       }
     } catch (e) {}
     return { progress_pct, completed };
@@ -1580,3 +1589,176 @@ def build_fetch_course_lessons_async_js(course_url: str) -> str:
   }
 }"""
     )
+
+
+_GENERIC_TITLE_KEYS = {
+    "xem", "vao hoc", "tiep tuc", "bat dau", "chi tiet", "hoc ngay",
+    "trang chu", "khoa hoc", "tat ca", "tat ca khoa hoc", "khoa hoc cua toi",
+    "courses", "all courses", "my courses", "home", "dang nhap", "dang xuat",
+    "login", "logout", "view", "start", "continue",
+}
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_HTML_LOGIN_FORM_RE = re.compile(
+    r'class=["\'][^"\']*oe_login_form|form[^>]+action=["\'][^"\']*/web/login|input[^>]+name=["\']password["\']',
+    re.IGNORECASE,
+)
+_HTML_COMPLETE_RE = re.compile(
+    r"o_wslides_channel_completion_completed|\bcompleted?\b|hoàn\s*thành|đã\s*hoàn\s*tất",
+    re.IGNORECASE,
+)
+_HTML_ARIA_PCT_RE = re.compile(r'aria-valuenow=["\'](\d{1,3})["\']', re.IGNORECASE)
+_HTML_WIDTH_PCT_RE = re.compile(r"width\s*:\s*(\d{1,3})\s*%", re.IGNORECASE)
+_HTML_TEXT_PCT_RE = re.compile(r"\b(\d{1,3})\s*%")
+_HTML_HREF_SLIDES_RE = re.compile(
+    r'<a\b[^>]*\bhref=["\']([^"\']*?/slides/[^"\']*)["\'][^>]*>(.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_CARD_TITLE_RE = re.compile(
+    r'<(?:h[345]|div|span|a)\b[^>]*class=["\'][^"\']*(?:card-title|o_wslides_course_card_title)[^"\']*["\'][^>]*>(.*?)</(?:h[345]|div|span|a)>',
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_HEADING_RE = re.compile(r"<h[345]\b[^>]*>(.*?)</h[345]>", re.IGNORECASE | re.DOTALL)
+
+
+def _strip_html_text(fragment: str) -> str:
+    return _MULTI_SPACE_RE.sub(
+        " ", _html.unescape(_HTML_TAG_RE.sub(" ", str(fragment or "")))
+    ).strip()
+
+
+def _extract_card_progress_html(card_html: str, card_text: str) -> tuple[Optional[int], bool]:
+    pct: Optional[int] = None
+    m_aria = _HTML_ARIA_PCT_RE.search(card_html)
+    if m_aria:
+        pct = max(0, min(100, int(m_aria.group(1))))
+    if pct is None:
+        m_w = _HTML_WIDTH_PCT_RE.search(card_html)
+        if m_w:
+            pct = max(0, min(100, int(m_w.group(1))))
+    if pct is None:
+        m_t = _HTML_TEXT_PCT_RE.search(card_text)
+        if m_t:
+            val = int(m_t.group(1))
+            if 0 <= val <= 100:
+                pct = val
+    completed = bool(
+        (pct is not None and pct >= 100)
+        or _HTML_COMPLETE_RE.search(card_html)
+        or _HTML_COMPLETE_RE.search(card_text)
+    )
+    if completed and pct is None:
+        pct = 100
+    return (pct, completed)
+
+
+def _split_course_card_chunks(html_text: str) -> list[str]:
+    """Split EcoTek /slides/all HTML into rough card chunks without external HTML deps."""
+    marker_re = re.compile(
+        r'<div\b[^>]*class=["\'][^"\']*\b(?:o_wslides_course_card|o_wslides_channel_card|card)\b[^"\']*["\']',
+        re.IGNORECASE,
+    )
+    positions = [m.start() for m in marker_re.finditer(html_text)]
+    if not positions:
+        return []
+    chunks: list[str] = []
+    for idx, start in enumerate(positions):
+        end = positions[idx + 1] if idx + 1 < len(positions) else min(len(html_text), start + 6000)
+        chunks.append(html_text[start : min(end, start + 6000)])
+    return chunks
+
+
+def parse_ecotek_courses_html(
+    html_text: str, base_url: str = DEFAULT_URL
+) -> tuple[bool, list[dict]]:
+    """Parse EcoTek /slides/all?my=1 HTML into (logged_in, course_dicts)."""
+    raw = str(html_text or "")
+    if not raw.strip():
+        return (True, [])
+    if _HTML_LOGIN_FORM_RE.search(raw):
+        return (False, [])
+
+    out: list[dict] = []
+    seen_paths: set[str] = set()
+
+    chunks = _split_course_card_chunks(raw)
+    if chunks:
+        for chunk in chunks:
+            picked_url = ""
+            picked_canon = ""
+            anchor_title = ""
+            for m_a in _HTML_HREF_SLIDES_RE.finditer(chunk):
+                href = _html.unescape(m_a.group(1) or "")
+                abs_url = normalize_course_url(href, base_url=base_url)
+                if not abs_url or not is_course_channel_url(abs_url):
+                    continue
+                canon = canonical_course_path(abs_url)
+                if not canon:
+                    continue
+                if not picked_url:
+                    picked_url = abs_url
+                    picked_canon = canon
+                txt = _strip_html_text(m_a.group(2) or "")
+                t_key = normalize_course_title_key(txt)
+                if txt and len(txt) >= 3 and t_key not in _GENERIC_TITLE_KEYS:
+                    anchor_title = txt
+                    break
+            if not picked_url or picked_canon in seen_paths:
+                continue
+
+            title = ""
+            for pat in (_HTML_CARD_TITLE_RE, _HTML_HEADING_RE):
+                for m_t in pat.finditer(chunk):
+                    t = _strip_html_text(m_t.group(1) or "")
+                    if t and len(t) >= 3 and normalize_course_title_key(t) not in _GENERIC_TITLE_KEYS:
+                        title = t
+                        break
+                if title:
+                    break
+            if not title:
+                title = anchor_title
+            if not title or len(title) < 3 or len(title) > 140:
+                continue
+            if normalize_course_title_key(title) in _GENERIC_TITLE_KEYS:
+                continue
+
+            card_text = _strip_html_text(chunk)
+            pct, completed = _extract_card_progress_html(chunk, card_text)
+            seen_paths.add(picked_canon)
+            out.append(
+                {
+                    "title": title,
+                    "url": picked_url,
+                    "progress_pct": pct,
+                    "completed": completed,
+                }
+            )
+
+    if not out:
+        for m_a in _HTML_HREF_SLIDES_RE.finditer(raw):
+            href = _html.unescape(m_a.group(1) or "")
+            abs_url = normalize_course_url(href, base_url=base_url)
+            if not abs_url or not is_course_channel_url(abs_url):
+                continue
+            canon = canonical_course_path(abs_url)
+            if not canon or canon in seen_paths:
+                continue
+            title = _strip_html_text(m_a.group(2) or "")
+            if not title or len(title) < 3 or len(title) > 140:
+                continue
+            if normalize_course_title_key(title) in _GENERIC_TITLE_KEYS:
+                continue
+            win_s = max(0, m_a.start() - 200)
+            win_e = min(len(raw), m_a.end() + 600)
+            snippet = raw[win_s:win_e]
+            pct, completed = _extract_card_progress_html(snippet, _strip_html_text(snippet))
+            seen_paths.add(canon)
+            out.append(
+                {
+                    "title": title,
+                    "url": abs_url,
+                    "progress_pct": pct,
+                    "completed": completed,
+                }
+            )
+
+    return (True, out)

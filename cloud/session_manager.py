@@ -31,6 +31,7 @@ from src.config_store import (
 from src.course_links import (
     COURSES_URL,
     EXTRACT_COURSE_LESSONS_JS,
+    CourseItem,
     CourseListState,
     build_course_sync_async_js,
     build_fetch_course_lessons_async_js,
@@ -41,6 +42,7 @@ from src.course_links import (
     normalize_course_url,
     parse_course_lessons_payload,
     parse_courses_payload,
+    parse_ecotek_courses_html,
 )
 from src.lesson_nav import (
     LESSON_NAV_PROBE_JS,
@@ -937,6 +939,76 @@ class CloudBrowserPane:
         async with self.lock:
             return await self._sync_courses_unlocked(force=True)
 
+    def _build_ecotek_cookie_header(self) -> str:
+        if not self.state_file.exists():
+            return ""
+        try:
+            state_obj = json.loads(self.state_file.read_text(encoding="utf-8"))
+        except Exception:
+            return ""
+        cookies = state_obj.get("cookies") if isinstance(state_obj, dict) else None
+        if not isinstance(cookies, list):
+            return ""
+        target_host = (urlparse(self._manager.default_url).hostname or "").lower()
+        pairs: list[str] = []
+        for c in cookies:
+            if not isinstance(c, dict):
+                continue
+            name = str(c.get("name") or "").strip()
+            val = str(c.get("value") or "")
+            dom = str(c.get("domain") or "").lstrip(".").lower()
+            if not name:
+                continue
+            if dom and target_host and not (target_host == dom or target_host.endswith("." + dom)):
+                continue
+            pairs.append(f"{name}={val}")
+        return "; ".join(pairs)
+
+    def _http_fetch_courses_sync(self, cookie_header: str) -> tuple[bool, list[dict]]:
+        headers = {
+            "Cookie": cookie_header,
+            "User-Agent": "Mozilla/5.0 (Linux; Android 13) EcoTekCloudSync/1.0",
+            "Accept": "text/html,application/xhtml+xml",
+        }
+        base = self._manager.default_url.rstrip("/")
+        for path in ("/slides/all?my=1", "/slides"):
+            req = urllib.request.Request(f"{base}{path}", headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                final_url = str(resp.geturl() or "").lower()
+                if "/web/login" in final_url:
+                    return (False, [])
+                html_text = resp.read().decode("utf-8", errors="ignore")
+            logged_in, courses = parse_ecotek_courses_html(html_text, base_url=self._manager.default_url)
+            if not logged_in:
+                return (False, [])
+            if courses:
+                return (True, courses)
+        return (True, [])
+
+    async def sync_courses_via_http(self) -> dict[str, Any]:
+        """Zero-RAM course % & Complete sync using saved storage_state cookies."""
+        cookie_hdr = self._build_ecotek_cookie_header()
+        if not cookie_hdr:
+            return {"ok": False, "logged_in": False, "error": "no_cookies"}
+        try:
+            logged_in, courses = await asyncio.to_thread(
+                self._http_fetch_courses_sync, cookie_hdr
+            )
+        except Exception as exc:
+            return {"ok": False, "logged_in": True, "error": str(exc)}
+        if not logged_in:
+            self.course_list.logged_in = False
+            return {"ok": False, "logged_in": False, "error": "logged_out"}
+        self.course_list.update_from_payload(
+            {"status": "ready", "logged_in": True, "courses": courses}
+        )
+        self._absorb_ecotek_completed_flags()
+        return {
+            "ok": True,
+            "logged_in": True,
+            "count": len(self.course_list.courses),
+        }
+
     async def fetch_course_lessons(self, course_url: str) -> dict[str, Any]:
         clean = normalize_course_url(course_url)
         if not clean:
@@ -1638,6 +1710,17 @@ class CloudSessionManager:
         self._ram_relief_until_mono: float = 0.0
         self._batch_login_retried: set[str] = set()
         self._rotation_retry_counts: dict[str, int] = {}
+        self._course_recheck_counts: dict[tuple[str, str], int] = {}
+        self._progress_sync_task: Optional[asyncio.Task] = None
+        self._progress_sync_state: dict[str, Any] = {
+            "running": False,
+            "done": 0,
+            "total": 0,
+            "updated": 0,
+            "last_at": 0,
+            "current_name": "",
+            "error": "",
+        }
         self.watchdog_frozen_timer_sec: float = 90.0
         self.watchdog_no_timer_reload_sec: float = 50.0
         self.watchdog_no_timer_rotate_sec: float = 100.0
@@ -1780,6 +1863,7 @@ class CloudSessionManager:
             self._bg_task,
             self._batch_login_task,
             self._self_ping_task,
+            self._progress_sync_task,
         ):
             if task is not None and not task.done():
                 task.cancel()
@@ -1791,6 +1875,7 @@ class CloudSessionManager:
         self._bg_task = None
         self._batch_login_task = None
         self._self_ping_task = None
+        self._progress_sync_task = None
 
         for pane in list(self._panes.values()):
             try:
@@ -2373,6 +2458,16 @@ class CloudSessionManager:
                 "remaining_sec": int(rem_sec) if rem_sec is not None else None,
                 "completed_lesson_paths": sorted(pane.completed_lesson_paths),
                 "completed_course_paths": sorted(pane.completed_course_paths),
+                "courses_progress": [
+                    {
+                        "url": c.url,
+                        "title": c.title,
+                        "progress_pct": (100 if c.is_100_complete() else c.progress_pct),
+                        "completed": bool(c.is_100_complete()),
+                    }
+                    for c in pane.course_list.courses
+                    if is_course_channel_url(c.url)
+                ][:40],
             }
 
         courses_catalog: list[dict[str, Any]] = []
@@ -2481,6 +2576,16 @@ class CloudSessionManager:
                     cp = canonical_course_path(str(cp_raw))
                     if cp:
                         pane.completed_course_paths.add(cp)
+                raw_cp_list = sdata.get("courses_progress")
+                if isinstance(raw_cp_list, list) and raw_cp_list:
+                    pane.course_list.update_from_payload(
+                        {
+                            "status": "ready",
+                            "logged_in": True,
+                            "courses": raw_cp_list,
+                        }
+                    )
+                    pane._absorb_ecotek_completed_flags()
 
                 last_u = normalize_course_url(str(sdata.get("last_url") or ""))
                 if last_u and not pane.last_url:
@@ -2636,6 +2741,7 @@ class CloudSessionManager:
         self._rotation_visited_course_paths.clear()
         self._rotation_completed_ids.clear()
         self._rotation_prev_round_ids.clear()
+        self._course_recheck_counts.clear()
         self._pending_resume_after_login = False
         try:
             if self.rotation_state_file.exists():
@@ -2806,6 +2912,7 @@ class CloudSessionManager:
         self._rotation_participants.clear()
         self._rotation_prev_round_ids.clear()
         self._rotation_retry_counts.clear()
+        self._course_recheck_counts.clear()
         self._rotation_visited_course_paths.clear()
         self._rotation_course_index = 0
         self._rotation_current_course_url = ""
@@ -3083,9 +3190,33 @@ class CloudSessionManager:
                     else self._rotation_target_title
                 )
                 target_cp = canonical_course_path(target)
-                if target_cp and target_cp in pane.completed_course_paths:
-                    self._rotation_completed_ids.add(pane.account_id)
-                    continue
+                is_already_100 = bool(
+                    (match is not None and match.is_100_complete())
+                    or (target_cp and target_cp in pane.completed_course_paths)
+                )
+                if is_already_100:
+                    if target_cp:
+                        pane.completed_course_paths.add(target_cp)
+                    if self.auto_rotate_next_course:
+                        nxt_own = self._pick_next_course_for_student(
+                            pane, exclude_path=target_cp
+                        )
+                        if nxt_own is not None:
+                            target = nxt_own.url
+                            eff_title = nxt_own.title
+                            target_cp = canonical_course_path(target)
+                            match = nxt_own
+                            logger.info(
+                                "Student %s already 100%% Complete on target — independently jumping to '%s'",
+                                pane.account_name,
+                                eff_title,
+                            )
+                        else:
+                            self._mark_pane_finished_round_unlocked(pane.account_id)
+                            continue
+                    else:
+                        self._mark_pane_finished_round_unlocked(pane.account_id)
+                        continue
                 if (
                     self._rotation_enter_first_lesson
                     and self._rotation_shared_lessons
@@ -3201,6 +3332,21 @@ class CloudSessionManager:
                     ):
                         ok = True
                         self._rotation_round_progressed = True
+                    elif last_switch_reason == "not_found":
+                        adv_status = await self._verify_and_advance_student_course_unlocked(
+                            pane, now
+                        )
+                        if adv_status in ("advanced_course", "looped_incomplete"):
+                            ok = True
+                        elif adv_status == "student_all_done":
+                            await pane.sleep_tab(
+                                mode="deep", close_browser_if_idle=False
+                            )
+                            self._mark_pane_finished_round_unlocked(pane.account_id)
+                            skipped_completed = True
+                            ok = False
+                        else:
+                            ok = False
                     else:
                         ok = False
             else:
@@ -3284,6 +3430,268 @@ class CloudSessionManager:
                 len(self._rotation_queue),
             )
         return rotated_in
+
+    def _pick_next_course_for_student(
+        self, pane: CloudBrowserPane, exclude_path: str = ""
+    ) -> Optional[CourseItem]:
+        cands: list[CourseItem] = []
+        for c in pane.course_list.courses:
+            if not is_course_channel_url(c.url):
+                continue
+            cp = canonical_course_path(c.url)
+            if not cp or cp == exclude_path:
+                continue
+            if c.is_100_complete() or cp in pane.completed_course_paths:
+                continue
+            cands.append(c)
+        if not cands:
+            return None
+        in_prog = [
+            c
+            for c in cands
+            if c.progress_pct is not None and 0 < int(c.progress_pct) < 100
+        ]
+        return in_prog[0] if in_prog else cands[0]
+
+    async def _verify_and_advance_student_course_unlocked(
+        self, pane: CloudBrowserPane, now: float
+    ) -> str:
+        """Verify fresh %/Complete on THIS student's current course.
+        Loops back to incomplete lessons if <100%; advances THIS student independently when 100% Complete."""
+        try:
+            if pane.initialized and not pane.lock.locked():
+                async with pane.lock:
+                    await pane._sync_courses_unlocked(force=True)
+            else:
+                await pane.sync_courses_via_http()
+        except Exception:
+            pass
+
+        cur_u = (
+            pane.course_list.current_course_url
+            or self._rotation_current_course_url
+            or self._rotation_target_url
+        )
+        cur_t = (
+            pane.course_list.current_course_title
+            or self._rotation_current_course_title
+            or self._rotation_target_title
+        )
+        cur_c = pane.course_list.find_matching_course(cur_u, cur_t)
+        if cur_c is None and cur_u:
+            cur_cp_fallback = canonical_course_path(cur_u)
+            for c in pane.course_list.courses:
+                if canonical_course_path(c.url) == cur_cp_fallback:
+                    cur_c = c
+                    break
+        if cur_c is None:
+            return "none"
+
+        cur_cp = canonical_course_path(cur_c.url)
+        if cur_c.is_100_complete():
+            if cur_cp:
+                pane.completed_course_paths.add(cur_cp)
+            logger.info(
+                "Course 100%% Complete for %s: '%s'", pane.account_name, cur_c.title
+            )
+            if self.auto_rotate_next_course:
+                nxt_c = self._pick_next_course_for_student(pane, exclude_path=cur_cp)
+                if nxt_c is not None:
+                    try:
+                        ok_nxt = bool(
+                            await pane.select_course(
+                                nxt_c.url, title=nxt_c.title, enter_first_lesson=True
+                            )
+                        )
+                    except Exception:
+                        ok_nxt = False
+                    if (
+                        ok_nxt
+                        and not pane.is_http_error_page()
+                        and "/web/login" not in (pane.current_url or "").lower()
+                    ):
+                        pane._no_timer_since_mono = None
+                        pane._no_timer_reloaded = False
+                        self._rotation_round_progressed = True
+                        self._save_rotation_state()
+                        logger.info(
+                            "Student %s independently advanced to next course '%s'",
+                            pane.account_name,
+                            nxt_c.title,
+                        )
+                        return "advanced_course"
+                else:
+                    self._save_rotation_state()
+                    logger.info(
+                        "Student %s completed ALL enrolled courses (100%% Complete)",
+                        pane.account_name,
+                    )
+                    return "student_all_done"
+            self._save_rotation_state()
+            return "course_done"
+
+        if cur_c.progress_pct is not None and int(cur_c.progress_pct) < 100:
+            key = (pane.account_id, cur_cp)
+            attempts = self._course_recheck_counts.get(key, 0)
+            if attempts < 3:
+                self._course_recheck_counts[key] = attempts + 1
+                try:
+                    await pane.fetch_course_lessons(cur_c.url)
+                except Exception:
+                    pass
+                cur_c_ref = pane.course_list.find_matching_course(cur_c.url, cur_c.title) or cur_c
+                target_ls = next((ls for ls in cur_c_ref.lessons if not ls.completed), None)
+                if target_ls is not None and is_lesson_slide_url(target_ls.url):
+                    lp = canonical_course_path(target_ls.url)
+                    if lp:
+                        pane.completed_lesson_paths.discard(lp)
+                    try:
+                        ok_go = bool(await pane.navigate("goto", target_ls.url))
+                    except Exception:
+                        ok_go = False
+                    if ok_go and not pane.is_http_error_page():
+                        pane.lesson_timer.clear()
+                        self._rotation_round_progressed = True
+                        self._save_rotation_state()
+                        logger.info(
+                            "Course '%s' at %d%% (<100%%) for %s — looping back to incomplete lesson '%s'",
+                            cur_c_ref.title,
+                            int(cur_c.progress_pct),
+                            pane.account_name,
+                            target_ls.title,
+                        )
+                        return "looped_incomplete"
+        return "none"
+
+    async def sync_student_course_progress(self, acc_id: str) -> dict[str, Any]:
+        pane = self._panes.get(str(acc_id or "").strip())
+        if pane is None:
+            return {"ok": False, "error": "account_not_found"}
+        if pane.initialized and not pane.lock.locked():
+            async with pane.lock:
+                res = await pane._sync_courses_unlocked(force=True)
+        elif pane.state_file.exists():
+            res = await pane.sync_courses_via_http()
+        else:
+            return {"ok": False, "error": "no_session"}
+        if res.get("ok"):
+            self._save_rotation_state()
+        return res
+
+    async def _run_sync_all_students_progress(self, target_ids: list[str]) -> None:
+        updated = 0
+        try:
+            for idx, aid in enumerate(target_ids, start=1):
+                if self._stop_event.is_set():
+                    break
+                pane = self._panes.get(aid)
+                if pane is None:
+                    self._progress_sync_state["done"] = idx
+                    continue
+                self._progress_sync_state["current_name"] = pane.account_name
+                res = await self.sync_student_course_progress(aid)
+                if res.get("ok"):
+                    updated += 1
+                self._progress_sync_state["done"] = idx
+                self._progress_sync_state["updated"] = updated
+                if idx < len(target_ids):
+                    await asyncio.sleep(0.15)
+            self._progress_sync_state["error"] = ""
+            logger.info(
+                "Synced course %% progress for %d/%d students", updated, len(target_ids)
+            )
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            self._progress_sync_state["error"] = str(exc)[:120]
+            logger.warning("Progress sync all warning: %s", exc)
+        finally:
+            self._progress_sync_state["running"] = False
+            self._progress_sync_state["current_name"] = ""
+            self._progress_sync_state["last_at"] = int(time.time())
+            self._save_rotation_state()
+
+    def start_sync_all_students_progress(self, account_id: str = "all") -> dict[str, Any]:
+        target_id = str(account_id or "").strip() or "all"
+        if self._progress_sync_task is not None and not self._progress_sync_task.done():
+            return {
+                "ok": True,
+                "already_running": True,
+                "progress_sync": dict(self._progress_sync_state),
+            }
+        if target_id.lower() != "all":
+            if target_id not in self._panes:
+                return {"ok": False, "error": "account_not_found"}
+            target_ids = [target_id]
+        else:
+            target_ids = [
+                acc.id
+                for acc in self.store.accounts
+                if acc.id in self._panes
+                and (self._panes[acc.id].initialized or self._panes[acc.id].state_file.exists())
+            ]
+        self._progress_sync_state = {
+            "running": True,
+            "done": 0,
+            "total": len(target_ids),
+            "updated": 0,
+            "last_at": int(self._progress_sync_state.get("last_at") or 0),
+            "current_name": "",
+            "error": "",
+        }
+        self._progress_sync_task = asyncio.create_task(
+            self._run_sync_all_students_progress(target_ids),
+            name="EcoTekSyncProgressAll",
+        )
+        return {
+            "ok": True,
+            "started": True,
+            "progress_sync": dict(self._progress_sync_state),
+        }
+
+    def get_progress_matrix(self) -> dict[str, Any]:
+        self._sync_panes_from_store()
+        students_out: list[dict[str, Any]] = []
+        for idx, acc in enumerate(self._ordered_accounts(), start=1):
+            pane = self._panes.get(acc.id)
+            if pane is None:
+                continue
+            courses_out: list[dict[str, Any]] = []
+            completed_c = 0
+            for c in pane.course_list.courses:
+                if not is_course_channel_url(c.url):
+                    continue
+                is_done = bool(
+                    c.is_100_complete()
+                    or canonical_course_path(c.url) in pane.completed_course_paths
+                )
+                if is_done:
+                    completed_c += 1
+                courses_out.append(
+                    {
+                        "title": c.title,
+                        "url": c.url,
+                        "progress_pct": 100 if is_done else c.progress_pct,
+                        "completed": is_done,
+                    }
+                )
+            students_out.append(
+                {
+                    "id": acc.id,
+                    "index": idx,
+                    "name": acc.name,
+                    "completed_courses": completed_c,
+                    "total_courses": len(courses_out),
+                    "current_course_title": str(pane.course_list.current_course_title or ""),
+                    "has_session": bool(pane.initialized or pane.state_file.exists()),
+                    "courses": courses_out,
+                }
+            )
+        return {
+            "ok": True,
+            "progress_sync": dict(self._progress_sync_state),
+            "students": students_out,
+        }
 
     async def _recover_from_http_error_unlocked(
         self, pane: CloudBrowserPane, preferred_title: str = ""
@@ -3904,6 +4312,24 @@ class CloudSessionManager:
                     "queue_pos": q_pos,
                     "completed_lessons_count": len(pane.completed_lesson_paths) if pane is not None else 0,
                     "completed_courses_count": len(pane.completed_course_paths) if pane is not None else 0,
+                    "courses_total_count": (
+                        sum(1 for c in pane.course_list.courses if is_course_channel_url(c.url))
+                        if pane is not None
+                        else 0
+                    ),
+                    "courses_completed_count": (
+                        sum(
+                            1
+                            for c in pane.course_list.courses
+                            if is_course_channel_url(c.url)
+                            and (
+                                c.is_100_complete()
+                                or canonical_course_path(c.url) in pane.completed_course_paths
+                            )
+                        )
+                        if pane is not None
+                        else 0
+                    ),
                     **(
                         pane.lesson_nav.to_dict()
                         if is_init and pane is not None
@@ -3943,6 +4369,7 @@ class CloudSessionManager:
                 "remote_sync_status": str(self.remote_sync.status),
                 "remote_sync_last_at": int(self.remote_sync.last_sync_at),
                 "remote_sync_error": str(self.remote_sync.last_error),
+                "progress_sync": dict(self._progress_sync_state),
             },
         }
 

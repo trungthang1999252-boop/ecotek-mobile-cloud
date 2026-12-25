@@ -762,6 +762,33 @@ def create_app(
             return _json(res, status_code=status_code, cookie_tok=cookie_tok)
         return _json({"ok": False, "lessons": []}, status_code=400, cookie_tok=cookie_tok)
 
+    @app.post("/api/courses/sync_progress")
+    async def api_courses_sync_progress(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        acc_id = str(body.get("account_id") or "").strip() or "all"
+        if acc_id.lower() == "all":
+            if not hasattr(mgr, "start_sync_all_students_progress"):
+                return _json({"ok": False, "error": "unsupported"}, status_code=400, cookie_tok=cookie_tok)
+            res = mgr.start_sync_all_students_progress("all")
+            return _json(res, cookie_tok=cookie_tok)
+        if not hasattr(mgr, "sync_student_course_progress"):
+            return _json({"ok": False, "error": "unsupported"}, status_code=400, cookie_tok=cookie_tok)
+        res = await mgr.sync_student_course_progress(acc_id)
+        code = 404 if res.get("error") == "account_not_found" else (200 if res.get("ok") else 400)
+        return _json(res, status_code=code, cookie_tok=cookie_tok)
+
+    @app.get("/api/courses/progress_matrix")
+    async def api_courses_progress_matrix(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        if not hasattr(mgr, "get_progress_matrix"):
+            return _json({"ok": True, "progress_sync": {}, "students": []}, cookie_tok=cookie_tok)
+        return _json(mgr.get_progress_matrix(), cookie_tok=cookie_tok)
+
     @app.api_route("/api/update_app", methods=["GET", "POST"])
     async def api_update_app(request: Request) -> JSONResponse:
         ok, cookie_tok = _check_auth(request)

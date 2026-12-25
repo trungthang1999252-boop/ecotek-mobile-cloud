@@ -61,6 +61,41 @@ class TestCourseLinks(unittest.TestCase):
             is_course_channel_url("https://hoclythuyetlaixe.eco-tek.com.vn/slides/phap-luat-gtdb-1")
         )
 
+    def test_parse_ecotek_courses_html_extracts_percent_and_complete_and_excludes_tags(self) -> None:
+        from src.course_links import parse_ecotek_courses_html
+
+        sample_html = """
+        <html><body>
+          <a href="/slides/all/tag/co-ban-1?my=1">Cơ bản</a>
+          <div class="card o_wslides_course_card">
+            <a href="/slides/phap-luat-gtdb-1"><h5 class="card-title">[TT14] Pháp luật GTĐB</h5></a>
+            <div class="progress-bar" aria-valuenow="100" style="width:100%"></div>
+            <span class="badge">Complete</span>
+          </div>
+          <div class="card o_wslides_course_card">
+            <a href="/slides/dao-duc-nguoi-lai-xe-2"><h5 class="card-title">Đạo đức người lái xe</h5></a>
+            <div class="progress-bar" style="width: 45%">45%</div>
+          </div>
+          <div class="card">
+            <a href="/slides/all/tag/nang-cao-2?my=1"><h5 class="card-title">Nâng cao</h5></a>
+          </div>
+        </body></html>
+        """
+        logged_in, courses = parse_ecotek_courses_html(sample_html)
+        self.assertTrue(logged_in)
+        self.assertEqual(len(courses), 2)
+        self.assertEqual(courses[0]["title"], "[TT14] Pháp luật GTĐB")
+        self.assertEqual(courses[0]["progress_pct"], 100)
+        self.assertTrue(courses[0]["completed"])
+        self.assertEqual(courses[1]["title"], "Đạo đức người lái xe")
+        self.assertEqual(courses[1]["progress_pct"], 45)
+        self.assertFalse(courses[1]["completed"])
+
+        login_html = '<form class="oe_login_form" action="/web/login"><input name="password"></form>'
+        ok_login, cs_login = parse_ecotek_courses_html(login_html)
+        self.assertFalse(ok_login)
+        self.assertEqual(cs_login, [])
+
     def test_normalize_course_title_key_vietnamese(self) -> None:
         self.assertEqual(
             normalize_course_title_key("  Đạo Đức   Người Lái Xe  "),
