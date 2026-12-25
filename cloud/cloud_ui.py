@@ -650,6 +650,10 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         <button id="btnSyncAllProgress" type="button" style="height:38px;background:var(--primary);color:#fff;font-size:13px;">
           🔄 Đồng bộ % tất cả học viên
         </button>
+        <div class="course-scope-seg">
+          <button id="btnProgFilterStudied" type="button" class="active">📖 Chỉ môn đã học</button>
+          <button id="btnProgFilterAll" type="button">📚 Tất cả môn</button>
+        </div>
       </div>
       <div id="progressStudentsList" style="display:flex;flex-direction:column;gap:8px;"></div>
     </div>
@@ -901,6 +905,9 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       const elProgressSyncBadge = document.getElementById("progressSyncBadge");
       const elProgressSyncSummary = document.getElementById("progressSyncSummary");
       const elBtnSyncAllProgress = document.getElementById("btnSyncAllProgress");
+      const elBtnProgFilterStudied = document.getElementById("btnProgFilterStudied");
+      const elBtnProgFilterAll = document.getElementById("btnProgFilterAll");
+      let progressOnlyStudied = true;
       const elAccountsView = document.getElementById("accountsView");
       const elTimerList = document.getElementById("timerList");
       const elAccountsList = document.getElementById("accountsList");
@@ -1986,10 +1993,23 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         if (elCoursesModal.style.display === "flex") renderCoursesModal();
       }
 
+      function canonicalCoursePathJs(rawUrl) {
+        const s = String(rawUrl || "").trim();
+        if (!s) return "";
+        try {
+          const u = new URL(s, window.location.origin);
+          return (u.pathname || "/").replace(/\\/+$/, "").toLowerCase() || "/";
+        } catch (_e) {
+          return s.split("?")[0].split("#")[0].replace(/\\/+$/, "").toLowerCase();
+        }
+      }
+
       function renderProgressView() {
         const si = (state && state.server_info) || {};
         const ps = si.progress_sync || {};
         const running = !!ps.running;
+        if (elBtnProgFilterStudied) elBtnProgFilterStudied.classList.toggle("active", progressOnlyStudied);
+        if (elBtnProgFilterAll) elBtnProgFilterAll.classList.toggle("active", !progressOnlyStudied);
         if (elProgressSyncBadge) {
           elProgressSyncBadge.className = "badge " + (running ? "info" : (ps.error ? "err" : (ps.last_at ? "ok" : "")));
           elProgressSyncBadge.textContent = running
@@ -2018,9 +2038,18 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         for (const a of (state.accounts || [])) {
           const card = document.createElement("div");
           card.className = "pv-student-card";
-          const courses = Array.isArray(a.courses) ? a.courses : [];
-          const doneCount = courses.filter(c => c.completed || Number(c.progress_pct) >= 100).length;
-          const totalCount = courses.length;
+          const allCourses = Array.isArray(a.courses) ? a.courses : [];
+          const curCoursePath = canonicalCoursePathJs(a.current_course_url || "");
+          const isCourseStudied = (c) => {
+            if (c.completed) return true;
+            if (c.progress_pct !== null && c.progress_pct !== undefined && Number(c.progress_pct) > 0) return true;
+            const cp = canonicalCoursePathJs(c.url || "");
+            if (curCoursePath && cp && cp === curCoursePath) return true;
+            return false;
+          };
+          const courses = progressOnlyStudied ? allCourses.filter(isCourseStudied) : allCourses;
+          const doneCount = allCourses.filter(c => c.completed || Number(c.progress_pct) >= 100).length;
+          const totalCount = allCourses.length;
           const top = document.createElement("div");
           top.className = "row";
           top.style.justifyContent = "space-between";
@@ -2032,7 +2061,9 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           rightWrap.style.gap = "6px";
           const badge = document.createElement("span");
           badge.className = "badge " + (totalCount > 0 && doneCount === totalCount ? "ok" : (doneCount > 0 ? "info" : ""));
-          badge.textContent = totalCount > 0 ? `${doneCount}/${totalCount} Complete` : "Chưa sync";
+          badge.textContent = totalCount > 0
+            ? (progressOnlyStudied ? `${doneCount}/${courses.length || 0} đang học` : `${doneCount}/${totalCount} Complete`)
+            : "Chưa sync";
           const syncBtn = document.createElement("button");
           syncBtn.type = "button";
           syncBtn.style.cssText = "height:26px;padding:0 8px;font-size:11.5px;";
@@ -2050,10 +2081,15 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           top.appendChild(titleSpan);
           top.appendChild(rightWrap);
           card.appendChild(top);
-          if (!courses.length) {
+          if (!allCourses.length) {
             const empty = document.createElement("div");
             empty.style.cssText = "font-size:11.5px;color:#94A3B8;";
             empty.textContent = a.has_saved_session || a.initialized ? "Chưa có dữ liệu % — bấm ↻ hoặc Đồng bộ tất cả." : "Chưa đăng nhập EcoTek.";
+            card.appendChild(empty);
+          } else if (!courses.length) {
+            const empty = document.createElement("div");
+            empty.style.cssText = "font-size:11.5px;color:#94A3B8;";
+            empty.textContent = "Chưa bắt đầu môn nào (bấm «Tất cả môn» để xem danh sách).";
             card.appendChild(empty);
           } else {
             for (const c of courses) {
@@ -2831,6 +2867,18 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             showToast(r.already_running ? "Đang đồng bộ rồi — chờ vài giây..." : "🔄 Đang đồng bộ % tất cả học viên...");
             await loadState();
           }
+        };
+      }
+      if (elBtnProgFilterStudied) {
+        elBtnProgFilterStudied.onclick = () => {
+          progressOnlyStudied = true;
+          renderProgressView();
+        };
+      }
+      if (elBtnProgFilterAll) {
+        elBtnProgFilterAll.onclick = () => {
+          progressOnlyStudied = false;
+          renderProgressView();
         };
       }
       elWakeActive.onclick = async () => {

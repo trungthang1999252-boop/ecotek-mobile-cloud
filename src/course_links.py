@@ -1241,7 +1241,9 @@ def build_course_kickoff_js(force: bool = False) -> str:
     return Object.assign({ status: "logged_out", logged_in: false, courses: [] }, cur, curLesson);
   }
 
-  const pageCourses = extractCoursesFromDoc(document, location.origin);
+  const curPathLow = (location.pathname || "/").replace(/\/+$/, "").toLowerCase() || "/";
+  const isCoursesIndexPage = (curPathLow === "/slides" || curPathLow === "/slides/all" || curPathLow === "/slides/my");
+  const pageCourses = isCoursesIndexPage ? extractCoursesFromDoc(document, location.origin) : [];
   if (pageCourses.length > 0) {
     const withCached = attachCachedLessons(pageCourses);
     const cacheMap = getLessonsCacheMap();
@@ -1435,7 +1437,9 @@ def build_course_sync_async_js(force: bool = False, include_lessons: bool = True
     return Object.assign({ status: "logged_out", logged_in: false, courses: [] }, cur, curLesson);
   }
 
-  const pageCourses = extractCoursesFromDoc(document, location.origin);
+  const curPathLow = (location.pathname || "/").replace(/\/+$/, "").toLowerCase() || "/";
+  const isCoursesIndexPage = (curPathLow === "/slides" || curPathLow === "/slides/all" || curPathLow === "/slides/my");
+  const pageCourses = isCoursesIndexPage ? extractCoursesFromDoc(document, location.origin) : [];
   if (pageCourses.length > 0) {
     const enrichedPage = includeLessons
       ? await enrichCoursesWithLessons(pageCourses, location.origin, force)
@@ -1606,8 +1610,8 @@ _HTML_COMPLETE_RE = re.compile(
     r"o_wslides_channel_completion_completed|\bcompleted?\b|hoàn\s*thành|đã\s*hoàn\s*tất",
     re.IGNORECASE,
 )
-_HTML_ARIA_PCT_RE = re.compile(r'aria-valuenow=["\'](\d{1,3})["\']', re.IGNORECASE)
-_HTML_WIDTH_PCT_RE = re.compile(r"width\s*:\s*(\d{1,3})\s*%", re.IGNORECASE)
+_HTML_ARIA_PCT_RE = re.compile(r'aria-valuenow=["\'](\d{1,3}(?:\.\d+)?)["\']', re.IGNORECASE)
+_HTML_WIDTH_PCT_RE = re.compile(r"width\s*:\s*(\d{1,3}(?:\.\d+)?)\s*%", re.IGNORECASE)
 _HTML_TEXT_PCT_RE = re.compile(r"\b(\d{1,3})\s*%")
 _HTML_HREF_SLIDES_RE = re.compile(
     r'<a\b[^>]*\bhref=["\']([^"\']*?/slides/[^"\']*)["\'][^>]*>(.*?)</a>',
@@ -1630,11 +1634,11 @@ def _extract_card_progress_html(card_html: str, card_text: str) -> tuple[Optiona
     pct: Optional[int] = None
     m_aria = _HTML_ARIA_PCT_RE.search(card_html)
     if m_aria:
-        pct = max(0, min(100, int(m_aria.group(1))))
+        pct = max(0, min(100, int(round(float(m_aria.group(1))))))
     if pct is None:
         m_w = _HTML_WIDTH_PCT_RE.search(card_html)
         if m_w:
-            pct = max(0, min(100, int(m_w.group(1))))
+            pct = max(0, min(100, int(round(float(m_w.group(1))))))
     if pct is None:
         m_t = _HTML_TEXT_PCT_RE.search(card_text)
         if m_t:
@@ -1654,7 +1658,7 @@ def _extract_card_progress_html(card_html: str, card_text: str) -> tuple[Optiona
 def _split_course_card_chunks(html_text: str) -> list[str]:
     """Split EcoTek /slides/all HTML into rough card chunks without external HTML deps."""
     marker_re = re.compile(
-        r'<div\b[^>]*class=["\'][^"\']*\b(?:o_wslides_course_card|o_wslides_channel_card|card)\b[^"\']*["\']',
+        r'<div\b[^>]*class=["\'](?:[^"\']*\s)?(?:o_wslides_course_card|o_wslides_channel_card|card)(?:\s[^"\']*)?["\']',
         re.IGNORECASE,
     )
     positions = [m.start() for m in marker_re.finditer(html_text)]

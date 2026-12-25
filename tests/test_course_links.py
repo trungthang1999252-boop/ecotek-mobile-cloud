@@ -68,16 +68,26 @@ class TestCourseLinks(unittest.TestCase):
         <html><body>
           <a href="/slides/all/tag/co-ban-1?my=1">Cơ bản</a>
           <div class="card o_wslides_course_card">
-            <a href="/slides/phap-luat-gtdb-1"><h5 class="card-title">[TT14] Pháp luật GTĐB</h5></a>
-            <div class="progress-bar" aria-valuenow="100" style="width:100%"></div>
-            <span class="badge">Complete</span>
+            <div class="card-body">
+              <a href="/slides/phap-luat-gtdb-1"><h5 class="card-title">[TT14] Pháp luật GTĐB</h5></a>
+            </div>
+            <div class="card-footer">
+              <div class="progress-bar" aria-valuenow="100" style="width:100%"></div>
+              <span class="badge">Complete</span>
+            </div>
           </div>
           <div class="card o_wslides_course_card">
-            <a href="/slides/dao-duc-nguoi-lai-xe-2"><h5 class="card-title">Đạo đức người lái xe</h5></a>
-            <div class="progress-bar" style="width: 45%">45%</div>
+            <div class="card-body">
+              <a href="/slides/dao-duc-nguoi-lai-xe-2"><h5 class="card-title">Đạo đức người lái xe</h5></a>
+            </div>
+            <div class="card-footer">
+              <div class="progress-bar" aria-valuenow="18.4" style="width: 18.4%">18 %</div>
+            </div>
           </div>
           <div class="card">
-            <a href="/slides/all/tag/nang-cao-2?my=1"><h5 class="card-title">Nâng cao</h5></a>
+            <div class="card-body">
+              <a href="/slides/all/tag/nang-cao-2?my=1"><h5 class="card-title">Nâng cao</h5></a>
+            </div>
           </div>
         </body></html>
         """
@@ -88,8 +98,10 @@ class TestCourseLinks(unittest.TestCase):
         self.assertEqual(courses[0]["progress_pct"], 100)
         self.assertTrue(courses[0]["completed"])
         self.assertEqual(courses[1]["title"], "Đạo đức người lái xe")
-        self.assertEqual(courses[1]["progress_pct"], 45)
+        self.assertEqual(courses[1]["progress_pct"], 18)
         self.assertFalse(courses[1]["completed"])
+        self.assertIn("isCoursesIndexPage", build_course_sync_async_js())
+        self.assertIn("isCoursesIndexPage", build_course_kickoff_js())
 
         login_html = '<form class="oe_login_form" action="/web/login"><input name="password"></form>'
         ok_login, cs_login = parse_ecotek_courses_html(login_html)
