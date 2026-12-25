@@ -4035,6 +4035,138 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    async def test_gitlab_git_remote_sync_and_autonomous_startup_resume(self) -> None:
+        import subprocess
+
+        tmp_bare = Path(tempfile.mkdtemp(prefix="ecotek_bare_git_"))
+        tmp_src = Path(tempfile.mkdtemp(prefix="ecotek_gl_src_"))
+        tmp_dst = Path(tempfile.mkdtemp(prefix="ecotek_gl_dst_"))
+        try:
+            subprocess.run(["git", "init", "--bare", "-q", str(tmp_bare)], check=True)
+            env_patch = {
+                "ECOTEK_SYNC_GITLAB_TOKEN": "glpat_test_secret_123",
+                "ECOTEK_SYNC_GITLAB_REPO": str(tmp_bare),
+                "ECOTEK_SYNC_GITLAB_BRANCH": "ecotek-state",
+                "ECOTEK_SYNC_SECRET": "sec_sync_456",
+            }
+            ls1_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-701"
+            c1_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-701"
+
+            with mock.patch.dict("os.environ", env_patch, clear=False):
+                # 1. Source server has 3 students: HV1 finished Lesson 1, HV2 interrupted mid-Lesson 1, HV3 queued
+                mgr1 = CloudSessionManager(tmp_src, sync_secret="sec_sync_456")
+                self.assertTrue(mgr1.remote_sync.enabled)
+                self.assertEqual(mgr1.remote_sync.backend, "gitlab_git")
+                await mgr1.apply_cccd_batch(
+                    [
+                        ("HV 1", "052205000701"),
+                        ("HV 2", "052205000702"),
+                        ("HV 3", "052205000703"),
+                    ],
+                    remove_empty_placeholders=True,
+                    auto_login=False,
+                )
+                panes1 = [mgr1._panes[acc.id] for acc in mgr1.store.accounts]
+                for idx, p in enumerate(panes1):
+                    p.state_file.parent.mkdir(parents=True, exist_ok=True)
+                    p.state_file.write_text(
+                        json.dumps({"cookies": [{"name": "session_id", "value": f"GL{idx}"}]}),
+                        encoding="utf-8",
+                    )
+                panes1[0].completed_lesson_paths.add("/slides/slide/bai-701")
+                panes1[1].initialized = True
+                panes1[1].current_url = ls1_url
+                panes1[1].last_url = ls1_url
+                panes1[1].lesson_timer.update_from_probe(
+                    {
+                        "found": True,
+                        "source": "ect_countdown",
+                        "remaining_sec": 350,
+                        "total_sec": 600,
+                        "paused": False,
+                        "finished": False,
+                        "slide_key": "/slides/slide/bai-701",
+                    },
+                    now_mono=time.monotonic(),
+                )
+                mgr1._rotation_active = True
+                mgr1._rotation_action = "select_course"
+                mgr1._rotation_target_url = c1_url
+                mgr1._rotation_target_title = "Môn 701"
+                mgr1._rotation_participants = [p.account_id for p in panes1]
+                mgr1._rotation_completed_ids = {panes1[0].account_id}
+                mgr1._rotation_queue = [panes1[2].account_id]
+                mgr1._save_rotation_state()
+
+                push_res = await mgr1.remote_sync.push_if_changed(force=True)
+                self.assertTrue(push_res.get("pushed"), push_res)
+
+                # Verify branch exists in bare repo with encrypted file only
+                ls_tree = subprocess.run(
+                    ["git", "--git-dir", str(tmp_bare), "ls-tree", "--name-only", "refs/heads/ecotek-state"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(ls_tree.stdout.strip(), "ecotek_cloud_state.enc.json")
+
+                # 2. Brand-new wiped container restarts WITHOUT any phone app opening it
+                opened_urls: dict[str, str] = {}
+
+                async def _patched_ensure(self_pane, initial_url: str | None = None, auto_sleep_idle: bool = True) -> tuple[bool, str]:
+                    opened_urls[self_pane.account_cccd] = str(initial_url or "")
+                    self_pane.initialized = True
+                    self_pane.status = "ready"
+                    self_pane.current_url = initial_url or ls1_url
+                    self_pane.last_url = self_pane.current_url
+                    return (True, "")
+
+                async def _patched_select(self_pane, url: str, title: str = "", enter_first_lesson: bool = True) -> bool:
+                    opened_urls[self_pane.account_cccd] = str(url)
+                    self_pane.initialized = True
+                    self_pane.status = "ready"
+                    self_pane.current_url = ls1_url
+                    self_pane.last_url = ls1_url
+                    return True
+
+                async def _patched_sleep(self_pane, mode: str = "auto", close_browser_if_idle: bool = True) -> tuple[bool, str]:
+                    if mode == "background":
+                        self_pane.background_sleep = True
+                        self_pane.status = "sleeping"
+                        return (True, "background")
+                    self_pane.initialized = False
+                    self_pane.background_sleep = False
+                    self_pane.status = "sleeping"
+                    return (True, "deep")
+
+                with (
+                    mock.patch.object(CloudBrowserPane, "ensure_initialized", _patched_ensure),
+                    mock.patch.object(CloudBrowserPane, "select_course", _patched_select),
+                    mock.patch.object(CloudBrowserPane, "sleep_tab", _patched_sleep),
+                ):
+                    mgr2 = CloudSessionManager(tmp_dst, sync_secret="sec_sync_456")
+                    mgr2.low_mem = False
+                    mgr2.max_open_tabs = 3
+                    mgr2._startup_resume_delay_sec = 0.05
+                    await mgr2.start()
+                    try:
+                        self.assertEqual(mgr2.remote_sync.status, "restored")
+                        self.assertEqual(len(mgr2.store.accounts), 3)
+                        self.assertIsNotNone(mgr2._startup_resume_task)
+                        await asyncio.wait_for(mgr2._startup_resume_task, timeout=5.0)
+
+                        # HV1 skipped, HV2 resumed at exact ls1_url, HV3 opened automatically!
+                        self.assertNotIn("052205000701", opened_urls)
+                        self.assertEqual(opened_urls.get("052205000702"), ls1_url)
+                        self.assertIn("052205000703", opened_urls)
+                        self.assertEqual(mgr2.open_tab_count(), 2)
+                    finally:
+                        await mgr2.stop()
+        finally:
+            shutil.rmtree(tmp_bare, ignore_errors=True)
+            shutil.rmtree(tmp_src, ignore_errors=True)
+            shutil.rmtree(tmp_dst, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import secrets
+import subprocess
 import tempfile
 import time
 import urllib.error
@@ -264,7 +265,7 @@ def apply_remote_bundle(data_dir: Path, bundle: dict[str, Any]) -> bool:
 
 
 class RemoteStateSync:
-    """Optional encrypted GitHub Private Gist persistence for ephemeral Cloud hosts."""
+    """Optional encrypted remote persistence (GitLab Git state branch, GitLab Snippet, or GitHub Gist)."""
 
     def __init__(
         self,
@@ -274,15 +275,32 @@ class RemoteStateSync:
         filename: str = "ecotek_cloud_state.enc.json",
         secret: str = "",
         min_push_interval_sec: float = 20.0,
+        gitlab_token: str = "",
+        gitlab_repo: str = "",
+        gitlab_branch: str = "ecotek-state",
+        gitlab_snippet_id: str = "",
     ) -> None:
         self.data_dir = Path(data_dir)
         self.github_token = str(github_token or "").strip()
         self.gist_id = str(gist_id or "").strip()
+        self.gitlab_token = str(gitlab_token or "").strip()
+        self.gitlab_repo = str(gitlab_repo or "").strip()
+        self.gitlab_branch = str(gitlab_branch or "ecotek-state").strip() or "ecotek-state"
+        self.gitlab_snippet_id = str(gitlab_snippet_id or "").strip()
         self.filename = str(filename or "ecotek_cloud_state.enc.json").strip() or "ecotek_cloud_state.enc.json"
         self.secret = str(secret or "").strip()
         self.min_push_interval_sec = float(min_push_interval_sec)
 
-        self.enabled: bool = bool(self.github_token and self.gist_id and self.secret)
+        if self.gitlab_token and self.gitlab_repo:
+            self.backend = "gitlab_git"
+        elif self.gitlab_token and self.gitlab_snippet_id:
+            self.backend = "gitlab_snippet"
+        elif self.github_token and self.gist_id:
+            self.backend = "github_gist"
+        else:
+            self.backend = ""
+
+        self.enabled: bool = bool(self.backend and self.secret)
         self.status: str = "idle" if self.enabled else "disabled"
         self.last_sync_at: int = 0
         self.last_error: str = ""
@@ -295,6 +313,13 @@ class RemoteStateSync:
     def from_env(cls, data_dir: Path | str, secret: str = "") -> RemoteStateSync:
         gh_tok = os.environ.get("ECOTEK_SYNC_GITHUB_TOKEN", "").strip()
         gist_id = os.environ.get("ECOTEK_SYNC_GIST_ID", "").strip()
+        gl_tok = os.environ.get("ECOTEK_SYNC_GITLAB_TOKEN", "").strip()
+        gl_repo = os.environ.get("ECOTEK_SYNC_GITLAB_REPO", "").strip()
+        gl_branch = (
+            os.environ.get("ECOTEK_SYNC_GITLAB_BRANCH", "").strip()
+            or "ecotek-state"
+        )
+        gl_snippet = os.environ.get("ECOTEK_SYNC_GITLAB_SNIPPET_ID", "").strip()
         filename = (
             os.environ.get("ECOTEK_SYNC_FILENAME", "").strip()
             or "ecotek_cloud_state.enc.json"
@@ -306,7 +331,11 @@ class RemoteStateSync:
         )
         if bool(gh_tok) != bool(gist_id):
             logger.warning(
-                "RemoteStateSync disabled: both ECOTEK_SYNC_GITHUB_TOKEN and ECOTEK_SYNC_GIST_ID must be set."
+                "RemoteStateSync GitHub Gist disabled: both ECOTEK_SYNC_GITHUB_TOKEN and ECOTEK_SYNC_GIST_ID must be set."
+            )
+        if gl_tok and not (gl_repo or gl_snippet):
+            logger.warning(
+                "RemoteStateSync GitLab disabled: set ECOTEK_SYNC_GITLAB_REPO or ECOTEK_SYNC_GITLAB_SNIPPET_ID."
             )
         return cls(
             data_dir=data_dir,
@@ -314,7 +343,18 @@ class RemoteStateSync:
             gist_id=gist_id,
             filename=filename,
             secret=eff_secret,
+            gitlab_token=gl_tok,
+            gitlab_repo=gl_repo,
+            gitlab_branch=gl_branch,
+            gitlab_snippet_id=gl_snippet,
         )
+
+    def _sanitize_secret(self, text: str) -> str:
+        out = str(text or "")
+        for tok in (self.gitlab_token, self.github_token, self.secret):
+            if tok and len(tok) >= 4:
+                out = out.replace(tok, "***")
+        return out
 
     def mark_dirty(self) -> None:
         self._dirty = True
@@ -356,6 +396,163 @@ class RemoteStateSync:
         with urllib.request.urlopen(req, timeout=15) as resp:
             resp.read()
 
+    def _gitlab_headers(self) -> dict[str, str]:
+        return {
+            "PRIVATE-TOKEN": self.gitlab_token,
+            "User-Agent": "EcoTek-Cloud-Sync",
+        }
+
+    def _http_fetch_gitlab_snippet(self) -> Optional[str]:
+        url = (
+            f"https://gitlab.com/api/v4/snippets/{self.gitlab_snippet_id}"
+            f"/files/main/{self.filename}/raw"
+        )
+        req = urllib.request.Request(url, headers=self._gitlab_headers(), method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise
+
+    def _http_push_gitlab_snippet(self, content: str) -> None:
+        url = f"https://gitlab.com/api/v4/snippets/{self.gitlab_snippet_id}"
+        headers = self._gitlab_headers()
+        headers["Content-Type"] = "application/json"
+        for action in ("update", "create"):
+            payload = json.dumps(
+                {
+                    "files": [
+                        {
+                            "action": action,
+                            "file_path": self.filename,
+                            "content": content,
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            req = urllib.request.Request(url, data=payload, headers=headers, method="PUT")
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    resp.read()
+                return
+            except urllib.error.HTTPError as exc:
+                if action == "update" and exc.code == 400:
+                    continue
+                raise
+
+    def _gitlab_git_remote_url(self) -> str:
+        repo = self.gitlab_repo
+        if repo.startswith(("https://", "http://")):
+            scheme, rest = repo.split("://", 1)
+            if "@" not in rest.split("/", 1)[0]:
+                return f"{scheme}://oauth2:{self.gitlab_token}@{rest}"
+        return repo
+
+    def _git_fetch_blob(self) -> Optional[str]:
+        remote_url = self._gitlab_git_remote_url()
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        with tempfile.TemporaryDirectory(prefix="ecotek_git_pull_") as td:
+            subprocess.run(
+                ["git", "init", "-q"],
+                cwd=td,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            res = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "credential.helper=",
+                    "fetch",
+                    "--depth=1",
+                    remote_url,
+                    f"refs/heads/{self.gitlab_branch}:refs/remotes/origin/{self.gitlab_branch}",
+                ],
+                cwd=td,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=25,
+            )
+            if res.returncode != 0:
+                err_low = (res.stderr or res.stdout or "").lower()
+                if (
+                    "couldn't find remote ref" in err_low
+                    or "does not exist" in err_low
+                    or "remote ref" in err_low
+                ):
+                    return None
+                raise RuntimeError(self._sanitize_secret((res.stderr or res.stdout).strip()))
+            show = subprocess.run(
+                ["git", "show", f"refs/remotes/origin/{self.gitlab_branch}:{self.filename}"],
+                cwd=td,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if show.returncode != 0:
+                return None
+            return show.stdout
+
+    def _git_push_blob(self, content: str) -> None:
+        remote_url = self._gitlab_git_remote_url()
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        with tempfile.TemporaryDirectory(prefix="ecotek_git_push_") as td:
+            (Path(td) / self.filename).write_text(content, encoding="utf-8")
+            cmds = [
+                ["git", "init", "-q"],
+                ["git", "config", "user.name", "EcoTek-Cloud-Sync"],
+                ["git", "config", "user.email", "sync@ecotek.local"],
+                ["git", "checkout", "--orphan", self.gitlab_branch],
+                ["git", "add", self.filename],
+                ["git", "commit", "-q", "-m", "Update encrypted cloud state"],
+                [
+                    "git",
+                    "-c",
+                    "credential.helper=",
+                    "push",
+                    "--force",
+                    remote_url,
+                    f"HEAD:refs/heads/{self.gitlab_branch}",
+                ],
+            ]
+            for cmd in cmds:
+                res = subprocess.run(
+                    cmd,
+                    cwd=td,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=25,
+                )
+                if res.returncode != 0:
+                    raise RuntimeError(
+                        self._sanitize_secret((res.stderr or res.stdout or "git_error").strip())
+                    )
+
+    def _fetch_remote_blob(self) -> Optional[str]:
+        if self.backend == "gitlab_git":
+            return self._git_fetch_blob()
+        if self.backend == "gitlab_snippet":
+            return self._http_fetch_gitlab_snippet()
+        return self._http_fetch_gist()
+
+    def _push_remote_blob(self, content: str) -> None:
+        if self.backend == "gitlab_git":
+            self._git_push_blob(content)
+            return
+        if self.backend == "gitlab_snippet":
+            self._http_push_gitlab_snippet(content)
+            return
+        self._http_patch_gist(content)
+
     async def pull_if_needed(self, force: bool = False) -> dict[str, Any]:
         if not self.enabled:
             return {"ok": False, "restored": False, "skipped": True, "reason": "disabled"}
@@ -369,7 +566,7 @@ class RemoteStateSync:
                     "reason": "local_has_data",
                 }
             try:
-                blob_text = await asyncio.to_thread(self._http_fetch_gist)
+                blob_text = await asyncio.to_thread(self._fetch_remote_blob)
                 if not blob_text or not str(blob_text).strip():
                     return {
                         "ok": True,
@@ -393,12 +590,12 @@ class RemoteStateSync:
                 self.status = "restored"
                 self.last_sync_at = int(time.time())
                 self.last_error = ""
-                logger.info("Restored encrypted Cloud state from GitHub Gist %s", self.gist_id)
+                logger.info("Restored encrypted Cloud state from %s", self.backend or "remote")
                 return {"ok": True, "restored": True, "skipped": False}
             except Exception as exc:
                 self.status = "error"
-                self.last_error = str(exc)[:140]
-                logger.warning("RemoteStateSync pull failed: %s", exc)
+                self.last_error = self._sanitize_secret(str(exc))[:140]
+                logger.warning("RemoteStateSync pull failed: %s", self.last_error)
                 return {"ok": False, "restored": False, "error": self.last_error}
 
     async def push_if_changed(self, force: bool = False) -> dict[str, Any]:
@@ -432,7 +629,7 @@ class RemoteStateSync:
                         "reason": "unchanged",
                     }
                 blob_text = encrypt_state_blob(bundle, self.secret)
-                await asyncio.to_thread(self._http_patch_gist, blob_text)
+                await asyncio.to_thread(self._push_remote_blob, blob_text)
                 self._last_digest = digest
                 self._last_push_mono = time.monotonic()
                 self._dirty = False
@@ -442,6 +639,6 @@ class RemoteStateSync:
                 return {"ok": True, "pushed": True, "skipped": False}
             except Exception as exc:
                 self.status = "error"
-                self.last_error = str(exc)[:140]
-                logger.warning("RemoteStateSync push failed: %s", exc)
+                self.last_error = self._sanitize_secret(str(exc))[:140]
+                logger.warning("RemoteStateSync push failed: %s", self.last_error)
                 return {"ok": False, "pushed": False, "error": self.last_error}

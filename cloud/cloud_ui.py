@@ -1618,7 +1618,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           const stMap = { restored: "Đã khôi phục", synced: "Đã đồng bộ", idle: "Sẵn sàng", error: "Lỗi đồng bộ" };
           const stLabel = stMap[si.remote_sync_status] || String(si.remote_sync_status || "Bật");
           const syncErr = si.remote_sync_error ? ` (${escapeHtml(si.remote_sync_error)})` : "";
-          syncLine = `<div style="color:#7DD3FC;margin-top:4px;">☁ Đồng bộ Cloud: <b>${escapeHtml(stLabel)}</b>${syncErr}</div>`;
+          syncLine = `<div style="color:#7DD3FC;margin-top:4px;">☁ Đồng bộ Cloud 24/7: <b>${escapeHtml(stLabel)}</b> (tự khôi phục &amp; học tiếp khi server restart)${syncErr}</div>`;
         } else {
           syncLine = `<div style="color:#94A3B8;margin-top:4px;">💾 Đồng bộ Cloud: <b>Tắt</b> — đang dùng sao lưu tự động trên ĐT</div>`;
         }

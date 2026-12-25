@@ -1530,6 +1530,8 @@ class CloudSessionManager:
         self._rotation_lock = asyncio.Lock()
         self._bg_task: Optional[asyncio.Task] = None
         self._batch_login_task: Optional[asyncio.Task] = None
+        self._startup_resume_task: Optional[asyncio.Task] = None
+        self._startup_resume_delay_sec: float = 4.0
         self._stop_event = asyncio.Event()
 
         self.auto_rotate_enabled: bool = True
@@ -1593,33 +1595,56 @@ class CloudSessionManager:
                 await pane.save_storage_state()
         return await self.remote_sync.push_if_changed(force=True)
 
+    async def _run_startup_auto_resume(self) -> None:
+        try:
+            delay = max(0.0, float(self._startup_resume_delay_sec))
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if self._stop_event.is_set() or self._user_paused_rotation:
+                return
+            if self._rotation_active or self._rotation_queue:
+                await self.run_auto_rotation_step()
+            else:
+                await self.auto_resume_if_needed()
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.debug("Startup auto-resume warning: %s", exc)
+
     async def start(self) -> None:
         self._stop_event.clear()
+        restored = False
         if self.remote_sync.enabled:
             try:
                 res = await asyncio.wait_for(
-                    self.remote_sync.pull_if_needed(), timeout=12.0
+                    self.remote_sync.pull_if_needed(), timeout=15.0
                 )
                 if res.get("restored"):
+                    restored = True
                     self.store.load()
                     self._sync_panes_from_store()
                     self._load_rotation_state()
             except asyncio.TimeoutError:
-                logger.warning("RemoteStateSync startup pull timed out after 12s; continuing startup.")
+                logger.warning("RemoteStateSync startup pull timed out after 15s; continuing startup.")
         if self._bg_task is None or self._bg_task.done():
             self._bg_task = asyncio.create_task(self._bg_loop(), name="EcoTekCloudBgLoop")
+        if restored and (self._startup_resume_task is None or self._startup_resume_task.done()):
+            self._startup_resume_task = asyncio.create_task(
+                self._run_startup_auto_resume(), name="EcoTekStartupResume"
+            )
 
     async def stop(self) -> None:
         self._stop_event.set()
         self._batch_login_queue.clear()
         self._save_rotation_state()
-        for task in (self._bg_task, self._batch_login_task):
+        for task in (self._startup_resume_task, self._bg_task, self._batch_login_task):
             if task is not None and not task.done():
                 task.cancel()
                 try:
                     await task
                 except asyncio.CancelledError:
                     pass
+        self._startup_resume_task = None
         self._bg_task = None
         self._batch_login_task = None
 
@@ -2052,6 +2077,11 @@ class CloudSessionManager:
                             )
             if self._batch_login_queue and not self._stop_event.is_set():
                 await asyncio.sleep(delay)
+        if not self._stop_event.is_set() and self.remote_sync.enabled:
+            try:
+                await self.remote_sync.push_if_changed(force=False)
+            except Exception as exc:
+                logger.debug("Post-batch-login remote sync warning: %s", exc)
         if not self._stop_event.is_set() and self._pending_resume_after_login:
             self._pending_resume_after_login = False
             self._pending_autopilot_after_login = False
@@ -3261,6 +3291,7 @@ class CloudSessionManager:
                 "ram_limit_mb": ram_limit,
                 "uptime_sec": int(time.monotonic() - self._started_mono),
                 "remote_sync_enabled": bool(self.remote_sync.enabled),
+                "remote_sync_backend": str(getattr(self.remote_sync, "backend", "")),
                 "remote_sync_status": str(self.remote_sync.status),
                 "remote_sync_last_at": int(self.remote_sync.last_sync_at),
                 "remote_sync_error": str(self.remote_sync.last_error),
