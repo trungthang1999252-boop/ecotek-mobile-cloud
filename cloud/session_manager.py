@@ -11,6 +11,7 @@ import os
 import re
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
@@ -1548,6 +1549,18 @@ class CloudSessionManager:
         self._batch_login_task: Optional[asyncio.Task] = None
         self._startup_resume_task: Optional[asyncio.Task] = None
         self._startup_resume_delay_sec: float = 4.0
+        self._self_ping_task: Optional[asyncio.Task] = None
+        raw_sp = os.environ.get("ECOTEK_SELF_PING", "").strip().lower()
+        self.self_ping_enabled: bool = raw_sp not in ("0", "false", "no", "off")
+        raw_sp_url = os.environ.get("ECOTEK_SELF_PING_URL", "").strip()
+        render_ext = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+        self.self_ping_url: str = raw_sp_url or (f"{render_ext}/healthz" if render_ext else "")
+        try:
+            raw_sp_int = float(os.environ.get("ECOTEK_SELF_PING_INTERVAL_SEC", "240").strip() or "240")
+        except ValueError:
+            raw_sp_int = 240.0
+        self.self_ping_interval_sec: float = max(60.0, raw_sp_int)
+        self._last_self_ping_mono: float = 0.0
         self._stop_event = asyncio.Event()
 
         self.auto_rotate_enabled: bool = True
@@ -1621,14 +1634,74 @@ class CloudSessionManager:
                 await asyncio.sleep(delay)
             if self._stop_event.is_set() or self._user_paused_rotation:
                 return
+            logger.info(
+                "Startup auto-resume starting (accounts=%d, active=%s, queue=%d)",
+                len(self.store.accounts),
+                self._rotation_active,
+                len(self._rotation_queue),
+            )
             if self._rotation_active or self._rotation_queue:
                 await self.run_auto_rotation_step()
             else:
                 await self.auto_resume_if_needed()
+            logger.info(
+                "Startup auto-resume done (open_tabs=%d/%d, queue=%d)",
+                self.open_tab_count(),
+                self.max_open_tabs,
+                len(self._rotation_queue),
+            )
         except asyncio.CancelledError:
             pass
         except Exception as exc:
             logger.debug("Startup auto-resume warning: %s", exc)
+
+    def _http_self_ping_sync(self, url: str) -> int:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "EcoTek-KeepAlive/1.0"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            resp.read(256)
+            return int(getattr(resp, "status", 200))
+
+    async def _run_self_ping_once(self, url: str) -> None:
+        try:
+            status = await asyncio.to_thread(self._http_self_ping_sync, url)
+            logger.info("Self keep-alive ping %s -> HTTP %d", url, status)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.debug("Self keep-alive ping warning: %s", exc)
+
+    def maybe_schedule_self_ping(self, now_mono: Optional[float] = None) -> bool:
+        if (
+            not self.self_ping_enabled
+            or not self.self_ping_url.startswith(("http://", "https://"))
+            or self._stop_event.is_set()
+        ):
+            return False
+        if not (
+            self._rotation_active
+            or self.open_tab_count() > 0
+            or bool(self._batch_login_queue)
+        ):
+            return False
+        if self._self_ping_task is not None and not self._self_ping_task.done():
+            return False
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        ref_mono = (
+            self._last_self_ping_mono
+            if self._last_self_ping_mono > 0.0
+            else self._started_mono
+        )
+        if (now - ref_mono) < self.self_ping_interval_sec:
+            return False
+        self._last_self_ping_mono = now
+        self._self_ping_task = asyncio.create_task(
+            self._run_self_ping_once(self.self_ping_url), name="EcoTekSelfPing"
+        )
+        return True
 
     async def start(self) -> None:
         self._stop_event.clear()
@@ -1647,6 +1720,12 @@ class CloudSessionManager:
                 logger.warning("RemoteStateSync startup pull timed out after 15s; continuing startup.")
         if self._bg_task is None or self._bg_task.done():
             self._bg_task = asyncio.create_task(self._bg_loop(), name="EcoTekCloudBgLoop")
+        if self.self_ping_enabled and self.self_ping_url:
+            logger.info(
+                "Self keep-alive configured: %s (every %ds)",
+                self.self_ping_url,
+                int(self.self_ping_interval_sec),
+            )
         if restored and (self._startup_resume_task is None or self._startup_resume_task.done()):
             self._startup_resume_task = asyncio.create_task(
                 self._run_startup_auto_resume(), name="EcoTekStartupResume"
@@ -1656,7 +1735,12 @@ class CloudSessionManager:
         self._stop_event.set()
         self._batch_login_queue.clear()
         self._save_rotation_state()
-        for task in (self._startup_resume_task, self._bg_task, self._batch_login_task):
+        for task in (
+            self._startup_resume_task,
+            self._bg_task,
+            self._batch_login_task,
+            self._self_ping_task,
+        ):
             if task is not None and not task.done():
                 task.cancel()
                 try:
@@ -1666,6 +1750,7 @@ class CloudSessionManager:
         self._startup_resume_task = None
         self._bg_task = None
         self._batch_login_task = None
+        self._self_ping_task = None
 
         for pane in list(self._panes.values()):
             try:
@@ -2016,6 +2101,8 @@ class CloudSessionManager:
 
                 if self.low_mem:
                     await self.reclaim_ram_if_critical()
+
+                self.maybe_schedule_self_ping()
 
                 # Save storage state every ~30s so sessions survive restarts.
                 if tick % 12 == 0:
@@ -3118,6 +3205,14 @@ class CloudSessionManager:
                     mode="background", close_browser_if_idle=False
                 )
             rotated_in += 1
+            logger.info(
+                "Rotation IN: %s (action=%s, open=%d/%d, queue=%d)",
+                pane.account_name,
+                self._rotation_action or "resume",
+                self.open_tab_count(),
+                self.max_open_tabs,
+                len(self._rotation_queue),
+            )
         return rotated_in
 
     async def _heal_stuck_open_tabs_unlocked(self, now: float) -> int:
@@ -3130,6 +3225,10 @@ class CloudSessionManager:
 
             # 1. Dead/crashed Playwright page: free slot and requeue at front.
             if pane._ever_had_page and (pane.page is None or pane.page.is_closed()):
+                logger.warning(
+                    "Watchdog: closed/crashed page for %s — requeuing at front",
+                    pane.account_name,
+                )
                 cur_u = pane.last_url or pane.current_url
                 if (
                     is_lesson_slide_url(cur_u)
@@ -3151,6 +3250,10 @@ class CloudSessionManager:
             # 2. Mid-session expired cookie redirected to /web/login.
             cur_low = (pane.current_url or "").strip().lower()
             if "/web/login" in cur_low:
+                logger.warning(
+                    "Watchdog: expired session on /web/login for %s — auto-relogging in",
+                    pane.account_name,
+                )
                 last_u = pane.last_url
                 if (
                     is_lesson_slide_url(last_u)
@@ -3219,6 +3322,11 @@ class CloudSessionManager:
                         elapsed_nt >= self.watchdog_no_timer_reload_sec
                         and not pane._no_timer_reloaded
                     ):
+                        logger.warning(
+                            "Watchdog: untimed slide for %s after %ds — reloading",
+                            pane.account_name,
+                            int(elapsed_nt),
+                        )
                         pane._no_timer_reloaded = True
                         pane._last_watchdog_reload_mono = now
                         try:
@@ -3245,6 +3353,11 @@ class CloudSessionManager:
                                 switched = True
                                 healed += 1
                         if not switched:
+                            logger.warning(
+                                "Watchdog: untimed slide for %s stuck %ds — rotating out",
+                                pane.account_name,
+                                int(elapsed_nt),
+                            )
                             fin_url = pane.last_url or pane.current_url
                             fin_lp = canonical_course_path(fin_url)
                             ok_s, mode_s = await pane.sleep_tab(
@@ -3333,6 +3446,12 @@ class CloudSessionManager:
                             aid for aid in self._rotation_queue if aid != pane.account_id
                         ]
                         rotated_out += 1
+                        logger.info(
+                            "Rotation OUT (finished): %s (completed=%d/%d)",
+                            pane.account_name,
+                            len(self._rotation_completed_ids),
+                            self._rotation_total,
+                        )
             if rotated_out > 0:
                 self._save_rotation_state()
 
@@ -3368,12 +3487,23 @@ class CloudSessionManager:
                         self._rotation_total = len(next_participants)
                         self._rotation_round_progressed = False
                         advanced_round = True
+                        logger.info(
+                            "Rotation NEXT LESSON: round=%d, participants=%d",
+                            self._rotation_round,
+                            len(next_participants),
+                        )
                         rotated_in += await self._fill_rotation_slots_unlocked(now)
 
                 if not self._rotation_queue and self.open_tab_count() == 0:
                     adv_c, opened_c = await self._try_advance_next_course_unlocked(now)
                     if adv_c and opened_c > 0:
                         advanced_course = True
+                        logger.info(
+                            "Rotation NEXT COURSE: #%d %s",
+                            self._rotation_course_index,
+                            self._rotation_current_course_title
+                            or self._rotation_current_course_url,
+                        )
                         rotated_in += opened_c
 
                 if not self._rotation_queue and self.open_tab_count() == 0:
@@ -3385,6 +3515,7 @@ class CloudSessionManager:
                             if p is not None:
                                 p.completed_course_paths.add(cur_cp)
                     self._rotation_active = False
+                    logger.info("Rotation FINISHED ALL courses")
                     self._rotation_finished_all = bool(
                         self.auto_rotate_next_lesson
                         or self.auto_rotate_next_course

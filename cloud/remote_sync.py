@@ -197,9 +197,26 @@ def collect_local_bundle(data_dir: Path) -> dict[str, Any]:
 
 
 def compute_bundle_digest(bundle: dict[str, Any]) -> str:
-    """Deterministic SHA-256 hex digest of a state bundle."""
+    """Deterministic SHA-256 hex digest of a state bundle (ignoring volatile timestamps/countdowns)."""
+    norm: dict[str, Any] = dict(bundle) if isinstance(bundle, dict) else {}
+    rot_raw = norm.get("rotation_state")
+    if isinstance(rot_raw, dict):
+        rot_norm = dict(rot_raw)
+        rot_norm.pop("saved_at", None)
+        students_raw = rot_norm.get("students")
+        if isinstance(students_raw, dict):
+            students_norm: dict[str, Any] = {}
+            for k, v in students_raw.items():
+                if isinstance(v, dict):
+                    v_norm = dict(v)
+                    v_norm.pop("remaining_sec", None)
+                    students_norm[k] = v_norm
+                else:
+                    students_norm[k] = v
+            rot_norm["students"] = students_norm
+        norm["rotation_state"] = rot_norm
     canonical = json.dumps(
-        bundle, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        norm, sort_keys=True, ensure_ascii=False, separators=(",", ":")
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 
@@ -636,6 +653,7 @@ class RemoteStateSync:
                 self.status = "synced"
                 self.last_sync_at = int(time.time())
                 self.last_error = ""
+                logger.info("Synced encrypted Cloud state to %s", self.backend or "remote")
                 return {"ok": True, "pushed": True, "skipped": False}
             except Exception as exc:
                 self.status = "error"

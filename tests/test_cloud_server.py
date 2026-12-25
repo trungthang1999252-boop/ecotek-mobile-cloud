@@ -4310,6 +4310,146 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    async def test_remote_sync_digest_ignores_volatile_countdown_and_saved_at(self) -> None:
+        from cloud.remote_sync import RemoteStateSync, compute_bundle_digest
+
+        b1 = {
+            "version": 1,
+            "config": {"accounts": [{"id": "a1", "name": "HV 1", "cccd": "052205000901"}]},
+            "sessions": {"acc_a1.json": {"cookies": [{"name": "sid", "value": "x"}]}},
+            "rotation_state": {
+                "version": 1,
+                "saved_at": 1700000100,
+                "auto_rotate": {"active": True, "queue_keys": ["c:052205000901"]},
+                "students": {
+                    "c:052205000901": {
+                        "last_url": "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-901",
+                        "in_progress": True,
+                        "remaining_sec": 540,
+                        "completed_lesson_paths": [],
+                    }
+                },
+            },
+        }
+        b2 = json.loads(json.dumps(b1))
+        b2["rotation_state"]["saved_at"] = 1700000999
+        b2["rotation_state"]["students"]["c:052205000901"]["remaining_sec"] = 480
+
+        self.assertEqual(compute_bundle_digest(b1), compute_bundle_digest(b2))
+        # Must NOT mutate caller's bundle dicts
+        self.assertEqual(b1["rotation_state"]["saved_at"], 1700000100)
+        self.assertEqual(b1["rotation_state"]["students"]["c:052205000901"]["remaining_sec"], 540)
+
+        # Meaningful progress change MUST change the digest
+        b3 = json.loads(json.dumps(b2))
+        b3["rotation_state"]["students"]["c:052205000901"]["completed_lesson_paths"].append(
+            "/slides/slide/bai-901"
+        )
+        self.assertNotEqual(compute_bundle_digest(b1), compute_bundle_digest(b3))
+
+        # End-to-end RemoteStateSync.push_if_changed skips volatile-only ticks and pushes real progress
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_digest_"))
+        try:
+            store = ConfigStore(tmp)
+            store.sync_batch_cccd_accounts([("HV 901", "052205000901")], remove_empty_placeholders=True)
+            (tmp / "rotation_state.json").write_text(
+                json.dumps(b1["rotation_state"], ensure_ascii=False), encoding="utf-8"
+            )
+            rs = RemoteStateSync(
+                tmp,
+                github_token="ghp_fake",
+                gist_id="gist_901",
+                secret="sec_901",
+                min_push_interval_sec=0.0,
+            )
+            pushes = {"n": 0}
+            rs._http_patch_gist = lambda _c: pushes.__setitem__("n", pushes["n"] + 1)  # type: ignore[method-assign]
+            rs.mark_dirty()
+            r1 = await rs.push_if_changed(force=False)
+            self.assertTrue(r1.get("pushed"))
+            self.assertEqual(pushes["n"], 1)
+
+            # Tick only saved_at + remaining_sec -> must skip as unchanged
+            (tmp / "rotation_state.json").write_text(
+                json.dumps(b2["rotation_state"], ensure_ascii=False), encoding="utf-8"
+            )
+            rs.mark_dirty()
+            r2 = await rs.push_if_changed(force=False)
+            self.assertTrue(r2.get("skipped"))
+            self.assertEqual(r2.get("reason"), "unchanged")
+            self.assertEqual(pushes["n"], 1)
+
+            # Add completed lesson -> must push
+            (tmp / "rotation_state.json").write_text(
+                json.dumps(b3["rotation_state"], ensure_ascii=False), encoding="utf-8"
+            )
+            rs.mark_dirty()
+            r3 = await rs.push_if_changed(force=False)
+            self.assertTrue(r3.get("pushed"))
+            self.assertEqual(pushes["n"], 2)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    async def test_self_keepalive_ping_gating_and_throttling(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_sp_"))
+        try:
+            with mock.patch.dict(
+                "os.environ",
+                {
+                    "RENDER_EXTERNAL_URL": "https://example.onrender.com",
+                    "ECOTEK_SELF_PING_INTERVAL_SEC": "120",
+                    "ECOTEK_SELF_PING": "1",
+                },
+                clear=False,
+            ):
+                mgr = CloudSessionManager(tmp)
+                called_urls: list[str] = []
+                mgr._http_self_ping_sync = lambda u: (called_urls.append(u), 200)[1]  # type: ignore[method-assign]
+
+                base = mgr._started_mono
+                # Too early after startup
+                mgr._rotation_active = True
+                self.assertFalse(mgr.maybe_schedule_self_ping(now_mono=base + 10.0))
+
+                # Idle (no active rotation, 0 open tabs, no batch login) -> skips
+                mgr._rotation_active = False
+                self.assertFalse(mgr.maybe_schedule_self_ping(now_mono=base + 150.0))
+                self.assertEqual(called_urls, [])
+
+                # Active rotation + interval elapsed -> schedules 1st ping
+                mgr._rotation_active = True
+                self.assertTrue(mgr.maybe_schedule_self_ping(now_mono=base + 150.0))
+                self.assertIsNotNone(mgr._self_ping_task)
+                await asyncio.wait_for(mgr._self_ping_task, timeout=5.0)
+                self.assertEqual(called_urls, ["https://example.onrender.com/healthz"])
+
+                # Within interval -> throttled
+                self.assertFalse(mgr.maybe_schedule_self_ping(now_mono=base + 200.0))
+
+                # After interval -> schedules 2nd ping
+                self.assertTrue(mgr.maybe_schedule_self_ping(now_mono=base + 280.0))
+                await asyncio.wait_for(mgr._self_ping_task, timeout=5.0)
+                self.assertEqual(len(called_urls), 2)
+
+                await mgr.stop()
+                self.assertIsNone(mgr._self_ping_task)
+
+            # ECOTEK_SELF_PING=0 disables self-ping completely
+            with mock.patch.dict(
+                "os.environ",
+                {
+                    "RENDER_EXTERNAL_URL": "https://example.onrender.com",
+                    "ECOTEK_SELF_PING": "0",
+                },
+                clear=False,
+            ):
+                mgr_off = CloudSessionManager(tmp)
+                mgr_off._rotation_active = True
+                self.assertFalse(mgr_off.self_ping_enabled)
+                self.assertFalse(mgr_off.maybe_schedule_self_ping(now_mono=mgr_off._started_mono + 500.0))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
