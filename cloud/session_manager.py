@@ -351,6 +351,12 @@ class CloudBrowserPane:
         self.completed_lesson_paths: set[str] = set()
         self.completed_course_paths: set[str] = set()
         self.resume_lesson_url: str = ""
+        self._ever_had_page: bool = False
+        self._no_timer_since_mono: Optional[float] = None
+        self._no_timer_reloaded: bool = False
+        self._last_observed_rem: Optional[int] = None
+        self._last_rem_change_mono: float = 0.0
+        self._last_watchdog_reload_mono: float = 0.0
         self.lock = asyncio.Lock()
 
         self._raw_cache_by_q: dict[int, tuple[float, bytes]] = {}
@@ -621,6 +627,10 @@ class CloudBrowserPane:
 
                 await self._apply_page_enhancements()
                 await self._refresh_meta_and_timer_unlocked()
+                self._ever_had_page = True
+                self._no_timer_since_mono = None
+                self._no_timer_reloaded = False
+                self._last_observed_rem = None
                 return (True, "")
             except Exception as exc:
                 logger.error("Failed initializing context %s: %s", self.profile_name, exc)
@@ -705,6 +715,9 @@ class CloudBrowserPane:
                     return (True, "background")
 
                 self.background_sleep = False
+                self._no_timer_since_mono = None
+                self._no_timer_reloaded = False
+                self._last_observed_rem = None
                 await self._close_context_unlocked()
                 self.lesson_timer.clear()
                 self.lesson_nav.clear()
@@ -1280,6 +1293,9 @@ class CloudBrowserPane:
                     self.last_url = self.current_url
                 self.page_title = await page.title()
                 self.status = "sleeping" if self.background_sleep else "ready"
+                self._no_timer_since_mono = None
+                self._no_timer_reloaded = False
+                self._last_observed_rem = None
                 self.invalidate_frame_cache()
             except Exception as exc:
                 logger.debug("navigate(%s) failed for %s: %s", act, self.profile_name, exc)
@@ -1569,6 +1585,9 @@ class CloudSessionManager:
         self._ram_relief_until_mono: float = 0.0
         self._batch_login_retried: set[str] = set()
         self._rotation_retry_counts: dict[str, int] = {}
+        self.watchdog_frozen_timer_sec: float = 90.0
+        self.watchdog_no_timer_reload_sec: float = 50.0
+        self.watchdog_no_timer_rotate_sec: float = 100.0
         self._panes: dict[str, CloudBrowserPane] = {}
         self._batch_login_queue: list[tuple[str, str]] = []
         self._sync_panes_from_store()
@@ -2052,6 +2071,20 @@ class CloudSessionManager:
                         )
                         if status == "logged_in":
                             self._batch_login_retried.discard(acc_id)
+                            if self._rotation_active:
+                                if acc_id not in self._rotation_participants:
+                                    self._rotation_participants.append(acc_id)
+                                if (
+                                    acc_id not in self._rotation_completed_ids
+                                    and acc_id not in self._rotation_queue
+                                    and not pane.is_active_learning_session()
+                                ):
+                                    self._rotation_queue.append(acc_id)
+                                self._rotation_total = max(
+                                    int(self._rotation_total or 0),
+                                    len(self._rotation_participants),
+                                )
+                                self._save_rotation_state()
                         elif should_retry:
                             self._batch_login_retried.add(acc_id)
                             pane.login_status = "queued"
@@ -2210,6 +2243,28 @@ class CloudSessionManager:
                 "completed_course_paths": sorted(pane.completed_course_paths),
             }
 
+        courses_catalog: list[dict[str, Any]] = []
+        seen_c_paths: set[str] = set()
+        for pane in self._panes.values():
+            for c in pane.course_list.courses:
+                cp_c = canonical_course_path(c.url)
+                if not cp_c or cp_c in seen_c_paths or not is_course_channel_url(c.url):
+                    continue
+                seen_c_paths.add(cp_c)
+                courses_catalog.append(
+                    {
+                        "url": c.url,
+                        "title": c.title,
+                        "progress_pct": c.progress_pct,
+                        "completed": bool(c.completed),
+                        "first_lesson_url": c.first_lesson_url,
+                    }
+                )
+                if len(courses_catalog) >= 40:
+                    break
+            if len(courses_catalog) >= 40:
+                break
+
         return {
             "version": 1,
             "saved_at": int(time.time()),
@@ -2232,6 +2287,7 @@ class CloudSessionManager:
                 "participant_keys": participant_keys,
                 "queue_keys": queue_keys,
                 "completed_keys": completed_keys,
+                "courses_catalog": courses_catalog,
             },
             "students": students,
             "summary": {
@@ -2346,6 +2402,17 @@ class CloudSessionManager:
                 cp = canonical_course_path(str(cp_raw))
                 if cp:
                     self._completed_course_paths.add(cp)
+            raw_catalog = ar.get("courses_catalog")
+            if isinstance(raw_catalog, list) and raw_catalog:
+                for p in self._panes.values():
+                    if not p.course_list.courses:
+                        p.course_list.update_from_payload(
+                            {
+                                "status": "ready",
+                                "logged_in": True,
+                                "courses": raw_catalog,
+                            }
+                        )
 
             completed_ids: set[str] = set()
             for ck in ar.get("completed_keys") or []:
@@ -2765,9 +2832,28 @@ class CloudSessionManager:
         ]
         if not next_participants:
             return (False, 0)
+        has_any_courses = any(
+            bool(self._panes[aid].course_list.courses)
+            for aid in next_participants
+            if aid in self._panes
+        )
+        if not has_any_courses:
+            try:
+                await self.refresh_courses(next_participants[0])
+            except Exception:
+                pass
         nxt = self._pick_next_course_for_rotation(next_participants)
         if nxt is None:
             return (False, 0)
+        if not nxt.get("lessons"):
+            try:
+                res_ls = await self.fetch_course_lessons(next_participants[0], nxt["url"])
+                if isinstance(res_ls, dict) and res_ls.get("ok") and res_ls.get("lessons"):
+                    nxt["lessons"] = list(res_ls["lessons"])
+                    if res_ls.get("first_lesson_url"):
+                        nxt["first_lesson_url"] = str(res_ls["first_lesson_url"])
+            except Exception:
+                pass
 
         cp = canonical_course_path(nxt["url"])
         if cp and cp not in self._rotation_visited_course_paths:
@@ -3034,6 +3120,148 @@ class CloudSessionManager:
             rotated_in += 1
         return rotated_in
 
+    async def _heal_stuck_open_tabs_unlocked(self, now: float) -> int:
+        if not self._rotation_active:
+            return 0
+        healed = 0
+        for pane in list(self._panes.values()):
+            if not pane.initialized:
+                continue
+
+            # 1. Dead/crashed Playwright page: free slot and requeue at front.
+            if pane._ever_had_page and (pane.page is None or pane.page.is_closed()):
+                cur_u = pane.last_url or pane.current_url
+                if (
+                    is_lesson_slide_url(cur_u)
+                    and canonical_course_path(cur_u) not in pane.completed_lesson_paths
+                ):
+                    pane.resume_lesson_url = cur_u
+                pane.initialized = False
+                pane.background_sleep = False
+                pane.page = None
+                pane.context = None
+                pane.status = "sleeping"
+                self._rotation_queue = [
+                    pane.account_id,
+                    *[aid for aid in self._rotation_queue if aid != pane.account_id],
+                ]
+                healed += 1
+                continue
+
+            # 2. Mid-session expired cookie redirected to /web/login.
+            cur_low = (pane.current_url or "").strip().lower()
+            if "/web/login" in cur_low:
+                last_u = pane.last_url
+                if (
+                    is_lesson_slide_url(last_u)
+                    and canonical_course_path(last_u) not in pane.completed_lesson_paths
+                ):
+                    pane.resume_lesson_url = last_u
+                await pane.sleep_tab(mode="deep", close_browser_if_idle=False)
+                if (
+                    self._can_auto_relogin_pane(pane)
+                    and self._rotation_retry_counts.get(pane.account_id, 0) < 1
+                ):
+                    self._rotation_retry_counts[pane.account_id] = 1
+                    try:
+                        re_st = await pane.start_auto_login(pane.account_cccd)
+                    except Exception:
+                        re_st = "error"
+                    if pane.initialized and not pane.is_active_learning_session():
+                        await pane.sleep_tab(mode="deep", close_browser_if_idle=False)
+                    if re_st == "logged_in":
+                        self._rotation_queue = [
+                            pane.account_id,
+                            *[aid for aid in self._rotation_queue if aid != pane.account_id],
+                        ]
+                healed += 1
+                continue
+
+            if pane.page is None:
+                continue
+
+            t = pane.lesson_timer
+            # 3. Frozen live countdown (strictly skip paused/inactivity-popup tabs).
+            if t.has_lesson and not t.paused and not t.is_finished(now_mono=now):
+                pane._no_timer_since_mono = None
+                pane._no_timer_reloaded = False
+                raw_rem = int(round(max(0.0, float(t._sync_rem))))
+                if raw_rem > 0:
+                    if pane._last_observed_rem is None or raw_rem != pane._last_observed_rem:
+                        pane._last_observed_rem = raw_rem
+                        pane._last_rem_change_mono = now
+                    elif (
+                        (now - pane._last_rem_change_mono) >= self.watchdog_frozen_timer_sec
+                        and (now - pane._last_watchdog_reload_mono) >= 180.0
+                    ):
+                        logger.warning(
+                            "Watchdog: countdown frozen at %ds for %s (%s) — reloading slide",
+                            raw_rem,
+                            pane.account_name,
+                            pane.account_id,
+                        )
+                        pane._last_watchdog_reload_mono = now
+                        pane._last_rem_change_mono = now
+                        try:
+                            await pane.navigate("reload")
+                        except Exception:
+                            pass
+                        healed += 1
+                continue
+
+            # 4. Stuck on untimed/error page while rotation is active.
+            if not t.has_lesson and pane.login_status == "logged_in":
+                if pane._no_timer_since_mono is None:
+                    pane._no_timer_since_mono = now
+                else:
+                    elapsed_nt = now - pane._no_timer_since_mono
+                    if (
+                        elapsed_nt >= self.watchdog_no_timer_reload_sec
+                        and not pane._no_timer_reloaded
+                    ):
+                        pane._no_timer_reloaded = True
+                        pane._last_watchdog_reload_mono = now
+                        try:
+                            await pane.navigate("reload")
+                        except Exception:
+                            pass
+                        healed += 1
+                    elif elapsed_nt >= self.watchdog_no_timer_rotate_sec:
+                        switched = False
+                        if is_lesson_slide_url(pane.current_url):
+                            prev_u = pane.current_url
+                            try:
+                                res_sw = await pane.switch_lesson("next")
+                            except Exception:
+                                res_sw = {"clicked": False}
+                            if res_sw.get("clicked"):
+                                pane.lesson_timer.clear()
+                                try:
+                                    await pane._wait_after_lesson_switch(prev_u)
+                                except Exception:
+                                    pass
+                                pane._no_timer_since_mono = None
+                                pane._no_timer_reloaded = False
+                                switched = True
+                                healed += 1
+                        if not switched:
+                            fin_url = pane.last_url or pane.current_url
+                            fin_lp = canonical_course_path(fin_url)
+                            ok_s, mode_s = await pane.sleep_tab(
+                                mode="deep", close_browser_if_idle=False
+                            )
+                            if ok_s and mode_s == "deep":
+                                if fin_lp and is_lesson_slide_url(fin_url):
+                                    pane.completed_lesson_paths.add(fin_lp)
+                                pane.resume_lesson_url = ""
+                                self._rotation_completed_ids.add(pane.account_id)
+                                self._rotation_queue = [
+                                    aid for aid in self._rotation_queue if aid != pane.account_id
+                                ]
+                                self._save_rotation_state()
+                                healed += 1
+        return healed
+
     async def run_auto_rotation_step(
         self, now_mono: Optional[float] = None
     ) -> dict[str, Any]:
@@ -3075,6 +3303,9 @@ class CloudSessionManager:
             rotated_in = 0
             advanced_round = False
             advanced_course = False
+
+            # Phase 0: Self-heal crashed, expired-cookie, frozen, or untimed stuck tabs.
+            await self._heal_stuck_open_tabs_unlocked(now)
 
             # Phase A: Deep-sleep tabs that finished their lesson + grace period.
             for pane in list(self._panes.values()):
@@ -4084,6 +4315,36 @@ class CloudSessionManager:
     # ------------------------------------------------------------------
     # Standalone Account CRUD & Batch CCCD Login
     # ------------------------------------------------------------------
+    def queue_auto_login_accounts(
+        self, account_ids: list[str], auto_start_learning: bool = True
+    ) -> list[str]:
+        queued: list[str] = []
+        id_set = {str(aid) for aid in account_ids if aid}
+        if not id_set:
+            return queued
+        self._batch_login_queue = [
+            item for item in self._batch_login_queue if item[0] not in id_set
+        ]
+        for acc in self.store.accounts:
+            if acc.id not in id_set:
+                continue
+            cccd = acc.effective_cccd
+            if len(cccd) != 12:
+                continue
+            pane = self._panes.get(acc.id)
+            if pane is not None:
+                pane.login_status = "queued"
+                pane.login_error = ""
+            self._batch_login_retried.discard(acc.id)
+            self._batch_login_queue.append((acc.id, cccd))
+            queued.append(acc.id)
+        if queued:
+            if auto_start_learning and not self._rotation_active:
+                self._user_paused_rotation = False
+                self._pending_autopilot_after_login = True
+            self._ensure_batch_login_worker()
+        return queued
+
     def add_account(self, name: str, note: str = "") -> AccountItem:
         item = self.store.add_account(name, note)
         self._sync_panes_from_store()

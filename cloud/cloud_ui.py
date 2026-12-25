@@ -2619,11 +2619,12 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           showToast("Nhập tên học viên hoặc CCCD");
           return;
         }
-        const res = await apiPost("/api/accounts", { name: name || "Học viên mới", note });
+        const res = await apiPost("/api/accounts", { name: name || "Học viên mới", note, auto_login: true });
         if (res && res.ok) {
           nameEl.value = "";
           noteEl.value = "";
-          showToast("Đã thêm tài khoản");
+          const hasAuto = Array.isArray(res.queued_login_ids) && res.queued_login_ids.length > 0;
+          showToast(hasAuto ? "🚀 Đã thêm & đang tự đăng nhập + đưa vào hàng đợi học" : "Đã thêm tài khoản");
           await loadState();
         }
       };
@@ -2635,10 +2636,11 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           showToast("Chưa nhập dòng nào");
           return;
         }
-        const res = await apiPost("/api/accounts/batch", { lines });
+        const res = await apiPost("/api/accounts/batch", { lines, auto_login: true });
         if (res && res.ok) {
           ta.value = "";
-          showToast(`Đã thêm ${res.added_count} tài khoản`);
+          const qCnt = Array.isArray(res.queued_login_ids) ? res.queued_login_ids.length : 0;
+          showToast(qCnt > 0 ? `🚀 Đã thêm ${res.added_count} TK & đang tự đăng nhập ${qCnt} CCCD` : `Đã thêm ${res.added_count} tài khoản`);
           await loadState();
         }
       };

@@ -4167,6 +4167,149 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
             shutil.rmtree(tmp_src, ignore_errors=True)
             shutil.rmtree(tmp_dst, ignore_errors=True)
 
+    async def test_watchdog_heals_crashed_expired_frozen_and_untimed_tabs_and_enlists_new_student(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_wd_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            mgr.low_mem = False
+            mgr.max_open_tabs = 4
+            mgr.auto_rotate_enabled = True
+            mgr.watchdog_frozen_timer_sec = 90.0
+            mgr.watchdog_no_timer_reload_sec = 50.0
+            mgr.watchdog_no_timer_rotate_sec = 100.0
+            await mgr.apply_cccd_batch(
+                [
+                    ("HV Crash", "052205000801"),
+                    ("HV Expired", "052205000802"),
+                    ("HV Frozen", "052205000803"),
+                    ("HV Untimed", "052205000804"),
+                ],
+                remove_empty_placeholders=True,
+                auto_login=False,
+            )
+            panes = [mgr._panes[acc.id] for acc in mgr.store.accounts]
+            mgr._rotation_active = True
+            mgr._rotation_participants = [p.account_id for p in panes]
+            mgr._rotation_queue = []
+
+            class _FakePage:
+                def __init__(self, closed: bool = False) -> None:
+                    self._closed = closed
+
+                def is_closed(self) -> bool:
+                    return self._closed
+
+            reloads: list[str] = []
+            relogins: list[str] = []
+
+            for p in panes:
+                async def _fake_sleep(mode: str = "auto", close_browser_if_idle: bool = True, _p=p) -> tuple[bool, str]:
+                    _p.initialized = False
+                    _p.background_sleep = False
+                    _p.status = "sleeping"
+                    return (True, "deep")
+
+                async def _fake_nav(action: str, url: str = "", _p=p) -> bool:
+                    if action == "reload":
+                        reloads.append(_p.account_id)
+                    return True
+
+                async def _fake_login(cccd: str, _p=p) -> str:
+                    relogins.append(_p.account_id)
+                    _p.login_status = "logged_in"
+                    _p.initialized = False
+                    return "logged_in"
+
+                async def _fake_sw(direction: str, _p=p) -> dict:
+                    return {"clicked": False, "reason": "not_found"}
+
+                p.sleep_tab = _fake_sleep  # type: ignore[method-assign]
+                p.navigate = _fake_nav  # type: ignore[method-assign]
+                p.start_auto_login = _fake_login  # type: ignore[method-assign]
+                p.switch_lesson = _fake_sw  # type: ignore[method-assign]
+
+            now = 1000.0
+            # 1. Crashed page
+            panes[0].initialized = True
+            panes[0]._ever_had_page = True
+            panes[0].page = _FakePage(closed=True)  # type: ignore[assignment]
+            panes[0].last_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-801"
+
+            # 2. Mid-session /web/login redirect
+            panes[1].initialized = True
+            panes[1].page = _FakePage(closed=False)  # type: ignore[assignment]
+            panes[1].current_url = "https://hoclythuyetlaixe.eco-tek.com.vn/web/login"
+            panes[1].last_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-802"
+
+            # 3. Frozen live timer (not paused)
+            panes[2].initialized = True
+            panes[2].page = _FakePage(closed=False)  # type: ignore[assignment]
+            panes[2].login_status = "logged_in"
+            panes[2].current_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-803"
+            panes[2].lesson_timer.update_from_probe(
+                {"found": True, "source": "ect_countdown", "remaining_sec": 300, "total_sec": 600, "paused": False, "finished": False, "slide_key": "/slides/slide/bai-803"},
+                now_mono=now,
+            )
+
+            # 4. Untimed stuck slide
+            panes[3].initialized = True
+            panes[3].page = _FakePage(closed=False)  # type: ignore[assignment]
+            panes[3].login_status = "logged_in"
+            panes[3].current_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-804"
+
+            healed1 = await mgr._heal_stuck_open_tabs_unlocked(now)
+            self.assertEqual(healed1, 2)  # crashed + expired cookie
+            self.assertFalse(panes[0].initialized)
+            self.assertEqual(panes[0].resume_lesson_url, "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-801")
+            self.assertIn(panes[0].account_id, mgr._rotation_queue)
+            self.assertIn(panes[1].account_id, relogins)
+            self.assertIn(panes[1].account_id, mgr._rotation_queue)
+
+            # After 55s: untimed reloads once
+            await mgr._heal_stuck_open_tabs_unlocked(now + 55.0)
+            self.assertIn(panes[3].account_id, reloads)
+
+            # After 95s: frozen timer reloads once (while paused would NOT)
+            await mgr._heal_stuck_open_tabs_unlocked(now + 95.0)
+            self.assertIn(panes[2].account_id, reloads)
+
+            # After 105s: untimed rotates out cleanly
+            await mgr._heal_stuck_open_tabs_unlocked(now + 105.0)
+            self.assertFalse(panes[3].initialized)
+            self.assertIn(panes[3].account_id, mgr._rotation_completed_ids)
+
+            # 5. Adding a new CCCD student while rotation is active auto-enlists them
+            new_acc = mgr.add_account("HV New", "052205000805")
+            new_pane = mgr._panes[new_acc.id]
+
+            async def _fake_new_login(cccd: str) -> str:
+                new_pane.login_status = "logged_in"
+                new_pane.initialized = False
+                return "logged_in"
+
+            new_pane.start_auto_login = _fake_new_login  # type: ignore[method-assign]
+            mgr.queue_auto_login_accounts([new_acc.id], auto_start_learning=True)
+            self.assertIsNotNone(mgr._batch_login_task)
+            await mgr._batch_login_task
+            self.assertIn(new_acc.id, mgr._rotation_participants)
+            self.assertIn(new_acc.id, mgr._rotation_queue)
+
+            # 6. courses_catalog persists in checkpoint
+            panes[2].course_list.update_from_payload(
+                {
+                    "status": "ready",
+                    "logged_in": True,
+                    "courses": [
+                        {"title": "Môn 1", "url": "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-801", "progress_pct": 25, "completed": False}
+                    ],
+                }
+            )
+            cp = mgr.export_learning_checkpoint()
+            self.assertEqual(len(cp["auto_rotate"]["courses_catalog"]), 1)
+            self.assertEqual(cp["auto_rotate"]["courses_catalog"][0]["title"], "Môn 1")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

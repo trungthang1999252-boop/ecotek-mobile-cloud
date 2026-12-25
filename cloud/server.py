@@ -792,8 +792,19 @@ def create_app(
         item = mgr.add_account(
             str(body.get("name") or ""), str(body.get("note") or "")
         )
+        auto_queued: list[str] = []
+        if (
+            bool(body.get("auto_login", False))
+            and len(item.effective_cccd) == 12
+            and hasattr(mgr, "queue_auto_login_accounts")
+        ):
+            auto_queued = mgr.queue_auto_login_accounts([item.id], auto_start_learning=True)
         return _json(
-            {"ok": True, "account": {"id": item.id, "name": item.name, "note": item.note, "cccd": item.effective_cccd}},
+            {
+                "ok": True,
+                "account": {"id": item.id, "name": item.name, "note": item.note, "cccd": item.effective_cccd},
+                "queued_login_ids": auto_queued,
+            },
             cookie_tok=cookie_tok,
         )
 
@@ -811,8 +822,18 @@ def create_app(
         else:
             lines = []
         created = mgr.add_accounts_batch(lines)
+        auto_queued: list[str] = []
+        if (
+            bool(body.get("auto_login", False))
+            and created
+            and hasattr(mgr, "queue_auto_login_accounts")
+        ):
+            auto_queued = mgr.queue_auto_login_accounts(
+                [a.id for a in created if len(a.effective_cccd) == 12],
+                auto_start_learning=True,
+            )
         return _json(
-            {"ok": True, "added_count": len(created)},
+            {"ok": True, "added_count": len(created), "queued_login_ids": auto_queued},
             cookie_tok=cookie_tok,
         )
 
