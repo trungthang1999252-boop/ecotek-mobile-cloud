@@ -3296,6 +3296,10 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
                     return True
 
                 async def _fake_sleep(mode: str = "auto", close_browser_if_idle: bool = True, _p=p) -> tuple[bool, str]:
+                    if mode == "background":
+                        _p.background_sleep = True
+                        _p.status = "sleeping"
+                        return (True, "background")
                     _p.initialized = False
                     _p.background_sleep = False
                     _p.status = "sleeping"
@@ -3495,6 +3499,10 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
                     return (True, "")
 
                 async def _fake_sleep(mode: str = "auto", close_browser_if_idle: bool = True, _p=p) -> tuple[bool, str]:
+                    if mode == "background":
+                        _p.background_sleep = True
+                        _p.status = "sleeping"
+                        return (True, "background")
                     _p.initialized = False
                     _p.background_sleep = False
                     _p.status = "sleeping"
@@ -3652,6 +3660,10 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
                 p.login_status = "logged_in"
 
                 async def _fake_sleep(mode: str = "auto", close_browser_if_idle: bool = True, _p=p) -> tuple[bool, str]:
+                    if mode == "background":
+                        _p.background_sleep = True
+                        _p.status = "sleeping"
+                        return (True, "background")
                     _p.initialized = False
                     _p.background_sleep = False
                     _p.status = "sleeping"
@@ -3806,6 +3818,106 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
             r_ar_http = client.post("/api/auto_resume", headers={"X-Auth-Token": "tok_ar"}, json={})
             self.assertEqual(r_ar_http.status_code, 200)
             self.assertTrue(r_ar_http.json()["ok"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    async def test_emergency_ram_relief_sleeps_learning_tab_and_requeues_at_front(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_ram_relief_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            mgr.low_mem = True
+            mgr.max_open_tabs = 3
+            mgr.auto_rotate_enabled = True
+            entries = [
+                ("HV 1", "052205000501"),
+                ("HV 2", "052205000502"),
+                ("HV 3", "052205000503"),
+            ]
+            await mgr.apply_cccd_batch(entries, remove_empty_placeholders=True, auto_login=False)
+            panes = [mgr._panes[acc.id] for acc in mgr.store.accounts]
+            mgr.store.set_active_account(panes[0].account_id, save=False)
+
+            now_m = time.monotonic()
+            ls_urls = [
+                "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-501",
+                "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-502",
+                "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-503",
+            ]
+            rem_secs = [600, 120, 900]  # HV3 has most remaining time; HV2 is nearly finished
+
+            class _FakePage:
+                def is_closed(self) -> bool:
+                    return False
+
+            for idx, p in enumerate(panes):
+                p.state_file.parent.mkdir(parents=True, exist_ok=True)
+                p.state_file.write_text(
+                    json.dumps({"cookies": [{"name": "session_id", "value": f"RR{idx}"}]}),
+                    encoding="utf-8",
+                )
+                p.login_status = "logged_in"
+                p.initialized = True
+                p.page = _FakePage()  # type: ignore[assignment]
+                p.background_sleep = idx > 0
+                p.status = "sleeping" if idx > 0 else "ready"
+                p.current_url = ls_urls[idx]
+                p.last_url = ls_urls[idx]
+                p.lesson_timer.update_from_probe(
+                    {
+                        "found": True,
+                        "source": "ect_countdown",
+                        "remaining_sec": rem_secs[idx],
+                        "total_sec": 1000,
+                        "paused": False,
+                        "finished": False,
+                        "slide_key": f"/slides/slide/bai-50{idx+1}",
+                    },
+                    now_mono=now_m,
+                )
+
+                async def _fake_sleep(mode: str = "auto", close_browser_if_idle: bool = True, _p=p) -> tuple[bool, str]:
+                    if mode == "background":
+                        _p.background_sleep = True
+                        _p.status = "sleeping"
+                        return (True, "background")
+                    _p.initialized = False
+                    _p.background_sleep = False
+                    _p.status = "sleeping"
+                    return (True, "deep")
+
+                async def _fake_ensure(initial_url: str | None = None, auto_sleep_idle: bool = True, _p=p) -> tuple[bool, str]:
+                    _p.initialized = True
+                    _p.status = "ready"
+                    _p.current_url = initial_url or _p.last_url
+                    _p.last_url = _p.current_url
+                    return (True, "")
+
+                p.sleep_tab = _fake_sleep  # type: ignore[method-assign]
+                p.ensure_initialized = _fake_ensure  # type: ignore[method-assign]
+
+            # Critical RAM (455/512 MB) -> emergency relief sleeps HV3 (most remaining time), saves resume_lesson_url, puts at queue[0]
+            with mock.patch("cloud.session_manager.detect_memory_limits", return_value=(455, 512)):
+                reclaimed = await mgr.reclaim_ram_if_critical()
+                self.assertEqual(reclaimed, 1)
+                self.assertTrue(panes[0].initialized)
+                self.assertTrue(panes[1].initialized)
+                self.assertFalse(panes[2].initialized)
+                self.assertEqual(panes[2].resume_lesson_url, ls_urls[2])
+                self.assertEqual(mgr._rotation_queue[0], panes[2].account_id)
+
+                # While in cooldown/high RAM, rotation does NOT re-open 3rd tab
+                st_cool = await mgr.run_auto_rotation_step(now_mono=now_m + 1.0)
+                self.assertEqual(st_cool["rotated_in"], 0)
+                self.assertEqual(mgr.open_tab_count(), 2)
+
+            # Once cooldown expires and RAM drops to 320/512 MB, HV3 automatically re-opens at its exact resume_lesson_url!
+            mgr._ram_relief_until_mono = 0.0
+            with mock.patch("cloud.session_manager.detect_memory_limits", return_value=(320, 512)):
+                st_rec = await mgr.run_auto_rotation_step(now_mono=now_m + 40.0)
+                self.assertEqual(st_rec["rotated_in"], 1)
+                self.assertTrue(panes[2].initialized)
+                self.assertEqual(panes[2].current_url, ls_urls[2])
+                self.assertEqual(mgr.open_tab_count(), 3)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

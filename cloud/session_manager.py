@@ -1564,6 +1564,7 @@ class CloudSessionManager:
         self._pending_resume_after_login: bool = False
         self._pending_autopilot_after_login: bool = False
         self._user_paused_rotation: bool = False
+        self._ram_relief_until_mono: float = 0.0
         self._panes: dict[str, CloudBrowserPane] = {}
         self._batch_login_queue: list[tuple[str, str]] = []
         self._sync_panes_from_store()
@@ -1801,7 +1802,7 @@ class CloudSessionManager:
         if not self.low_mem or ram_limit_mb <= 0:
             return False
         if hard:
-            return ram_used_mb >= int(ram_limit_mb * 0.88) or (ram_limit_mb - ram_used_mb) < 60
+            return ram_used_mb >= int(ram_limit_mb * 0.86) or (ram_limit_mb - ram_used_mb) < 70
         return ram_used_mb >= int(ram_limit_mb * 0.78) or (ram_limit_mb - ram_used_mb) < 100
 
     async def reclaim_ram_if_critical(self) -> int:
@@ -1817,25 +1818,69 @@ class CloudSessionManager:
             and p.account_id != self.store.active_account_id
             and not p.is_active_learning_session()
         ]
-        if not candidates:
+        if candidates:
+            candidates.sort(
+                key=lambda p: (
+                    0 if p.background_sleep else 1,
+                    1 if p.is_logged_in_session() else 0,
+                    p.last_activity_mono,
+                )
+            )
+            victim = candidates[0]
+            logger.warning(
+                "Critical RAM (%d/%d MB): deep-sleeping idle tab %s (%s)",
+                ram_used,
+                ram_limit,
+                victim.account_name,
+                victim.account_id,
+            )
+            ok, mode = await victim.sleep_tab(mode="deep")
+            if ok and mode == "deep":
+                gc.collect()
+                return 1
             return 0
-        candidates.sort(
+
+        # Emergency relief valve: if all open tabs are learning and RAM is critical,
+        # deep-sleep 1 background learning tab (saving its lesson URL at the front of the queue)
+        # so the container avoids an OOM restart.
+        if self.open_tab_count() <= 1:
+            return 0
+        learning_candidates = [
+            p
+            for p in self._panes.values()
+            if p.initialized and p.account_id != self.store.active_account_id
+        ]
+        if not learning_candidates:
+            return 0
+        learning_candidates.sort(
             key=lambda p: (
                 0 if p.background_sleep else 1,
-                1 if p.is_logged_in_session() else 0,
+                -(p.lesson_timer.remaining_seconds() or 0),
                 p.last_activity_mono,
             )
         )
-        victim = candidates[0]
+        victim = learning_candidates[0]
+        cur_u = victim.current_url or victim.last_url
+        if is_lesson_slide_url(cur_u):
+            victim.resume_lesson_url = cur_u
         logger.warning(
-            "Critical RAM (%d/%d MB): deep-sleeping idle tab %s (%s)",
+            "Critical RAM (%d/%d MB): emergency deep-sleeping learning tab %s (%s) and requeuing at front",
             ram_used,
             ram_limit,
             victim.account_name,
             victim.account_id,
         )
-        ok, mode = await victim.sleep_tab(mode="deep")
+        ok, mode = await victim.sleep_tab(mode="deep", close_browser_if_idle=False)
         if ok and mode == "deep":
+            self._rotation_queue = [
+                victim.account_id,
+                *[aid for aid in self._rotation_queue if aid != victim.account_id],
+            ]
+            if victim.account_id not in self._rotation_participants:
+                self._rotation_participants.append(victim.account_id)
+            self._rotation_active = True
+            self._ram_relief_until_mono = time.monotonic() + 30.0
+            self._save_rotation_state()
             gc.collect()
             return 1
         return 0
@@ -1923,7 +1968,7 @@ class CloudSessionManager:
                 if not self._stop_event.is_set():
                     await self.run_auto_rotation_step()
 
-                if self.low_mem and tick % 2 == 0:
+                if self.low_mem:
                     await self.reclaim_ram_if_critical()
 
                 # Save storage state every ~30s so sessions survive restarts.
@@ -2689,6 +2734,12 @@ class CloudSessionManager:
     async def _fill_rotation_slots_unlocked(self, now: float) -> int:
         rotated_in = 0
         while self._rotation_queue and self.open_tab_count() < self.max_open_tabs:
+            if self.low_mem and self.open_tab_count() >= 2:
+                if time.monotonic() < self._ram_relief_until_mono:
+                    break
+                ram_used, ram_limit = detect_memory_limits()
+                if self.is_ram_pressured(ram_used, ram_limit, hard=False):
+                    break
             next_id = self._rotation_queue.pop(0)
             pane = self._panes.get(next_id)
             if (
