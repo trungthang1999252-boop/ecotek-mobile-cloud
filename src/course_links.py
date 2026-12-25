@@ -85,10 +85,12 @@ def is_course_channel_url(raw_url: object) -> bool:
         return False
     if (
         path in ("/slides", "/slides/all", "/slides/my")
+        or path.startswith("/slides/all/")
         or path.startswith("/slides/slide/")
         or path.startswith("/slides/tag/")
         or path.startswith("/slides/channel/tag/")
         or path.startswith("/slides/category/")
+        or "/tag/" in path
     ):
         return False
     return True
@@ -665,10 +667,12 @@ _SHARED_COURSE_PARSER_JS = r"""
         low === "/slides"
         || low === "/slides/all"
         || low === "/slides/my"
+        || low.startsWith("/slides/all/")
         || low.startsWith("/slides/slide/")
         || low.startsWith("/slides/tag/")
         || low.startsWith("/slides/channel/tag/")
         || low.startsWith("/slides/category/")
+        || low.includes("/tag/")
       ) {
         return "";
       }

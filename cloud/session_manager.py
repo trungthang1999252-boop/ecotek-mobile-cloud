@@ -3286,11 +3286,20 @@ class CloudSessionManager:
             if preferred_title
             else None
         )
+        if own_course is not None and (
+            not is_course_channel_url(own_course.url)
+            or (bad_url and canonical_course_path(own_course.url) == bad_url)
+        ):
+            own_course = None
         if own_course is None and preferred_title:
             pref_key = normalize_course_title_key(preferred_title)
             if pref_key:
                 for c in pane.course_list.courses:
-                    if c.completed or (bad_url and canonical_course_path(c.url) == bad_url):
+                    if (
+                        not is_course_channel_url(c.url)
+                        or c.completed
+                        or (bad_url and canonical_course_path(c.url) == bad_url)
+                    ):
                         continue
                     c_key = normalize_course_title_key(c.title)
                     if c_key and (pref_key in c_key or c_key in pref_key):
@@ -3308,6 +3317,11 @@ class CloudSessionManager:
                     own_course = c
                     break
         if own_course is None:
+            logger.warning(
+                "HTTP error recovery found no matching enrolled course for %s (own_courses=%d)",
+                pane.account_name,
+                len(pane.course_list.courses),
+            )
             return False
 
         try:

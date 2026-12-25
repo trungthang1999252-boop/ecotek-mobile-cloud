@@ -51,6 +51,16 @@ class TestCourseLinks(unittest.TestCase):
         ):
             self.assertEqual(normalize_course_url(unsafe), "", f"Should reject {unsafe!r}")
 
+        self.assertFalse(
+            is_course_channel_url("https://hoclythuyetlaixe.eco-tek.com.vn/slides/all/tag/co-ban-1?my=1")
+        )
+        self.assertFalse(
+            is_course_channel_url("https://hoclythuyetlaixe.eco-tek.com.vn/slides/all/tag/nang-cao-2")
+        )
+        self.assertTrue(
+            is_course_channel_url("https://hoclythuyetlaixe.eco-tek.com.vn/slides/phap-luat-gtdb-1")
+        )
+
     def test_normalize_course_title_key_vietnamese(self) -> None:
         self.assertEqual(
             normalize_course_title_key("  Đạo Đức   Người Lái Xe  "),
