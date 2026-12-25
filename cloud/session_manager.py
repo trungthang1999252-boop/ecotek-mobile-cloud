@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import hashlib
 import io
 import json
 import logging
 import os
 import re
+import shutil
 import tempfile
 import time
 import urllib.request
@@ -391,12 +393,45 @@ class CloudBrowserPane:
         self._last_observed_rem: Optional[int] = None
         self._last_rem_change_mono: float = 0.0
         self._last_watchdog_reload_mono: float = 0.0
+        self._last_saved_storage_json: str = ""
+        self._consecutive_eval_timeouts: int = 0
+        self._bg_page_tasks: set[asyncio.Task] = set()
         self.lock = asyncio.Lock()
 
         self._raw_cache_by_q: dict[int, tuple[float, bytes]] = {}
         self._resized_cache: dict[tuple[int, int], tuple[float, bytes]] = {}
         self._post_refresh_task: Optional[asyncio.Task] = None
         self._scroll_pin_task: Optional[asyncio.Task] = None
+
+    def _spawn_page_task(self, coro: Any) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._bg_page_tasks.add(task)
+
+        def _on_done(t: asyncio.Task) -> None:
+            self._bg_page_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.debug("Page background task error (%s): %s", self.profile_name, exc)
+
+        task.add_done_callback(_on_done)
+        return task
+
+    @staticmethod
+    def _store_cache_entry(
+        cache: dict[Any, tuple[float, bytes]],
+        key: Any,
+        data: bytes,
+        now: float,
+        max_entries: int = 8,
+    ) -> None:
+        expired = [k for k, (ts, _) in cache.items() if (now - ts) >= FRAME_CACHE_TTL]
+        for k in expired:
+            cache.pop(k, None)
+        while len(cache) >= max_entries and key not in cache:
+            oldest_key = min(cache, key=lambda k: cache[k][0])
+            cache.pop(oldest_key, None)
+        cache[key] = (now, data)
 
     @property
     def state_file(self) -> Path:
@@ -444,7 +479,9 @@ class CloudBrowserPane:
                         or not is_lesson_url(self.current_url)
                     ):
                         return
-                    raw = await self.page.evaluate(SCROLL_PIN_CAPTURE_JS)
+                    raw = await asyncio.wait_for(
+                        self.page.evaluate(SCROLL_PIN_CAPTURE_JS), timeout=6.0
+                    )
                     if isinstance(raw, dict):
                         self.scroll_pin.update_from_capture(raw)
             except asyncio.CancelledError:
@@ -472,33 +509,42 @@ class CloudBrowserPane:
             return
         try:
             if self._manager.store.web_button_boost:
-                await page.evaluate(
-                    """([sid, css]) => {
-                        if (!document.head || document.getElementById(sid)) return;
-                        const st = document.createElement('style');
-                        st.id = sid;
-                        st.textContent = css;
-                        document.head.appendChild(st);
-                    }""",
-                    [_WEB_BOOST_STYLE_ID, _WEB_BOOST_CSS],
+                await asyncio.wait_for(
+                    page.evaluate(
+                        """([sid, css]) => {
+                            if (!document.head || document.getElementById(sid)) return;
+                            const st = document.createElement('style');
+                            st.id = sid;
+                            st.textContent = css;
+                            document.head.appendChild(st);
+                        }""",
+                        [_WEB_BOOST_STYLE_ID, _WEB_BOOST_CSS],
+                    ),
+                    timeout=6.0,
                 )
         except Exception:
             pass
 
         try:
             if abs(self.zoom - 1.0) > 0.01:
-                await page.evaluate(
-                    "(z) => { if (document.documentElement) document.documentElement.style.zoom = String(z); }",
-                    self.zoom,
+                await asyncio.wait_for(
+                    page.evaluate(
+                        "(z) => { if (document.documentElement) document.documentElement.style.zoom = String(z); }",
+                        self.zoom,
+                    ),
+                    timeout=6.0,
                 )
         except Exception:
             pass
 
         try:
             effective_muted = True if self.background_sleep else self.muted
-            await page.evaluate(
-                "(m) => { document.querySelectorAll('video, audio').forEach(el => { el.muted = m; }); }",
-                effective_muted,
+            await asyncio.wait_for(
+                page.evaluate(
+                    "(m) => { document.querySelectorAll('video, audio').forEach(el => { el.muted = m; }); }",
+                    effective_muted,
+                ),
+                timeout=6.0,
             )
         except Exception:
             pass
@@ -506,9 +552,14 @@ class CloudBrowserPane:
         try:
             url = page.url or self.current_url
             if self._manager.store.pin_scroll_enabled and is_lesson_url(url):
-                await page.evaluate(SCROLL_PIN_OBSERVER_JS)
+                await asyncio.wait_for(
+                    page.evaluate(SCROLL_PIN_OBSERVER_JS), timeout=6.0
+                )
                 if self.scroll_pin.pinned:
-                    await page.evaluate(build_scroll_restore_js(self.scroll_pin))
+                    await asyncio.wait_for(
+                        page.evaluate(build_scroll_restore_js(self.scroll_pin)),
+                        timeout=6.0,
+                    )
         except Exception:
             pass
 
@@ -558,15 +609,18 @@ class CloudBrowserPane:
             return False
         try:
             detected = bool(
-                await page.evaluate(
-                    """() => {
-                        if (document.querySelector('form.oe_login_form, form[action*="/web/login"], input#login[name="login"]')) {
-                            return false;
-                        }
-                        return Boolean(
-                            document.querySelector('a[href*="/web/session/logout"], .o_user_menu, .ect_countdown')
-                        );
-                    }"""
+                await asyncio.wait_for(
+                    page.evaluate(
+                        """() => {
+                            if (document.querySelector('form.oe_login_form, form[action*="/web/login"], input#login[name="login"]')) {
+                                return false;
+                            }
+                            return Boolean(
+                                document.querySelector('a[href*="/web/session/logout"], .o_user_menu, .ect_countdown')
+                            );
+                        }"""
+                    ),
+                    timeout=6.0,
                 )
             )
         except Exception:
@@ -636,17 +690,18 @@ class CloudBrowserPane:
                             self.invalidate_frame_cache()
 
                 def _on_dom_ready() -> None:
-                    asyncio.create_task(self._apply_page_enhancements())
+                    self._spawn_page_task(self._apply_page_enhancements())
 
                 def _on_load() -> None:
                     self.status = "sleeping" if self.background_sleep else "ready"
-                    asyncio.create_task(self._refresh_meta_and_timer())
+                    self._spawn_page_task(self._refresh_meta_and_timer())
 
                 page.on("framenavigated", _on_frame_nav)
                 page.on("domcontentloaded", _on_dom_ready)
                 page.on("load", _on_load)
 
                 self.initialized = True
+                self._consecutive_eval_timeouts = 0
                 self.last_activity_mono = time.monotonic()
 
                 try:
@@ -687,6 +742,11 @@ class CloudBrowserPane:
                 t.cancel()
         self._post_refresh_task = None
         self._scroll_pin_task = None
+        for t in list(self._bg_page_tasks):
+            if not t.done():
+                t.cancel()
+        self._bg_page_tasks.clear()
+        self._consecutive_eval_timeouts = 0
         ctx = self.context
         self.context = None
         self.page = None
@@ -696,26 +756,39 @@ class CloudBrowserPane:
         self.invalidate_frame_cache()
         if ctx is not None:
             try:
-                await ctx.close()
+                await asyncio.wait_for(ctx.close(), timeout=8.0)
             except Exception:
                 pass
 
-    async def save_storage_state(self) -> None:
+    async def save_storage_state(self, skip_if_unchanged: bool = False) -> bool:
         async with self.lock:
-            await self._save_storage_state_unlocked()
-
-    async def _save_storage_state_unlocked(self) -> None:
-        if not self.initialized or self.context is None:
-            return
-        try:
-            state_obj = await self.context.storage_state()
-            _atomic_write_text(
-                self.state_file,
-                json.dumps(state_obj, ensure_ascii=False),
+            return await self._save_storage_state_unlocked(
+                skip_if_unchanged=skip_if_unchanged
             )
+
+    async def _save_storage_state_unlocked(
+        self, skip_if_unchanged: bool = False
+    ) -> bool:
+        if not self.initialized or self.context is None:
+            return False
+        try:
+            state_obj = await asyncio.wait_for(
+                self.context.storage_state(), timeout=10.0
+            )
+            serialized = json.dumps(state_obj, ensure_ascii=False, sort_keys=True)
+            if (
+                skip_if_unchanged
+                and serialized == self._last_saved_storage_json
+                and self.state_file.exists()
+            ):
+                return False
+            _atomic_write_text(self.state_file, serialized)
+            self._last_saved_storage_json = serialized
             self._manager.mark_remote_sync_dirty()
+            return True
         except Exception as exc:
             logger.debug("save_storage_state failed for %s: %s", self.profile_name, exc)
+            return False
 
     async def sleep_tab(
         self, mode: str = "auto", close_browser_if_idle: bool = True
@@ -748,8 +821,11 @@ class CloudBrowserPane:
                     self.status = "sleeping"
                     self.invalidate_frame_cache()
                     try:
-                        await self.page.evaluate(
-                            "() => { document.querySelectorAll('video, audio').forEach(el => { el.muted = true; }); }"
+                        await asyncio.wait_for(
+                            self.page.evaluate(
+                                "() => { document.querySelectorAll('video, audio').forEach(el => { el.muted = true; }); }"
+                            ),
+                            timeout=6.0,
                         )
                     except Exception:
                         pass
@@ -781,9 +857,12 @@ class CloudBrowserPane:
                 self.last_activity_mono = time.monotonic()
                 self.invalidate_frame_cache()
                 try:
-                    await self.page.evaluate(
-                        "(m) => { document.querySelectorAll('video, audio').forEach(el => { el.muted = m; }); }",
-                        self.muted,
+                    await asyncio.wait_for(
+                        self.page.evaluate(
+                            "(m) => { document.querySelectorAll('video, audio').forEach(el => { el.muted = m; }); }",
+                            self.muted,
+                        ),
+                        timeout=6.0,
                     )
                 except Exception:
                     pass
@@ -797,16 +876,20 @@ class CloudBrowserPane:
         async with self.lock:
             if self.context is not None:
                 try:
-                    await self.context.clear_cookies()
+                    await asyncio.wait_for(self.context.clear_cookies(), timeout=6.0)
                 except Exception:
                     pass
                 if self.page is not None and not self.page.is_closed():
                     try:
-                        await self.page.evaluate(
-                            "() => { try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} }"
+                        await asyncio.wait_for(
+                            self.page.evaluate(
+                                "() => { try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} }"
+                            ),
+                            timeout=5.0,
                         )
                     except Exception:
                         pass
+            self._last_saved_storage_json = ""
             try:
                 if self.state_file.exists():
                     self.state_file.unlink()
@@ -846,11 +929,14 @@ class CloudBrowserPane:
             self.current_url = page.url or self.current_url
             if (self.current_url or "").startswith(("http://", "https://")):
                 self.last_url = self.current_url
-            self.page_title = await page.title()
+            self.page_title = await asyncio.wait_for(page.title(), timeout=5.0)
         except Exception:
             pass
         try:
-            raw = await page.evaluate(LESSON_TIMER_PROBE_JS)
+            raw = await asyncio.wait_for(
+                page.evaluate(LESSON_TIMER_PROBE_JS), timeout=8.0
+            )
+            self._consecutive_eval_timeouts = 0
             if isinstance(raw, dict):
                 self.lesson_timer.update_from_probe(raw)
             elif raw is not None:
@@ -869,14 +955,45 @@ class CloudBrowserPane:
                     self.completed_lesson_paths.add(fin_lp)
                     self.resume_lesson_url = ""
                     self._manager._save_rotation_state()
+        except asyncio.TimeoutError:
+            self._consecutive_eval_timeouts += 1
+            if self._consecutive_eval_timeouts >= 3:
+                logger.warning(
+                    "Pane %s timed out %d consecutive timer probes — resetting wedged context",
+                    self.profile_name,
+                    self._consecutive_eval_timeouts,
+                )
+                cur_u = self.current_url or self.last_url
+                if (
+                    is_lesson_slide_url(cur_u)
+                    and canonical_course_path(cur_u) not in self.completed_lesson_paths
+                ):
+                    self.resume_lesson_url = cur_u
+                await self._close_context_unlocked()
+                self._ever_had_page = True
+                if (
+                    self._manager._rotation_active
+                    and self.account_id not in self._manager._rotation_queue
+                ):
+                    self._manager._rotation_queue = [
+                        self.account_id,
+                        *self._manager._rotation_queue,
+                    ]
+                return
         except Exception:
             pass
         try:
-            self.can_go_back = bool(await page.evaluate("() => window.history.length > 1"))
+            self.can_go_back = bool(
+                await asyncio.wait_for(
+                    page.evaluate("() => window.history.length > 1"), timeout=5.0
+                )
+            )
         except Exception:
             pass
         try:
-            raw_nav = await page.evaluate(LESSON_NAV_PROBE_JS)
+            raw_nav = await asyncio.wait_for(
+                page.evaluate(LESSON_NAV_PROBE_JS), timeout=8.0
+            )
             self.lesson_nav.update_from_probe(parse_nav_probe_result(raw_nav))
         except Exception:
             pass
@@ -914,10 +1031,13 @@ class CloudBrowserPane:
         if not self.initialized or page is None or page.is_closed():
             return {"ok": False, "error": "not_initialized"}
         try:
-            raw = await page.evaluate(
-                build_course_sync_async_js(
-                    force=force, include_lessons=not self._manager.low_mem
-                )
+            raw = await asyncio.wait_for(
+                page.evaluate(
+                    build_course_sync_async_js(
+                        force=force, include_lessons=not self._manager.low_mem
+                    )
+                ),
+                timeout=15.0,
             )
             parsed = parse_courses_payload(raw)
             self.course_list.update_from_payload(parsed)
@@ -1214,12 +1334,19 @@ class CloudBrowserPane:
                     if not self.initialized or self.page is None or self.page.is_closed():
                         return (None, "not_initialized")
                     try:
-                        raw_data = await self.page.screenshot(type="jpeg", quality=75)
-                        self._raw_cache_by_q[75] = (time.monotonic(), raw_data)
+                        raw_data = await asyncio.wait_for(
+                            self.page.screenshot(type="jpeg", quality=75),
+                            timeout=10.0,
+                        )
+                        self._store_cache_entry(
+                            self._raw_cache_by_q, 75, raw_data, time.monotonic()
+                        )
                     except Exception as exc:
                         return (None, str(exc))
                 transformed = await asyncio.to_thread(_resize_jpeg_bytes, raw_data, w, q)
-                self._resized_cache[(w, q)] = (time.monotonic(), transformed)
+                self._store_cache_entry(
+                    self._resized_cache, (w, q), transformed, time.monotonic()
+                )
                 return (transformed, None)
 
             cached = self._raw_cache_by_q.get(q)
@@ -1228,8 +1355,13 @@ class CloudBrowserPane:
             if not self.initialized or self.page is None or self.page.is_closed():
                 return (None, "not_initialized")
             try:
-                raw_data = await self.page.screenshot(type="jpeg", quality=q)
-                self._raw_cache_by_q[q] = (time.monotonic(), raw_data)
+                raw_data = await asyncio.wait_for(
+                    self.page.screenshot(type="jpeg", quality=q),
+                    timeout=10.0,
+                )
+                self._store_cache_entry(
+                    self._raw_cache_by_q, q, raw_data, time.monotonic()
+                )
                 return (raw_data, None)
             except Exception as exc:
                 return (None, str(exc))
@@ -1711,6 +1843,30 @@ class CloudSessionManager:
         self._batch_login_retried: set[str] = set()
         self._rotation_retry_counts: dict[str, int] = {}
         self._course_recheck_counts: dict[tuple[str, str], int] = {}
+        self._last_bg_heartbeat_mono: float = time.monotonic()
+        try:
+            self.health_stale_threshold_sec: float = max(
+                30.0, float(os.environ.get("ECOTEK_HEALTH_STALE_SEC", "180") or "180")
+            )
+        except ValueError:
+            self.health_stale_threshold_sec = 180.0
+        self._browser_launched_mono: float = 0.0
+        self._browser_idle_since_mono: float = 0.0
+        default_browser_age = 4 * 3600 if self.low_mem else 8 * 3600
+        try:
+            self.browser_max_age_sec: float = max(
+                120.0,
+                float(
+                    os.environ.get(
+                        "ECOTEK_BROWSER_MAX_AGE_SEC", str(default_browser_age)
+                    )
+                    or str(default_browser_age)
+                ),
+            )
+        except ValueError:
+            self.browser_max_age_sec = float(default_browser_age)
+        self._last_rotation_state_digest: str = ""
+        self._bg_aux_tasks: set[asyncio.Task] = set()
         self.auto_sync_progress_on_startup: bool = bool(
             os.environ.get("RENDER_EXTERNAL_URL", "").strip()
             or os.environ.get("ECOTEK_AUTO_SYNC_PROGRESS", "").strip() == "1"
@@ -1832,8 +1988,175 @@ class CloudSessionManager:
         )
         return True
 
+    def _spawn_aux_task(self, coro: Any, name: str = "") -> asyncio.Task:
+        task = asyncio.create_task(coro, name=name) if name else asyncio.create_task(coro)
+        self._bg_aux_tasks.add(task)
+
+        def _on_done(t: asyncio.Task) -> None:
+            self._bg_aux_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.debug("Aux background task error (%s): %s", name or "aux", exc)
+
+        task.add_done_callback(_on_done)
+        return task
+
+    def check_health(self, now_mono: Optional[float] = None) -> dict[str, Any]:
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        uptime_sec = max(0, int(now - float(self._started_mono)))
+        age_sec = max(0.0, now - float(self._last_bg_heartbeat_mono))
+        ok = True
+        status = "ok"
+        if self._bg_task is not None and not self._stop_event.is_set():
+            if self._bg_task.done():
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    ok = False
+                    status = "bg_loop_stopped"
+                else:
+                    self._last_bg_heartbeat_mono = now
+                    self._bg_task = loop.create_task(
+                        self._bg_loop(), name="EcoTekCloudBgLoop"
+                    )
+                    age_sec = 0.0
+                    status = "bg_loop_respawned"
+                    logger.warning("Healthcheck detected stopped _bg_loop — respawned.")
+            elif age_sec > self.health_stale_threshold_sec:
+                ok = False
+                status = "bg_loop_stale"
+        return {
+            "ok": ok,
+            "status": status,
+            "open_tabs": int(self.open_tab_count()),
+            "max_open_tabs": int(self.max_open_tabs),
+            "uptime_sec": uptime_sec,
+            "bg_heartbeat_age_sec": round(age_sec, 1),
+        }
+
+    def cleanup_runtime_garbage(
+        self, max_temp_age_sec: float = 1800.0, now_wall: Optional[float] = None
+    ) -> dict[str, int]:
+        now_ts = time.time() if now_wall is None else float(now_wall)
+        now_mono = time.monotonic()
+        tmp_age_thresh = min(300.0, max(0.0, float(max_temp_age_sec)))
+        orphan_sessions = 0
+        stale_temp = 0
+        cache_entries = 0
+        stale_keys = 0
+
+        valid_names = {pane.state_file.name for pane in self._panes.values()}
+        try:
+            for entry in list(self.sessions_dir.iterdir()):
+                if not entry.is_file():
+                    continue
+                try:
+                    age = now_ts - entry.stat().st_mtime
+                except OSError:
+                    continue
+                if entry.name.endswith(".tmp") and age >= tmp_age_thresh:
+                    try:
+                        entry.unlink()
+                        stale_temp += 1
+                    except OSError:
+                        pass
+                elif (
+                    valid_names
+                    and entry.name.startswith("acc_")
+                    and entry.name.endswith(".json")
+                    and entry.name not in valid_names
+                    and age >= 60.0
+                ):
+                    try:
+                        entry.unlink()
+                        orphan_sessions += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+        try:
+            for entry in list(self.data_dir.iterdir()):
+                if not entry.is_file() or not entry.name.endswith(".tmp"):
+                    continue
+                try:
+                    if (now_ts - entry.stat().st_mtime) >= tmp_age_thresh:
+                        entry.unlink()
+                        stale_temp += 1
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+        temp_root = Path(tempfile.gettempdir())
+        chromium_prefixes = (
+            "playwright-artifacts-",
+            "playwright_chromiumdev_profile-",
+            ".org.chromium.Chromium.",
+        )
+        allow_chromium_sweep = os.name != "nt" and self._browser is None
+        chromium_age_thresh = max(300.0, float(max_temp_age_sec))
+        try:
+            for entry in list(temp_root.iterdir()):
+                name = entry.name
+                is_ocr = name.startswith("ecotek_ocr_")
+                is_chrom = allow_chromium_sweep and name.startswith(chromium_prefixes)
+                if not is_ocr and not is_chrom:
+                    continue
+                thresh = max_temp_age_sec if is_ocr else chromium_age_thresh
+                try:
+                    if (now_ts - entry.stat().st_mtime) < thresh:
+                        continue
+                    if entry.is_dir():
+                        shutil.rmtree(entry, ignore_errors=True)
+                    else:
+                        entry.unlink(missing_ok=True)
+                    stale_temp += 1
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+        for pane in list(self._panes.values()):
+            for cache in (pane._raw_cache_by_q, pane._resized_cache):
+                expired = [
+                    k for k, (ts, _) in cache.items() if (now_mono - ts) >= FRAME_CACHE_TTL
+                ]
+                for k in expired:
+                    cache.pop(k, None)
+                    cache_entries += 1
+
+        valid_ids = set(self._panes.keys())
+        for k in [aid for aid in self._rotation_retry_counts if aid not in valid_ids]:
+            self._rotation_retry_counts.pop(k, None)
+            stale_keys += 1
+        stale_retried = {aid for aid in self._batch_login_retried if aid not in valid_ids}
+        if stale_retried:
+            self._batch_login_retried -= stale_retried
+            stale_keys += len(stale_retried)
+        for key in [k for k in self._course_recheck_counts if k[0] not in valid_ids]:
+            self._course_recheck_counts.pop(key, None)
+            stale_keys += 1
+
+        if orphan_sessions or stale_temp or stale_keys:
+            logger.info(
+                "Housekeeping cleaned: orphan_sessions=%d, stale_temp=%d, cache_entries=%d, stale_keys=%d",
+                orphan_sessions,
+                stale_temp,
+                cache_entries,
+                stale_keys,
+            )
+        return {
+            "orphan_sessions": orphan_sessions,
+            "stale_temp": stale_temp,
+            "cache_entries": cache_entries,
+            "stale_keys": stale_keys,
+        }
+
     async def start(self) -> None:
         self._stop_event.clear()
+        self.cleanup_runtime_garbage(max_temp_age_sec=600.0)
         restored = False
         if self.remote_sync.enabled:
             try:
@@ -1847,6 +2170,7 @@ class CloudSessionManager:
                     self._load_rotation_state()
             except asyncio.TimeoutError:
                 logger.warning("RemoteStateSync startup pull timed out after 15s; continuing startup.")
+        self._last_bg_heartbeat_mono = time.monotonic()
         if self._bg_task is None or self._bg_task.done():
             self._bg_task = asyncio.create_task(self._bg_loop(), name="EcoTekCloudBgLoop")
         if self.self_ping_enabled and self.self_ping_url:
@@ -1863,7 +2187,7 @@ class CloudSessionManager:
     async def stop(self) -> None:
         self._stop_event.set()
         self._batch_login_queue.clear()
-        self._save_rotation_state()
+        self._save_rotation_state(skip_if_unchanged=False)
         for task in (
             self._startup_resume_task,
             self._bg_task,
@@ -1877,6 +2201,14 @@ class CloudSessionManager:
                     await task
                 except asyncio.CancelledError:
                     pass
+        for task in list(self._bg_aux_tasks):
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._bg_aux_tasks.clear()
         self._startup_resume_task = None
         self._bg_task = None
         self._batch_login_task = None
@@ -1900,13 +2232,15 @@ class CloudSessionManager:
         async with self._browser_lock:
             if self._browser is not None:
                 try:
-                    await self._browser.close()
+                    await asyncio.wait_for(self._browser.close(), timeout=8.0)
                 except Exception:
                     pass
                 self._browser = None
+                self._browser_launched_mono = 0.0
+                self._browser_idle_since_mono = 0.0
             if self._playwright is not None:
                 try:
-                    await self._playwright.stop()
+                    await asyncio.wait_for(self._playwright.stop(), timeout=8.0)
                 except Exception:
                     pass
                 self._playwright = None
@@ -1966,6 +2300,15 @@ class CloudSessionManager:
                         "--disable-gpu-compositing",
                     ]
                 )
+            else:
+                args.extend(
+                    [
+                        "--disable-breakpad",
+                        "--disable-component-update",
+                        "--disk-cache-size=33554432",
+                        "--media-cache-size=8388608",
+                    ]
+                )
 
             channels: list[Optional[str]] = (
                 [self._browser_channel]
@@ -1983,6 +2326,8 @@ class CloudSessionManager:
                         self._browser = await self._playwright.chromium.launch(
                             headless=True, args=args
                         )
+                    self._browser_launched_mono = time.monotonic()
+                    self._browser_idle_since_mono = 0.0
                     logger.info("Playwright Chromium launched (channel=%s, low_mem=%s)", ch or "bundled", self.low_mem)
                     return self._browser
                 except Exception as exc:
@@ -2001,12 +2346,114 @@ class CloudSessionManager:
                 return False
             browser = self._browser
             self._browser = None
+            self._browser_launched_mono = 0.0
+            self._browser_idle_since_mono = 0.0
             try:
-                await browser.close()
+                await asyncio.wait_for(browser.close(), timeout=8.0)
                 logger.info("Closed idle Playwright Chromium process to free RAM")
             except Exception as exc:
                 logger.debug("close_idle_browser warning: %s", exc)
             gc.collect()
+            return True
+
+    async def maybe_recycle_browser(
+        self,
+        now_mono: Optional[float] = None,
+        force: bool = False,
+        reason: str = "max_age",
+    ) -> bool:
+        if self._browser is None:
+            return False
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if self.open_tab_count() == 0 and not force:
+            if self.low_mem:
+                return await self.close_idle_browser()
+            if self._browser_idle_since_mono <= 0.0:
+                self._browser_idle_since_mono = now
+                return False
+            if (now - self._browser_idle_since_mono) >= 180.0:
+                return await self.close_idle_browser()
+            return False
+        self._browser_idle_since_mono = 0.0
+
+        age = (now - self._browser_launched_mono) if self._browser_launched_mono > 0 else 0.0
+        ram_used, ram_limit = detect_memory_limits()
+        early_ram = bool(
+            ram_limit > 0 and ram_used >= int(ram_limit * 0.85) and age >= 1800.0
+        )
+        if not force and age < self.browser_max_age_sec and not early_ram:
+            return False
+        if (
+            self._stop_event.is_set()
+            or self._login_lock.locked()
+            or self._course_lock.locked()
+        ):
+            return False
+        if not force:
+            for pane in self._panes.values():
+                if (
+                    pane.initialized
+                    and pane.lesson_timer.has_lesson
+                    and not pane.lesson_timer.paused
+                ):
+                    rem = pane.lesson_timer.remaining_seconds(now_mono=now)
+                    if rem is not None and 0 < rem <= 45:
+                        return False
+
+        async with self._rotation_lock:
+            open_panes = [p for p in self._panes.values() if p.initialized]
+            requeued_ids: list[str] = []
+            manual_restore: list[tuple[CloudBrowserPane, str, bool]] = []
+            for pane in open_panes:
+                cur_u = pane.current_url or pane.last_url
+                was_bg = pane.background_sleep
+                if (
+                    is_lesson_slide_url(cur_u)
+                    and canonical_course_path(cur_u) not in pane.completed_lesson_paths
+                ):
+                    pane.resume_lesson_url = cur_u
+                await pane.sleep_tab(mode="deep", close_browser_if_idle=False)
+                if self._rotation_active:
+                    requeued_ids.append(pane.account_id)
+                else:
+                    manual_restore.append((pane, cur_u, was_bg))
+            if requeued_ids:
+                req_set = set(requeued_ids)
+                self._rotation_queue = [
+                    *requeued_ids,
+                    *[aid for aid in self._rotation_queue if aid not in req_set],
+                ]
+            async with self._browser_lock:
+                if self._browser is not None:
+                    try:
+                        await asyncio.wait_for(self._browser.close(), timeout=8.0)
+                    except Exception:
+                        pass
+                    self._browser = None
+                    self._browser_launched_mono = 0.0
+                    self._browser_idle_since_mono = 0.0
+                if self._playwright is not None:
+                    try:
+                        await asyncio.wait_for(self._playwright.stop(), timeout=8.0)
+                    except Exception:
+                        pass
+                    self._playwright = None
+            self.cleanup_runtime_garbage(max_temp_age_sec=300.0)
+            gc.collect()
+            if requeued_ids:
+                self._save_rotation_state()
+            for pane, restore_url, was_bg in manual_restore:
+                await pane.ensure_initialized(initial_url=restore_url or None)
+                if was_bg:
+                    await pane.sleep_tab(mode="background", close_browser_if_idle=False)
+            eff_reason = "ram_pressure" if early_ram and age < self.browser_max_age_sec else reason
+            logger.info(
+                "Recycled Chromium browser (reason=%s, age=%ds, requeued=%d, restored=%d)",
+                eff_reason,
+                int(age),
+                len(requeued_ids),
+                len(manual_restore),
+            )
             return True
 
     async def prepare_for_ocr(self) -> dict[str, Any]:
@@ -2061,15 +2508,17 @@ class CloudSessionManager:
     def is_ram_pressured(
         self, ram_used_mb: int, ram_limit_mb: int, hard: bool = False
     ) -> bool:
-        if not self.low_mem or ram_limit_mb <= 0:
+        if ram_limit_mb <= 0:
             return False
+        if self.low_mem:
+            if hard:
+                return ram_used_mb >= int(ram_limit_mb * 0.86) or (ram_limit_mb - ram_used_mb) < 70
+            return ram_used_mb >= int(ram_limit_mb * 0.78) or (ram_limit_mb - ram_used_mb) < 100
         if hard:
-            return ram_used_mb >= int(ram_limit_mb * 0.86) or (ram_limit_mb - ram_used_mb) < 70
-        return ram_used_mb >= int(ram_limit_mb * 0.78) or (ram_limit_mb - ram_used_mb) < 100
+            return ram_used_mb >= int(ram_limit_mb * 0.88) or (ram_limit_mb - ram_used_mb) < 90
+        return ram_used_mb >= int(ram_limit_mb * 0.82) or (ram_limit_mb - ram_used_mb) < 130
 
     async def reclaim_ram_if_critical(self) -> int:
-        if not self.low_mem:
-            return 0
         ram_used, ram_limit = detect_memory_limits()
         if not self.is_ram_pressured(ram_used, ram_limit, hard=True):
             return 0
@@ -2210,10 +2659,12 @@ class CloudSessionManager:
         tick = 0
         while not self._stop_event.is_set():
             try:
+                self._last_bg_heartbeat_mono = time.monotonic()
                 await asyncio.sleep(2.0 if self.low_mem else 1.5)
                 if self._stop_event.is_set():
                     break
                 tick += 1
+                self._last_bg_heartbeat_mono = time.monotonic()
 
                 # Refresh active lesson timers & page metadata in parallel.
                 active_panes = [
@@ -2223,35 +2674,57 @@ class CloudSessionManager:
                 ]
                 if active_panes and not self._stop_event.is_set():
                     await asyncio.gather(
-                        *(pane._refresh_meta_and_timer() for pane in active_panes),
+                        *(
+                            asyncio.wait_for(pane._refresh_meta_and_timer(), timeout=25.0)
+                            for pane in active_panes
+                        ),
                         return_exceptions=True,
                     )
 
                 if not self._stop_event.is_set():
                     await self.run_auto_rotation_step()
+                    if not self._rotation_active:
+                        await self._heal_manual_open_tabs(time.monotonic())
 
-                if self.low_mem:
-                    await self.reclaim_ram_if_critical()
+                await self.reclaim_ram_if_critical()
+
+                if tick % 15 == 0 and not self._stop_event.is_set():
+                    await self.maybe_recycle_browser()
 
                 self.maybe_schedule_self_ping()
 
-                # Save storage state every ~30s so sessions survive restarts.
+                # Save storage state every ~30s (only writing when content actually changed).
                 if tick % 12 == 0:
                     for pane in list(self._panes.values()):
                         if pane.initialized:
-                            await pane.save_storage_state()
-                    self._save_rotation_state()
+                            try:
+                                await asyncio.wait_for(
+                                    pane.save_storage_state(skip_if_unchanged=True),
+                                    timeout=12.0,
+                                )
+                            except Exception:
+                                pass
+                    self._save_rotation_state(skip_if_unchanged=True)
                     if self.remote_sync.enabled:
-                        await self.remote_sync.push_if_changed(force=False)
+                        await asyncio.wait_for(
+                            self.remote_sync.push_if_changed(force=False), timeout=35.0
+                        )
                 elif (
                     tick % 6 == 0
                     and self.remote_sync.enabled
                     and self.remote_sync._dirty
                 ):
-                    await self.remote_sync.push_if_changed(force=False)
+                    await asyncio.wait_for(
+                        self.remote_sync.push_if_changed(force=False), timeout=35.0
+                    )
+
+                if tick % 900 == 0:
+                    self.cleanup_runtime_garbage(max_temp_age_sec=1800.0)
+                self._last_bg_heartbeat_mono = time.monotonic()
             except asyncio.CancelledError:
                 break
             except Exception as exc:
+                self._last_bg_heartbeat_mono = time.monotonic()
                 logger.debug("Background loop warning: %s", exc)
 
     def _ensure_batch_login_worker(self) -> None:
@@ -2532,16 +3005,29 @@ class CloudSessionManager:
             },
         }
 
-    def _save_rotation_state(self) -> None:
+    def _save_rotation_state(self, skip_if_unchanged: bool = False) -> bool:
         try:
             payload = self.export_learning_checkpoint()
+            stable = {k: v for k, v in payload.items() if k != "saved_at"}
+            digest = hashlib.sha256(
+                json.dumps(stable, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            if (
+                skip_if_unchanged
+                and digest == self._last_rotation_state_digest
+                and self.rotation_state_file.exists()
+            ):
+                return False
             _atomic_write_text(
                 self.rotation_state_file,
                 json.dumps(payload, ensure_ascii=False, indent=2),
             )
+            self._last_rotation_state_digest = digest
             self.mark_remote_sync_dirty()
+            return True
         except Exception as exc:
             logger.debug("Save rotation_state warning: %s", exc)
+            return False
 
     def _load_rotation_state(self) -> bool:
         if not self.rotation_state_file.exists():
@@ -4027,6 +4513,51 @@ class CloudSessionManager:
             return True
         return False
 
+    async def _heal_manual_open_tabs(self, now: float) -> int:
+        healed = 0
+        for pane in list(self._panes.values()):
+            if not pane.initialized:
+                continue
+            if pane._ever_had_page and (pane.page is None or pane.page.is_closed()):
+                logger.warning(
+                    "Manual watchdog: closed/crashed page for %s — marking idle",
+                    pane.account_name,
+                )
+                pane.initialized = False
+                pane.background_sleep = False
+                pane.page = None
+                pane.context = None
+                pane.status = "idle"
+                healed += 1
+                continue
+            if pane.page is None:
+                continue
+            t = pane.lesson_timer
+            if t.has_lesson and not t.paused and not t.is_finished(now_mono=now):
+                raw_rem = int(round(max(0.0, float(t._sync_rem))))
+                if raw_rem > 0:
+                    if pane._last_observed_rem is None or raw_rem != pane._last_observed_rem:
+                        pane._last_observed_rem = raw_rem
+                        pane._last_rem_change_mono = now
+                    elif (
+                        (now - pane._last_rem_change_mono) >= self.watchdog_frozen_timer_sec
+                        and (now - pane._last_watchdog_reload_mono) >= 180.0
+                    ):
+                        logger.warning(
+                            "Manual watchdog: countdown frozen at %ds for %s (%s) — reloading slide",
+                            raw_rem,
+                            pane.account_name,
+                            pane.account_id,
+                        )
+                        pane._last_watchdog_reload_mono = now
+                        pane._last_rem_change_mono = now
+                        try:
+                            await pane.navigate("reload")
+                        except Exception:
+                            pass
+                        healed += 1
+        return healed
+
     async def _heal_stuck_open_tabs_unlocked(self, now: float) -> int:
         if not self._rotation_active:
             return 0
@@ -4155,6 +4686,11 @@ class CloudSessionManager:
                 raw_rem = int(round(max(0.0, float(t._sync_rem))))
                 if raw_rem > 0:
                     if pane._last_observed_rem is None or raw_rem != pane._last_observed_rem:
+                        if (
+                            pane._last_observed_rem is not None
+                            and raw_rem < pane._last_observed_rem
+                        ):
+                            self._rotation_retry_counts.pop(pane.account_id, None)
                         pane._last_observed_rem = raw_rem
                         pane._last_rem_change_mono = now
                     elif (
@@ -4343,7 +4879,7 @@ class CloudSessionManager:
                             and not self._stop_event.is_set()
                             and pane.state_file.exists()
                         ):
-                            asyncio.create_task(
+                            self._spawn_aux_task(
                                 self.sync_student_course_progress(pane.account_id),
                                 name=f"EcoTekSyncPct_{pane.account_id}",
                             )
@@ -5476,6 +6012,7 @@ class CloudSessionManager:
         pane = self._panes.get(acc_id)
         if pane is not None:
             await pane.sleep_tab(mode="deep")
+            pane._last_saved_storage_json = ""
             try:
                 if pane.state_file.exists():
                     pane.state_file.unlink()
@@ -5688,6 +6225,7 @@ class CloudSessionManager:
             pane = self._panes.get(rid)
             if pane is not None:
                 await pane.sleep_tab(mode="deep")
+                pane._last_saved_storage_json = ""
                 try:
                     if pane.state_file.exists():
                         pane.state_file.unlink()

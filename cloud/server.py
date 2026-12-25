@@ -57,15 +57,35 @@ def _set_auth_cookie(response: Response, token: str, is_https: bool = False) -> 
     )
 
 
-async def _read_json_body(request: Request) -> dict[str, Any]:
+async def _read_json_body_limited(
+    request: Request, max_bytes: int
+) -> tuple[dict[str, Any], bool]:
+    cl_raw = (request.headers.get("content-length") or "").strip()
+    if cl_raw:
+        try:
+            if int(cl_raw) > max_bytes:
+                return ({}, True)
+        except ValueError:
+            pass
     try:
-        raw = await request.body()
-        if not raw:
-            return {}
-        parsed = json.loads(raw.decode("utf-8"))
-        return parsed if isinstance(parsed, dict) else {}
+        buf = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                return ({}, True)
+        if not buf:
+            return ({}, False)
+        parsed = json.loads(buf.decode("utf-8"))
+        return (parsed if isinstance(parsed, dict) else {}, False)
     except Exception:
-        return {}
+        return ({}, False)
+
+
+async def _read_json_body(request: Request) -> dict[str, Any]:
+    data, too_large = await _read_json_body_limited(request, 2 * 1024 * 1024)
+    return {} if too_large else data
 
 
 def create_app(
@@ -162,6 +182,12 @@ def create_app(
 
     @app.api_route("/healthz", methods=["GET", "HEAD"])
     async def healthz(request: Request) -> Response:
+        if hasattr(mgr, "check_health"):
+            payload = mgr.check_health()
+            code = 200 if payload.get("ok", True) else 503
+            if request.method == "HEAD":
+                return Response(status_code=code, headers=_NO_STORE_HEADERS)
+            return JSONResponse(payload, status_code=code, headers=_NO_STORE_HEADERS)
         if request.method == "HEAD":
             return Response(status_code=200, headers=_NO_STORE_HEADERS)
         if (
@@ -1029,7 +1055,32 @@ def create_app(
         ok, cookie_tok = _check_auth(request)
         if not ok:
             return _json({"error": "unauthorized"}, status_code=401)
-        body = await _read_json_body(request)
+        try:
+            max_ocr_mb = max(1, int(os.environ.get("ECOTEK_MAX_OCR_BODY_MB", "24") or "24"))
+        except ValueError:
+            max_ocr_mb = 24
+        try:
+            max_ocr_bytes = max(
+                1024,
+                int(
+                    os.environ.get(
+                        "ECOTEK_MAX_OCR_BODY_BYTES", str(max_ocr_mb * 1024 * 1024)
+                    )
+                ),
+            )
+        except ValueError:
+            max_ocr_bytes = max_ocr_mb * 1024 * 1024
+        body, too_large = await _read_json_body_limited(request, max_ocr_bytes)
+        if too_large:
+            return _json(
+                {
+                    "ok": False,
+                    "error": "payload_too_large",
+                    "message": "Tổng dung lượng ảnh gửi lên quá lớn. Hãy chia nhỏ số ảnh rồi quét lại.",
+                },
+                status_code=413,
+                cookie_tok=cookie_tok,
+            )
         raw_images = body.get("images") or []
         if not isinstance(raw_images, list) or not raw_images:
             return _json({"ok": False, "error": "missing_images"}, status_code=400)

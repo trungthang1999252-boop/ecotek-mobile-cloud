@@ -7,6 +7,7 @@ import base64
 import http.cookiejar
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import shutil
 import socket
@@ -36,7 +37,12 @@ def _configure_logging(data_dir: Path) -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         handlers=[
             logging.StreamHandler(),
-            logging.FileHandler(log_path, encoding="utf-8"),
+            RotatingFileHandler(
+                log_path,
+                maxBytes=4 * 1024 * 1024,
+                backupCount=3,
+                encoding="utf-8",
+            ),
         ],
         force=True,
     )
@@ -288,11 +294,13 @@ def _run_smoke_test() -> int:
             },
         )
         logged_in = False
-        for _ in range(20):
+        for _ in range(25):
             time.sleep(0.4)
             st2 = _req("GET", "/api/state")
-            first = (st2.get("accounts") or [{}])[0]
-            if first.get("cccd") == "038095001234" and first.get("login_status") == "logged_in":
+            if any(
+                a.get("cccd") == "038095001234" and a.get("login_status") == "logged_in"
+                for a in (st2.get("accounts") or [])
+            ):
                 logged_in = True
                 break
         result["apply_login_ok"] = bool(apply_r.get("ok") and logged_in)
@@ -325,6 +333,14 @@ def _run_smoke_test() -> int:
         srv_thread.join(timeout=6.0)
         dummy_srv.shutdown()
         dummy_srv.server_close()
+        root_logger = logging.getLogger()
+        for h in list(root_logger.handlers):
+            if isinstance(h, logging.FileHandler):
+                root_logger.removeHandler(h)
+                try:
+                    h.close()
+                except Exception:
+                    pass
         shutil.rmtree(tmp_dir, ignore_errors=True)
         print(json.dumps(result, ensure_ascii=False, indent=2))
 

@@ -5214,6 +5214,349 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    async def test_render_healthz_liveness_and_bg_loop_respawn(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_health_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            mgr.health_stale_threshold_sec = 30.0
+            # Keep background loop alive in uvicorn's loop without touching it across loops
+            app = create_app(data_dir=tmp, access_token="tok_hz_live", manager=mgr)
+            port = _free_port()
+            cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+            srv = uvicorn.Server(cfg)
+            th = threading.Thread(target=srv.run, daemon=True)
+            th.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # Wait for server to bind and start mgr._bg_task
+                for _ in range(40):
+                    try:
+                        with urllib.request.urlopen(f"{base}/healthz", timeout=1) as r:
+                            if r.status == 200:
+                                break
+                    except Exception:
+                        time.sleep(0.05)
+
+                # Make the live background loop heartbeat appear stale
+                self.assertIsNotNone(mgr._bg_task)
+                self.assertFalse(mgr._bg_task.done())
+                mgr._last_bg_heartbeat_mono = time.monotonic() - 120.0
+
+                # GET /healthz must return 503 bg_loop_stale
+                with self.assertRaises(urllib.error.HTTPError) as ctx_get:
+                    urllib.request.urlopen(f"{base}/healthz", timeout=2)
+                self.assertEqual(ctx_get.exception.code, 503)
+                body_stale = json.loads(ctx_get.exception.read().decode("utf-8"))
+                self.assertFalse(body_stale["ok"])
+                self.assertEqual(body_stale["status"], "bg_loop_stale")
+
+                # HEAD /healthz must also return 503
+                head_req = urllib.request.Request(f"{base}/healthz", method="HEAD")
+                with self.assertRaises(urllib.error.HTTPError) as ctx_head:
+                    urllib.request.urlopen(head_req, timeout=2)
+                self.assertEqual(ctx_head.exception.code, 503)
+
+                # Fresh heartbeat returns 200 ok
+                mgr._last_bg_heartbeat_mono = time.monotonic()
+                with urllib.request.urlopen(f"{base}/healthz", timeout=2) as r:
+                    self.assertEqual(r.status, 200)
+                    body_ok = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(body_ok["ok"])
+                    self.assertEqual(body_ok["status"], "ok")
+            finally:
+                srv.should_exit = True
+                th.join(timeout=5.0)
+
+            # Dead _bg_task while not stopped must auto-respawn
+            done_task = asyncio.create_task(asyncio.sleep(0))
+            await done_task
+            mgr._bg_task = done_task
+            mgr._stop_event.clear()
+            res = mgr.check_health()
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["status"], "bg_loop_respawned")
+            self.assertIsNot(mgr._bg_task, done_task)
+            self.assertFalse(mgr._bg_task.done())
+            mgr._stop_event.set()
+            mgr._bg_task.cancel()
+            try:
+                await mgr._bg_task
+            except asyncio.CancelledError:
+                pass
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_ocr_payload_size_guard_returns_413(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_ocr_cap_"))
+        try:
+            mgr = _FakeCloudManager(tmp)
+            app = create_app(data_dir=tmp, access_token="tok_ocr_cap", manager=mgr)
+            port = _free_port()
+            cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+            srv = uvicorn.Server(cfg)
+            th = threading.Thread(target=srv.run, daemon=True)
+            th.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                for _ in range(40):
+                    try:
+                        with urllib.request.urlopen(f"{base}/healthz", timeout=1):
+                            break
+                    except Exception:
+                        time.sleep(0.05)
+
+                oversized = json.dumps({"images": [{"name": "a.jpg", "data_b64": "A" * 2500}]}).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{base}/api/cccd/scan",
+                    data=oversized,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Auth-Token": "tok_ocr_cap",
+                    },
+                    method="POST",
+                )
+                with mock.patch.dict("os.environ", {"ECOTEK_MAX_OCR_BODY_BYTES": "1024"}, clear=False):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                        urllib.request.urlopen(req, timeout=3)
+                self.assertEqual(ctx_err.exception.code, 413)
+                payload = json.loads(ctx_err.exception.read().decode("utf-8"))
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["error"], "payload_too_large")
+            finally:
+                srv.should_exit = True
+                th.join(timeout=5.0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    async def test_wedged_renderer_timeout_resets_context_and_requeues(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_wedge_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            acc = mgr.store.accounts[0]
+            pane = mgr._panes[acc.id]
+            slide_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-5-505"
+            closed = {"count": 0}
+
+            class _FakeCtx:
+                async def close(self) -> None:
+                    closed["count"] += 1
+
+            class _FakePage:
+                url = slide_url
+
+                def is_closed(self) -> bool:
+                    return False
+
+                async def title(self) -> str:
+                    return "Bài 5 | EcoTek"
+
+                async def evaluate(self, _script: str, *_args):
+                    raise asyncio.TimeoutError("simulated hung renderer")
+
+            pane.initialized = True
+            pane.context = _FakeCtx()  # type: ignore[assignment]
+            pane.page = _FakePage()  # type: ignore[assignment]
+            pane.current_url = slide_url
+            pane.last_url = slide_url
+            mgr._rotation_active = True
+            mgr._rotation_queue = []
+
+            # First 2 timeouts keep context open
+            await pane._refresh_meta_and_timer_unlocked()
+            self.assertTrue(pane.initialized)
+            self.assertEqual(pane._consecutive_eval_timeouts, 1)
+            await pane._refresh_meta_and_timer_unlocked()
+            self.assertTrue(pane.initialized)
+            self.assertEqual(pane._consecutive_eval_timeouts, 2)
+
+            # 3rd timeout resets context, saves resume_lesson_url, and prepends to queue
+            await pane._refresh_meta_and_timer_unlocked()
+            self.assertFalse(pane.initialized)
+            self.assertEqual(closed["count"], 1)
+            self.assertEqual(pane.resume_lesson_url, slide_url)
+            self.assertTrue(pane._ever_had_page)
+            self.assertEqual(mgr._rotation_queue[0], acc.id)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    async def test_garbage_collector_and_write_deduplication(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_gc_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            acc = mgr.store.accounts[0]
+            pane = mgr._panes[acc.id]
+
+            active_file = pane.state_file
+            active_file.parent.mkdir(parents=True, exist_ok=True)
+            active_file.write_text('{"cookies":[]}', encoding="utf-8")
+
+            orphan_file = mgr.sessions_dir / "acc_ghost999.json"
+            orphan_file.write_text('{"cookies":[]}', encoding="utf-8")
+            stale_sess_tmp = mgr.sessions_dir / "acc_x.json.tmp"
+            stale_sess_tmp.write_text("partial", encoding="utf-8")
+            stale_data_tmp = mgr.data_dir / "rotation_state.tmp"
+            stale_data_tmp.write_text("partial", encoding="utf-8")
+
+            stale_ocr_dir = Path(tempfile.mkdtemp(prefix="ecotek_ocr_testgc_"))
+            old_ts = time.time() - 3600.0
+            os.utime(orphan_file, (old_ts, old_ts))
+            os.utime(stale_sess_tmp, (old_ts, old_ts))
+            os.utime(stale_data_tmp, (old_ts, old_ts))
+            os.utime(stale_ocr_dir, (old_ts, old_ts))
+
+            mgr._rotation_retry_counts["ghost_acc"] = 1
+            mgr._rotation_retry_counts[acc.id] = 1
+            mgr._batch_login_retried.add("ghost_acc")
+            mgr._course_recheck_counts[("ghost_acc", "/slides/c1")] = 2
+            mgr._course_recheck_counts[(acc.id, "/slides/c1")] = 1
+
+            try:
+                stats = mgr.cleanup_runtime_garbage(max_temp_age_sec=1800.0)
+                self.assertEqual(stats["orphan_sessions"], 1)
+                self.assertGreaterEqual(stats["stale_temp"], 3)
+                self.assertEqual(stats["stale_keys"], 3)
+                self.assertTrue(active_file.exists())
+                self.assertFalse(orphan_file.exists())
+                self.assertFalse(stale_sess_tmp.exists())
+                self.assertFalse(stale_data_tmp.exists())
+                self.assertFalse(stale_ocr_dir.exists())
+                self.assertNotIn("ghost_acc", mgr._rotation_retry_counts)
+                self.assertIn(acc.id, mgr._rotation_retry_counts)
+                self.assertNotIn("ghost_acc", mgr._batch_login_retried)
+                self.assertNotIn(("ghost_acc", "/slides/c1"), mgr._course_recheck_counts)
+                self.assertIn((acc.id, "/slides/c1"), mgr._course_recheck_counts)
+            finally:
+                shutil.rmtree(stale_ocr_dir, ignore_errors=True)
+
+            # Deduplication on save_storage_state
+            storage_payload = {"cookies": [{"name": "sid", "value": "v1"}]}
+
+            class _StateCtx:
+                async def storage_state(self):
+                    return storage_payload
+
+            pane.initialized = True
+            pane.context = _StateCtx()  # type: ignore[assignment]
+            self.assertTrue(await pane.save_storage_state(skip_if_unchanged=True))
+            self.assertFalse(await pane.save_storage_state(skip_if_unchanged=True))
+            storage_payload = {"cookies": [{"name": "sid", "value": "v2"}]}
+            self.assertTrue(await pane.save_storage_state(skip_if_unchanged=True))
+
+            # Deduplication on _save_rotation_state
+            self.assertTrue(mgr._save_rotation_state(skip_if_unchanged=True))
+            self.assertFalse(mgr._save_rotation_state(skip_if_unchanged=True))
+            mgr._rotation_round += 1
+            self.assertTrue(mgr._save_rotation_state(skip_if_unchanged=True))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    async def test_browser_recycling_retry_reset_and_manual_heal(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_recycle_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            acc = mgr.store.accounts[0]
+            pane = mgr._panes[acc.id]
+            slide_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-2-202"
+            closed_flags = {"browser": 0, "pw": 0}
+
+            class _FakeBrowser:
+                async def close(self) -> None:
+                    closed_flags["browser"] += 1
+
+            class _FakePw:
+                async def stop(self) -> None:
+                    closed_flags["pw"] += 1
+
+            class _FakePage:
+                def is_closed(self) -> bool:
+                    return False
+
+            async def _fake_sleep(mode: str = "auto", close_browser_if_idle: bool = True):
+                pane.initialized = False
+                pane.page = None
+                return (True, "deep")
+
+            pane.initialized = True
+            pane.page = _FakePage()  # type: ignore[assignment]
+            pane.current_url = slide_url
+            pane.last_url = slide_url
+            pane.sleep_tab = _fake_sleep  # type: ignore[method-assign]
+            now_m = 5000.0
+            pane.lesson_timer.update_from_probe(
+                {
+                    "found": True,
+                    "source": "ect_countdown",
+                    "paused": False,
+                    "remaining_sec": 30,
+                },
+                now_mono=now_m,
+            )
+            self.assertTrue(pane.lesson_timer.has_lesson)
+
+            mgr._browser = _FakeBrowser()  # type: ignore[assignment]
+            mgr._playwright = _FakePw()  # type: ignore[assignment]
+            mgr._browser_launched_mono = 100.0
+            mgr.browser_max_age_sec = 3600.0
+            mgr._rotation_active = True
+            mgr._rotation_queue = []
+
+            # Defer recycling when remaining time <= 45s
+            with mock.patch("cloud.session_manager.detect_memory_limits", return_value=(200, 512)):
+                rec_defer = await mgr.maybe_recycle_browser(now_mono=now_m)
+            self.assertFalse(rec_defer)
+            self.assertEqual(closed_flags["browser"], 0)
+
+            # Watchdog clears retry allowance on genuine downward countdown progress
+            mgr._rotation_retry_counts[acc.id] = 1
+            pane.lesson_timer.update_from_probe(
+                {
+                    "found": True,
+                    "source": "ect_countdown",
+                    "paused": False,
+                    "remaining_sec": 120,
+                },
+                now_mono=now_m,
+            )
+            await mgr._heal_stuck_open_tabs_unlocked(now_m)
+            self.assertIn(acc.id, mgr._rotation_retry_counts)
+            pane.lesson_timer.update_from_probe(
+                {
+                    "found": True,
+                    "source": "ect_countdown",
+                    "paused": False,
+                    "remaining_sec": 110,
+                },
+                now_mono=now_m + 10.0,
+            )
+            await mgr._heal_stuck_open_tabs_unlocked(now_m + 10.0)
+            self.assertNotIn(acc.id, mgr._rotation_retry_counts)
+
+            # Now remaining time > 45s and browser is past max age -> recycles cleanly
+            with mock.patch("cloud.session_manager.detect_memory_limits", return_value=(200, 512)):
+                rec_ok = await mgr.maybe_recycle_browser(now_mono=now_m + 10.0)
+            self.assertTrue(rec_ok)
+            self.assertEqual(closed_flags["browser"], 1)
+            self.assertEqual(closed_flags["pw"], 1)
+            self.assertIsNone(mgr._browser)
+            self.assertEqual(pane.resume_lesson_url, slide_url)
+            self.assertEqual(mgr._rotation_queue[0], acc.id)
+
+            # Manual watchdog frees crashed/closed page outside rotation
+            class _ClosedPage:
+                def is_closed(self) -> bool:
+                    return True
+
+            mgr._rotation_active = False
+            pane.initialized = True
+            pane._ever_had_page = True
+            pane.page = _ClosedPage()  # type: ignore[assignment]
+            healed = await mgr._heal_manual_open_tabs(now_m + 20.0)
+            self.assertEqual(healed, 1)
+            self.assertFalse(pane.initialized)
+            self.assertEqual(pane.status, "idle")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

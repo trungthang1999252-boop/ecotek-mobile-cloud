@@ -6,6 +6,11 @@ services:
       - "7860:7860"
     shm_size: "512m"
     restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     volumes:
       - ./cloud_data:/app/cloud_data
     environment:

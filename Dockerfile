@@ -39,4 +39,7 @@ USER user
 
 EXPOSE 7860
 
+HEALTHCHECK --interval=60s --timeout=10s --start-period=45s --retries=3 \
+  CMD python -c "import os,sys,urllib.request; p=os.environ.get('PORT','7860'); r=urllib.request.urlopen(f'http://127.0.0.1:{p}/healthz',timeout=8); sys.exit(0 if r.status==200 else 1)"
+
 CMD ["sh", "-c", "exec python cloud_app.py --host 0.0.0.0 --port ${PORT:-7860}"]
