@@ -585,6 +585,14 @@ def create_app(
         )
         return _json(res, cookie_tok=cookie_tok)
 
+    @app.post("/api/auto_resume")
+    async def api_auto_resume(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        res = await mgr.auto_resume_if_needed() if hasattr(mgr, "auto_resume_if_needed") else {"ok": True, "action": "unsupported"}
+        return _json(res, cookie_tok=cookie_tok)
+
     @app.post("/api/lesson_switch")
     async def api_lesson_switch(request: Request) -> JSONResponse:
         ok, cookie_tok = _check_auth(request)

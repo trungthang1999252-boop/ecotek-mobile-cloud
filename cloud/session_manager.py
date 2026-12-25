@@ -939,7 +939,10 @@ class CloudBrowserPane:
             return "/web/login" not in cur_low
 
         resolved = self.course_list.resolve_navigation_target(
-            clean, title, enter_first_lesson=enter_first_lesson
+            clean,
+            title,
+            enter_first_lesson=enter_first_lesson,
+            completed_lesson_paths=self.completed_lesson_paths,
         )
         nav_target = resolved["url"] or clean
         ok = await self.navigate("goto", nav_target)
@@ -978,7 +981,19 @@ class CloudBrowserPane:
                     course_title=resolved["course_title"] or title,
                     first_lesson_url=first_url,
                 )
-                if not first_url and lessons_raw and isinstance(lessons_raw[0], dict):
+                self._absorb_ecotek_completed_flags()
+                match_probe = self.course_list.find_matching_course(
+                    clean, resolved["course_title"] or title
+                )
+                nxt_ls_probe = (
+                    match_probe.next_uncompleted_lesson(self.completed_lesson_paths)
+                    if match_probe is not None
+                    else None
+                )
+                if nxt_ls_probe is not None and is_lesson_slide_url(nxt_ls_probe.url):
+                    first_url = nxt_ls_probe.url
+                    first_title = nxt_ls_probe.title
+                elif not first_url and lessons_raw and isinstance(lessons_raw[0], dict):
                     first_url = normalize_course_url(lessons_raw[0].get("url") or "")
                     if not first_title:
                         first_title = str(lessons_raw[0].get("title") or "").strip()
@@ -1548,6 +1563,7 @@ class CloudSessionManager:
         self._completed_course_paths: set[str] = set()
         self._pending_resume_after_login: bool = False
         self._pending_autopilot_after_login: bool = False
+        self._user_paused_rotation: bool = False
         self._panes: dict[str, CloudBrowserPane] = {}
         self._batch_login_queue: list[tuple[str, str]] = []
         self._sync_panes_from_store()
@@ -2154,6 +2170,7 @@ class CloudSessionManager:
     ) -> dict[str, Any]:
         if not isinstance(checkpoint, dict):
             return {"ok": False, "error": "invalid_checkpoint"}
+        self._user_paused_rotation = False
 
         raw_students = checkpoint.get("students")
         restored_students = 0
@@ -2456,6 +2473,7 @@ class CloudSessionManager:
         if auto_next_course is not None:
             self.auto_rotate_next_course = bool(auto_next_course)
         if not self.auto_rotate_enabled:
+            self._user_paused_rotation = True
             self._rotation_active = False
             self._rotation_queue.clear()
             self._rotation_participants.clear()
@@ -2467,6 +2485,7 @@ class CloudSessionManager:
         return self.get_rotation_state()
 
     def stop_auto_rotation(self) -> dict[str, Any]:
+        self._user_paused_rotation = True
         self._rotation_active = False
         self._rotation_queue.clear()
         self._rotation_participants.clear()
@@ -2478,6 +2497,7 @@ class CloudSessionManager:
         return self.get_rotation_state()
 
     async def start_auto_rotation_now(self) -> dict[str, Any]:
+        self._user_paused_rotation = False
         self.auto_rotate_enabled = True
         self._prune_rotation_ids()
         open_panes: list[CloudBrowserPane] = []
@@ -2566,6 +2586,7 @@ class CloudSessionManager:
                         "path": cp,
                         "url": c.url,
                         "title": c.title,
+                        "progress_pct": c.progress_pct,
                         "completed": bool(c.completed),
                         "lessons": [ls.to_dict() for ls in c.lessons],
                         "first_lesson_url": c.first_lesson_url,
@@ -2595,6 +2616,7 @@ class CloudSessionManager:
                     break
 
         reordered = catalog[start_idx:] + catalog[:start_idx]
+        candidates: list[dict[str, Any]] = []
         for item in reordered:
             if item["path"] in visited or item["completed"]:
                 continue
@@ -2602,13 +2624,22 @@ class CloudSessionManager:
                 item["path"] in p.completed_course_paths for p in participant_panes
             ):
                 continue
-            return {
-                "url": item["url"],
-                "title": item["title"],
-                "lessons": item["lessons"],
-                "first_lesson_url": item["first_lesson_url"],
-            }
-        return None
+            candidates.append(item)
+        if not candidates:
+            return None
+        # Prefer partially completed (in-progress) courses before 0% courses.
+        in_prog_c = [
+            it
+            for it in candidates
+            if it.get("progress_pct") is not None and 0 < int(it["progress_pct"]) < 100
+        ]
+        chosen = in_prog_c[0] if in_prog_c else candidates[0]
+        return {
+            "url": chosen["url"],
+            "title": chosen["title"],
+            "lessons": chosen["lessons"],
+            "first_lesson_url": chosen["first_lesson_url"],
+        }
 
     async def _try_advance_next_course_unlocked(
         self, now: float
@@ -3600,10 +3631,20 @@ class CloudSessionManager:
                 todo_panes: list[CloudBrowserPane] = []
                 if not is_index:
                     for p in ordered_panes:
+                        m_done = (
+                            p.course_list.find_matching_course(clean, title)
+                            if target_cp
+                            else None
+                        )
+                        all_lessons_done = bool(
+                            m_done is not None
+                            and m_done.lessons
+                            and m_done.next_uncompleted_lesson(p.completed_lesson_paths) is None
+                        )
                         is_done = bool(
                             (target_cp and target_cp in p.completed_course_paths)
                             or (target_lp and target_lp in p.completed_lesson_paths)
-                            or (first_lp and first_lp in p.completed_lesson_paths)
+                            or all_lessons_done
                         )
                         if is_done:
                             already_done_panes.append(p)
@@ -3675,6 +3716,7 @@ class CloudSessionManager:
                 if not is_index and self.auto_rotate_enabled and (
                     waiting_panes or self.auto_rotate_next_lesson or self.auto_rotate_next_course
                 ):
+                    self._user_paused_rotation = False
                     self._rotation_active = True
                     self._rotation_action = "select_course"
                     self._rotation_target_url = clean
@@ -3999,6 +4041,33 @@ class CloudSessionManager:
         ]
         if not eligible:
             return {"ok": False, "reason": "no_eligible_accounts"}
+
+        # Priority 1: Resume any students who already have an interrupted lesson URL.
+        resume_panes = [
+            p
+            for p in eligible
+            if p.resume_lesson_url
+            and is_lesson_slide_url(p.resume_lesson_url)
+            and canonical_course_path(p.resume_lesson_url) not in p.completed_lesson_paths
+        ]
+        if resume_panes:
+            self._user_paused_rotation = False
+            self._rotation_active = True
+            self._rotation_action = "resume"
+            self._rotation_participants = [p.account_id for p in eligible]
+            ordered_q = [p.account_id for p in resume_panes if not p.initialized]
+            for p in eligible:
+                if not p.initialized and p.account_id not in ordered_q:
+                    ordered_q.append(p.account_id)
+            self._rotation_queue = ordered_q
+            self._rotation_total = len(eligible)
+            self._rotation_round = max(1, self._rotation_round)
+            self._rotation_round_progressed = True
+            self._rotation_finished_all = False
+            self._save_rotation_state()
+            return await self.run_auto_rotation_step()
+
+        # Priority 2: Discover courses & lessons, prioritize in-progress course, skip completed lessons.
         has_catalog = any(bool(p.course_list.courses) for p in eligible)
         if not has_catalog:
             try:
@@ -4008,6 +4077,11 @@ class CloudSessionManager:
         nxt = self._pick_next_course_for_rotation([p.account_id for p in eligible])
         if nxt is None:
             return {"ok": True, "finished_all": True}
+        if not nxt.get("lessons"):
+            try:
+                await self.fetch_course_lessons(eligible[0].account_id, nxt["url"])
+            except Exception:
+                pass
         return await self.select_course(
             "all",
             nxt["url"],
@@ -4015,6 +4089,40 @@ class CloudSessionManager:
             apply_all=True,
             enter_first_lesson=True,
         )
+
+    async def auto_resume_if_needed(self) -> dict[str, Any]:
+        if self._user_paused_rotation:
+            return {"ok": True, "action": "user_paused"}
+        if self._rotation_active or self._batch_login_queue:
+            return {"ok": True, "action": "already_running"}
+
+        queued_login: list[str] = []
+        for acc in self.store.accounts:
+            pane = self._panes.get(acc.id)
+            if pane is None:
+                continue
+            digits = "".join(ch for ch in str(acc.effective_cccd or "") if ch.isdigit())
+            if (
+                len(digits) == 12
+                and not pane.initialized
+                and not pane.state_file.exists()
+                and pane.login_status not in ("logged_in", "queued", "logging_in", "captcha")
+            ):
+                pane.login_status = "queued"
+                pane.login_error = ""
+                self._batch_login_queue.append((acc.id, digits))
+                queued_login.append(acc.id)
+
+        if queued_login:
+            self._pending_autopilot_after_login = True
+            self._ensure_batch_login_worker()
+            return {"ok": True, "action": "queued_login", "count": len(queued_login)}
+
+        if self.auto_rotate_enabled and not self._rotation_finished_all:
+            res = await self.auto_pilot_start_if_idle()
+            return {"ok": True, "action": "resumed_learning", "detail": res}
+
+        return {"ok": True, "action": "idle"}
 
     async def apply_cccd_batch(
         self,
@@ -4062,6 +4170,7 @@ class CloudSessionManager:
                 queued_ids.append(acc.id)
             if queued_ids:
                 if auto_start_learning:
+                    self._user_paused_rotation = False
                     self._pending_autopilot_after_login = True
                 self._ensure_batch_login_worker()
 

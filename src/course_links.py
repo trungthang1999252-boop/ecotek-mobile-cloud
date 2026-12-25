@@ -222,6 +222,20 @@ class CourseItem:
                 return self.lessons[0].url
         return self.url
 
+    def next_uncompleted_lesson(
+        self, completed_paths: Optional[set[str]] = None
+    ) -> Optional[LessonItem]:
+        """Return the first lesson not marked completed on EcoTek or in completed_paths."""
+        done = completed_paths or set()
+        for ls in self.lessons:
+            if ls.completed:
+                continue
+            lp = _canonical_course_path(ls.url)
+            if lp and lp in done:
+                continue
+            return ls
+        return None
+
     def find_matching_lesson(
         self, target_url: str, target_title: str = ""
     ) -> Optional[LessonItem]:
@@ -534,6 +548,7 @@ class CourseListState:
         target_url: str,
         target_title: str = "",
         enter_first_lesson: bool = True,
+        completed_lesson_paths: Optional[set[str]] = None,
     ) -> dict:
         """Resolve a course/lesson URL into the actual navigation URL and metadata."""
         clean = normalize_course_url(target_url)
@@ -573,6 +588,17 @@ class CourseListState:
                 else str(target_title or "").strip()
             )
             if enter_first_lesson and match is not None:
+                if completed_lesson_paths is not None:
+                    nxt_ls = match.next_uncompleted_lesson(completed_lesson_paths)
+                    if nxt_ls is not None and is_lesson_slide_url(nxt_ls.url):
+                        return {
+                            "url": nxt_ls.url,
+                            "course_url": c_url,
+                            "course_title": c_title,
+                            "lesson_url": nxt_ls.url,
+                            "lesson_title": nxt_ls.title,
+                            "needs_first_lesson_probe": False,
+                        }
                 first_url = match.preferred_entry_url(enter_first_lesson=True)
                 if first_url and is_lesson_slide_url(first_url):
                     first_title = match.lessons[0].title if match.lessons else ""

@@ -1019,12 +1019,32 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           saveLocalBackupFromState(state.accounts, state.learning_checkpoint);
           syncUpdateNotice(state.ui_version);
           renderUI();
-          if (!autoRestoredAttempted && !restoreBusy && isDefaultPlaceholderAccounts(state.accounts)) {
-            const bk = loadLocalBackup();
-            if (bk && bk.entries && bk.entries.length > 0) {
-              autoRestoredAttempted = true;
-              showToast("🤖 Cloud vừa khởi động lại — đang tự khôi phục, đăng nhập & học tiếp...");
-              restoreFromLocalBackup(true);
+          if (!autoUpdateScheduled && !autoRestoredAttempted && !restoreBusy) {
+            if (isDefaultPlaceholderAccounts(state.accounts)) {
+              const bk = loadLocalBackup();
+              if (bk && bk.entries && bk.entries.length > 0) {
+                autoRestoredAttempted = true;
+                showToast("🤖 Cloud vừa khởi động lại — đang tự khôi phục, đăng nhập & học tiếp...");
+                restoreFromLocalBackup(true);
+              }
+            } else {
+              const rot = state.auto_rotate || {};
+              const anyLogging = (state.accounts || []).some(a => a.login_status === "queued" || a.login_status === "logging_in");
+              const needsLogin = (state.accounts || []).some(a => {
+                const d = String(a.cccd || "").replace(/\\D+/g, "");
+                return d.length === 12 && !a.initialized && !a.has_saved_session && !a.logged_in && !a.login_status;
+              });
+              const cp = state.learning_checkpoint || {};
+              const hasPendingCp = checkpointHasProgress(cp) && !rot.active && !rot.finished_all;
+              if (!rot.active && !rot.finished_all && !anyLogging && (needsLogin || hasPendingCp)) {
+                autoRestoredAttempted = true;
+                apiPost("/api/auto_resume", {}).then(r => {
+                  if (r && (r.action === "queued_login" || r.action === "resumed_learning")) {
+                    showToast("🤖 Đang tự động đăng nhập & tiếp tục phần học còn dang dở...");
+                    loadState();
+                  }
+                });
+              }
             }
           }
           if (!autoWokeOnce) {

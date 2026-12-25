@@ -3719,6 +3719,96 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    async def test_auto_resume_detects_in_progress_course_and_skips_completed_lessons_on_reload(self) -> None:
+        from fastapi.testclient import TestClient
+
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_ar_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            mgr.low_mem = False
+            mgr.max_open_tabs = 2
+            mgr.auto_rotate_enabled = True
+            entries = [
+                ("HV 1", "052205000401"),
+                ("HV 2", "052205000402"),
+            ]
+            await mgr.apply_cccd_batch(entries, remove_empty_placeholders=True, auto_login=False)
+
+            c0_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-da-xong-0"
+            c1_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-dang-do-1"
+            c2_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-chua-hoc-2"
+            c1_ls1 = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/c1-bai-1-401"
+            c1_ls2 = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/c1-bai-2-402"
+            c1_ls3 = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/c1-bai-3-403"
+
+            nav_urls: list[str] = []
+            for p in mgr._panes.values():
+                async def _fake_login(cccd: str, _p=p) -> str:
+                    _p.login_status = "logged_in"
+                    _p.initialized = False
+                    return "logged_in"
+
+                async def _fake_refresh(_p=p) -> dict:
+                    _p.course_list.update_from_payload(
+                        {
+                            "status": "ready",
+                            "logged_in": True,
+                            "courses": [
+                                {"title": "Môn 2 chưa học", "url": c2_url, "progress_pct": 0, "completed": False, "lessons": []},
+                                {"title": "Môn 0 đã xong", "url": c0_url, "progress_pct": 100, "completed": True, "lessons": []},
+                                {"title": "Môn 1 đang dở", "url": c1_url, "progress_pct": 40, "completed": False, "lessons": []},
+                            ],
+                        }
+                    )
+                    _p._absorb_ecotek_completed_flags()
+                    return {"ok": True, "count": 3, "logged_in": True}
+
+                async def _fake_fetch(course_url: str, _p=p) -> dict:
+                    lessons = [
+                        {"title": "Bài 1", "url": c1_ls1, "completed": True},
+                        {"title": "Bài 2", "url": c1_ls2, "completed": True},
+                        {"title": "Bài 3 đang dở", "url": c1_ls3, "completed": False},
+                    ]
+                    _p.course_list.update_course_lessons(course_url, lessons, first_lesson_url=c1_ls1)
+                    _p._absorb_ecotek_completed_flags()
+                    return {"ok": True, "logged_in": True, "course_url": course_url, "first_lesson_url": c1_ls1, "lessons": lessons}
+
+                async def _fake_nav(action: str, url: str = "", _p=p) -> bool:
+                    nav_urls.append(str(url))
+                    _p.initialized = True
+                    _p.status = "ready"
+                    _p.current_url = url
+                    _p.last_url = url
+                    return True
+
+                p.start_auto_login = _fake_login  # type: ignore[method-assign]
+                p.refresh_courses = _fake_refresh  # type: ignore[method-assign]
+                p.fetch_course_lessons = _fake_fetch  # type: ignore[method-assign]
+                p.navigate = _fake_nav  # type: ignore[method-assign]
+
+            app = create_app(data_dir=tmp, access_token="tok_ar", manager=mgr)
+            client = TestClient(app)
+
+            r_html = client.get("/?token=tok_ar")
+            self.assertEqual(r_html.status_code, 200)
+            self.assertIn("/api/auto_resume", r_html.text)
+
+            r_ar = await mgr.auto_resume_if_needed()
+            self.assertEqual(r_ar["action"], "queued_login")
+            self.assertIsNotNone(mgr._batch_login_task)
+            await mgr._batch_login_task
+
+            # Must prioritize 40% in-progress Course 1 over 0% Course 2, AND HV1 jumps straight to Lesson 3 (skipping completed Lessons 1 & 2)!
+            self.assertEqual(len(nav_urls), 2)
+            self.assertEqual(nav_urls[0], c1_ls3)
+            self.assertIn(nav_urls[1], (c1_url, c1_ls3))
+
+            r_ar_http = client.post("/api/auto_resume", headers={"X-Auth-Token": "tok_ar"}, json={})
+            self.assertEqual(r_ar_http.status_code, 200)
+            self.assertTrue(r_ar_http.json()["ok"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
