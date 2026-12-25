@@ -37,6 +37,7 @@ from src.course_links import (
     canonical_course_path,
     is_course_channel_url,
     is_lesson_slide_url,
+    normalize_course_title_key,
     normalize_course_url,
     parse_course_lessons_payload,
     parse_courses_payload,
@@ -65,6 +66,36 @@ from src.scroll_pin import (
 )
 
 logger = logging.getLogger(__name__)
+
+_HTTP_ERROR_TITLE_RE = re.compile(
+    r"^\s*(?:401|403|404|500|502|503|504)\b|\b(?:403\s*\|\s*ecotek|access\s*denied|forbidden)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_lesson_completion(lessons: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a shallow copy of lesson dicts with completed=False for cross-student sharing."""
+    out: list[dict[str, Any]] = []
+    for ls in lessons or []:
+        if isinstance(ls, dict):
+            item = dict(ls)
+            item["completed"] = False
+            out.append(item)
+    return out
+
+
+def _strip_course_completion(courses: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a shallow copy of course dicts without per-student completion/progress."""
+    out: list[dict[str, Any]] = []
+    for c in courses or []:
+        if isinstance(c, dict):
+            item = dict(c)
+            item["completed"] = False
+            item["progress_pct"] = None
+            if isinstance(item.get("lessons"), list):
+                item["lessons"] = _strip_lesson_completion(item["lessons"])
+            out.append(item)
+    return out
 
 FRAME_CACHE_TTL = 0.08  # seconds
 VIEWPORT_WIDTH = 1024
@@ -507,6 +538,13 @@ class CloudBrowserPane:
         if self.lesson_timer.has_lesson:
             return True
         return is_lesson_slide_url(self.current_url)
+
+    def is_http_error_page(self) -> bool:
+        """Return True if the active page title indicates an HTTP error (e.g. 403 | EcoTek)."""
+        if not self.initialized or self.lesson_timer.has_lesson:
+            return False
+        title = str(self.page_title or "").strip()
+        return bool(title and _HTTP_ERROR_TITLE_RE.search(title))
 
     async def _detect_logged_in_dom_unlocked(self) -> bool:
         """Lightweight read-only DOM check for logged-in markers on non-login pages."""
@@ -1294,8 +1332,9 @@ class CloudBrowserPane:
                     self.last_url = self.current_url
                 self.page_title = await page.title()
                 self.status = "sleeping" if self.background_sleep else "ready"
-                self._no_timer_since_mono = None
-                self._no_timer_reloaded = False
+                if act != "reload":
+                    self._no_timer_since_mono = None
+                    self._no_timer_reloaded = False
                 self._last_observed_rem = None
                 self.invalidate_frame_cache()
             except Exception as exc:
@@ -2342,8 +2381,8 @@ class CloudSessionManager:
                     {
                         "url": c.url,
                         "title": c.title,
-                        "progress_pct": c.progress_pct,
-                        "completed": bool(c.completed),
+                        "progress_pct": None,
+                        "completed": False,
                         "first_lesson_url": c.first_lesson_url,
                     }
                 )
@@ -2491,13 +2530,14 @@ class CloudSessionManager:
                     self._completed_course_paths.add(cp)
             raw_catalog = ar.get("courses_catalog")
             if isinstance(raw_catalog, list) and raw_catalog:
+                clean_catalog = _strip_course_completion(raw_catalog)
                 for p in self._panes.values():
                     if not p.course_list.courses:
                         p.course_list.update_from_payload(
                             {
                                 "status": "ready",
                                 "logged_in": True,
-                                "courses": raw_catalog,
+                                "courses": clean_catalog,
                             }
                         )
 
@@ -3035,7 +3075,7 @@ class CloudSessionManager:
                 ):
                     pane.course_list.update_course_lessons(
                         target,
-                        self._rotation_shared_lessons,
+                        _strip_lesson_completion(self._rotation_shared_lessons),
                         course_title=eff_title,
                         first_lesson_url=self._rotation_shared_first_url,
                     )
@@ -3086,9 +3126,9 @@ class CloudSessionManager:
                         m_after = pane.course_list.find_matching_course(target, eff_title)
                         if m_after is not None and m_after.first_lesson_url:
                             self._rotation_shared_first_url = m_after.first_lesson_url
-                            self._rotation_shared_lessons = [
-                                ls.to_dict() for ls in m_after.lessons
-                            ]
+                            self._rotation_shared_lessons = _strip_lesson_completion(
+                                [ls.to_dict() for ls in m_after.lessons]
+                            )
             elif self._rotation_action == "switch_lesson":
                 prev_url = pane.last_url or pane.current_url
                 try:
@@ -3154,6 +3194,14 @@ class CloudSessionManager:
             if skipped_completed:
                 continue
 
+            if ok and pane.is_http_error_page():
+                recovered = await self._recover_from_http_error_unlocked(
+                    pane,
+                    self._rotation_target_title or self._rotation_current_course_title,
+                )
+                if not recovered:
+                    ok = False
+
             cur_low = (pane.current_url or "").strip().lower()
             if not ok or "/web/login" in cur_low:
                 if pane.initialized:
@@ -3214,6 +3262,79 @@ class CloudSessionManager:
                 len(self._rotation_queue),
             )
         return rotated_in
+
+    async def _recover_from_http_error_unlocked(
+        self, pane: CloudBrowserPane, preferred_title: str = ""
+    ) -> bool:
+        logger.warning(
+            "HTTP error page (%s) for %s on %s — refreshing student's own courses",
+            pane.page_title,
+            pane.account_name,
+            pane.current_url,
+        )
+        bad_url = canonical_course_path(pane.current_url)
+        pane.course_list.courses = []
+        try:
+            await pane.refresh_courses()
+        except Exception:
+            return False
+        if not pane.course_list.logged_in or "/web/login" in (pane.current_url or "").lower():
+            return False
+
+        own_course = (
+            pane.course_list.find_matching_course("", preferred_title)
+            if preferred_title
+            else None
+        )
+        if own_course is None and preferred_title:
+            pref_key = normalize_course_title_key(preferred_title)
+            if pref_key:
+                for c in pane.course_list.courses:
+                    if c.completed or (bad_url and canonical_course_path(c.url) == bad_url):
+                        continue
+                    c_key = normalize_course_title_key(c.title)
+                    if c_key and (pref_key in c_key or c_key in pref_key):
+                        own_course = c
+                        break
+        if own_course is None:
+            for c in pane.course_list.courses:
+                cp = canonical_course_path(c.url)
+                if (
+                    is_course_channel_url(c.url)
+                    and not c.completed
+                    and cp not in pane.completed_course_paths
+                    and (not bad_url or cp != bad_url)
+                ):
+                    own_course = c
+                    break
+        if own_course is None:
+            return False
+
+        try:
+            ok = bool(
+                await pane.select_course(
+                    own_course.url,
+                    title=own_course.title,
+                    enter_first_lesson=True,
+                )
+            )
+        except Exception:
+            return False
+        if (
+            ok
+            and not pane.is_http_error_page()
+            and "/web/login" not in (pane.current_url or "").lower()
+        ):
+            pane._no_timer_since_mono = None
+            pane._no_timer_reloaded = False
+            logger.info(
+                "Recovered %s from 403/error onto own course '%s' (%s)",
+                pane.account_name,
+                own_course.title,
+                pane.current_url,
+            )
+            return True
+        return False
 
     async def _heal_stuck_open_tabs_unlocked(self, now: float) -> int:
         if not self._rotation_active:
@@ -3279,6 +3400,61 @@ class CloudSessionManager:
                         ]
                 healed += 1
                 continue
+
+            # 2.5. HTTP error page (e.g. 403 | EcoTek): refresh own courses and recover once, else rotate out cleanly.
+            if pane.is_http_error_page():
+                if self._rotation_retry_counts.get(pane.account_id, 0) < 1:
+                    self._rotation_retry_counts[pane.account_id] = 1
+                    recovered = await self._recover_from_http_error_unlocked(
+                        pane,
+                        self._rotation_target_title or self._rotation_current_course_title,
+                    )
+                    if recovered:
+                        healed += 1
+                        continue
+                    if (
+                        "/web/login" in (pane.current_url or "").lower()
+                        or not pane.course_list.logged_in
+                    ):
+                        await pane.sleep_tab(mode="deep", close_browser_if_idle=False)
+                        if self._can_auto_relogin_pane(pane):
+                            try:
+                                re_st = await pane.start_auto_login(pane.account_cccd)
+                            except Exception:
+                                re_st = "error"
+                            if pane.initialized and not pane.is_active_learning_session():
+                                await pane.sleep_tab(
+                                    mode="deep", close_browser_if_idle=False
+                                )
+                            if re_st == "logged_in":
+                                self._rotation_queue = [
+                                    pane.account_id,
+                                    *[
+                                        aid
+                                        for aid in self._rotation_queue
+                                        if aid != pane.account_id
+                                    ],
+                                ]
+                        healed += 1
+                        continue
+                else:
+                    logger.warning(
+                        "Watchdog: %s still on error page (%s) after recovery — sleeping tab so rotation continues",
+                        pane.account_name,
+                        pane.page_title,
+                    )
+                    ok_s, mode_s = await pane.sleep_tab(
+                        mode="deep", close_browser_if_idle=False
+                    )
+                    if ok_s and mode_s == "deep":
+                        pane.resume_lesson_url = ""
+                        self._rotation_completed_ids.add(pane.account_id)
+                        self._rotation_queue = [
+                            aid for aid in self._rotation_queue if aid != pane.account_id
+                        ]
+                        self._save_rotation_state()
+                    healed += 1
+                    continue
 
             if pane.page is None:
                 continue
@@ -4063,11 +4239,12 @@ class CloudSessionManager:
         was_init = cand.initialized
         res = await cand.fetch_course_lessons(clean)
         if res.get("ok") and res.get("lessons"):
+            shared_clean = _strip_lesson_completion(res["lessons"])
             for p in self._panes.values():
                 if p is not cand:
                     p.course_list.update_course_lessons(
                         clean,
-                        res["lessons"],
+                        shared_clean,
                         first_lesson_url=str(res.get("first_lesson_url") or ""),
                     )
         if not was_init:
@@ -4140,7 +4317,9 @@ class CloudSessionManager:
                         m = p.course_list.find_matching_course(clean, title)
                         if m is not None and m.first_lesson_url:
                             shared_first_url = m.first_lesson_url
-                            shared_lessons = [ls.to_dict() for ls in m.lessons]
+                            shared_lessons = _strip_lesson_completion(
+                                [ls.to_dict() for ls in m.lessons]
+                            )
                             break
 
                 is_index = _is_courses_index_url(clean)
@@ -4227,7 +4406,9 @@ class CloudSessionManager:
                             m_after = pane.course_list.find_matching_course(target, eff_title)
                             if m_after is not None and m_after.first_lesson_url:
                                 shared_first_url = m_after.first_lesson_url
-                                shared_lessons = [ls.to_dict() for ls in m_after.lessons]
+                                shared_lessons = _strip_lesson_completion(
+                                    [ls.to_dict() for ls in m_after.lessons]
+                                )
                         if (
                             not is_index
                             and pane.account_id != self.store.active_account_id

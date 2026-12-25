@@ -4450,6 +4450,241 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    async def test_watchdog_recovers_403_onto_own_course_and_reload_does_not_reset_timer(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_403_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            mgr.low_mem = False
+            mgr.max_open_tabs = 3
+            mgr.auto_rotate_enabled = True
+            await mgr.apply_cccd_batch(
+                [
+                    ("HV Recover", "052205000951"),
+                    ("HV Stuck403", "052205000952"),
+                ],
+                remove_empty_placeholders=True,
+                auto_login=False,
+            )
+            p_rec, p_stuck = [mgr._panes[acc.id] for acc in mgr.store.accounts]
+            mgr._rotation_active = True
+            mgr._rotation_target_title = "[TT14] Pháp luật giao thông đường bộ"
+            mgr._rotation_participants = [p_rec.account_id, p_stuck.account_id]
+            mgr._rotation_queue = []
+
+            class _FakePage403:
+                def __init__(self, url: str, title: str) -> None:
+                    self.url = url
+                    self._title = title
+
+                def is_closed(self) -> bool:
+                    return False
+
+                async def reload(self, **_kw) -> None:
+                    return None
+
+                async def goto(self, url: str, **_kw) -> None:
+                    self.url = url
+
+                async def title(self) -> str:
+                    return self._title
+
+            # 1. navigate("reload") must NOT reset _no_timer_since_mono / _no_timer_reloaded
+            p_rec.initialized = True
+            p_rec.page = _FakePage403(
+                "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/foreign-1",
+                "403 | EcoTek",
+            )  # type: ignore[assignment]
+            p_rec.current_url = p_rec.page.url
+            p_rec.page_title = "403 | EcoTek"
+            p_rec._no_timer_since_mono = 500.0
+            p_rec._no_timer_reloaded = True
+            p_rec._refresh_meta_and_timer = mock.AsyncMock()  # type: ignore[method-assign]
+            await p_rec.navigate("reload")
+            self.assertEqual(p_rec._no_timer_since_mono, 500.0)
+            self.assertTrue(p_rec._no_timer_reloaded)
+
+            # navigate("goto", ...) MUST reset them
+            await p_rec.navigate("goto", "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/own-1")
+            self.assertIsNone(p_rec._no_timer_since_mono)
+            self.assertFalse(p_rec._no_timer_reloaded)
+
+            # 2. Watchdog Check 2.5 recovers p_rec from 403 | EcoTek onto its own enrolled course
+            bad_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/foreign-1"
+            own_course_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/pl-gtdb-own-2"
+            own_lesson_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-dau-tien-1"
+            p_rec.current_url = bad_url
+            p_rec.page_title = "403 | EcoTek"
+            p_rec.course_list.update_from_payload(
+                {
+                    "status": "ready",
+                    "logged_in": True,
+                    "courses": [{"title": "Foreign Course", "url": "https://hoclythuyetlaixe.eco-tek.com.vn/slides/foreign"}],
+                }
+            )
+            calls: list[str] = []
+
+            async def _rec_refresh() -> dict:
+                calls.append("refresh")
+                p_rec.course_list.update_from_payload(
+                    {
+                        "status": "ready",
+                        "logged_in": True,
+                        "courses": [
+                            {
+                                "title": "[TT14] Pháp luật giao thông đường bộ",
+                                "url": own_course_url,
+                                "progress_pct": 0,
+                                "completed": False,
+                            }
+                        ],
+                    }
+                )
+                return {"ok": True, "count": 1, "logged_in": True}
+
+            async def _rec_select(url: str, title: str = "", enter_first_lesson: bool = True) -> bool:
+                calls.append(f"select:{url}")
+                p_rec.current_url = own_lesson_url
+                p_rec.last_url = own_lesson_url
+                p_rec.page_title = "1.1.1. Bài đầu tiên | EcoTek"
+                return True
+
+            p_rec.refresh_courses = _rec_refresh  # type: ignore[method-assign]
+            p_rec.select_course = _rec_select  # type: ignore[method-assign]
+
+            # 3. p_stuck stays on 403 | EcoTek even after recovery -> must deep-sleep and rotate out cleanly
+            p_stuck.initialized = True
+            p_stuck.page = _FakePage403(bad_url, "403 | EcoTek")  # type: ignore[assignment]
+            p_stuck.current_url = bad_url
+            p_stuck.last_url = bad_url
+            p_stuck.page_title = "403 | EcoTek"
+
+            async def _stuck_refresh() -> dict:
+                p_stuck.course_list.logged_in = True
+                p_stuck.course_list.courses = []
+                return {"ok": True, "count": 0, "logged_in": True}
+
+            async def _stuck_sleep(mode: str = "auto", close_browser_if_idle: bool = True) -> tuple[bool, str]:
+                p_stuck.initialized = False
+                p_stuck.background_sleep = False
+                p_stuck.status = "sleeping"
+                return (True, "deep")
+
+            p_stuck.refresh_courses = _stuck_refresh  # type: ignore[method-assign]
+            p_stuck.sleep_tab = _stuck_sleep  # type: ignore[method-assign]
+
+            healed1 = await mgr._heal_stuck_open_tabs_unlocked(1000.0)
+            self.assertEqual(healed1, 1)  # p_rec recovered immediately
+            self.assertEqual(calls, ["refresh", f"select:{own_course_url}"])
+            self.assertEqual(p_rec.current_url, own_lesson_url)
+            self.assertEqual(p_rec.page_title, "1.1.1. Bài đầu tiên | EcoTek")
+
+            # Second tick: p_stuck already retried once -> deep-sleeps cleanly without recording 403 URL as completed
+            healed2 = await mgr._heal_stuck_open_tabs_unlocked(1002.0)
+            self.assertEqual(healed2, 1)
+            self.assertFalse(p_stuck.initialized)
+            self.assertIn(p_stuck.account_id, mgr._rotation_completed_ids)
+            self.assertNotIn("/slides/slide/foreign-1", p_stuck.completed_lesson_paths)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    async def test_shared_lessons_strip_completed_flags_so_other_students_start_from_lesson_1(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_iso_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            mgr.low_mem = False
+            mgr.max_open_tabs = 3
+            await mgr.apply_cccd_batch(
+                [
+                    ("HV 1", "052205000961"),
+                    ("HV 2", "052205000962"),
+                ],
+                remove_empty_placeholders=True,
+                auto_login=False,
+            )
+            p1, p2 = [mgr._panes[acc.id] for acc in mgr.store.accounts]
+            course_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mon-tt14-1"
+            ls1 = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-1-101"
+            ls2 = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/bai-2-102"
+            ls3 = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/slide/600-cau-hoi-103"
+
+            for p in (p1, p2):
+                p.initialized = True
+                p.login_status = "logged_in"
+                p.current_url = "https://hoclythuyetlaixe.eco-tek.com.vn/slides/all?my=1"
+                p.last_url = p.current_url
+                p.state_file.parent.mkdir(parents=True, exist_ok=True)
+                p.state_file.write_text('{"cookies":[{"name":"sid","value":"ok"}]}', encoding="utf-8")
+
+            p1.course_list.update_from_payload(
+                {
+                    "status": "ready",
+                    "logged_in": True,
+                    "courses": [
+                        {
+                            "title": "Môn 1",
+                            "url": course_url,
+                            "progress_pct": 66,
+                            "completed": False,
+                            "first_lesson_url": ls1,
+                            "lessons": [
+                                {"title": "Bài 1", "url": ls1, "completed": True},
+                                {"title": "Bài 2", "url": ls2, "completed": True},
+                                {"title": "600 câu hỏi", "url": ls3, "completed": False},
+                            ],
+                        }
+                    ],
+                }
+            )
+            p2.course_list.update_from_payload(
+                {
+                    "status": "ready",
+                    "logged_in": True,
+                    "courses": [
+                        {
+                            "title": "Môn 1",
+                            "url": course_url,
+                            "progress_pct": 0,
+                            "completed": False,
+                        }
+                    ],
+                }
+            )
+
+            navigated: dict[str, str] = {}
+
+            for p in (p1, p2):
+                async def _fake_nav(action: str, url: str = "", _p=p) -> bool:
+                    navigated[_p.account_name] = url
+                    _p.current_url = url
+                    _p.last_url = url
+                    return True
+
+                async def _fake_sleep(mode: str = "auto", close_browser_if_idle: bool = True, _p=p) -> tuple[bool, str]:
+                    if mode == "background":
+                        _p.background_sleep = True
+                        return (True, "background")
+                    _p.initialized = False
+                    return (True, "deep")
+
+                p.navigate = _fake_nav  # type: ignore[method-assign]
+                p.sleep_tab = _fake_sleep  # type: ignore[method-assign]
+
+            res = await mgr.select_course("all", course_url, "Môn 1", apply_all=True, enter_first_lesson=True)
+            self.assertTrue(res["ok"])
+            # HV 2 (fresh student) must enter Lesson 1, NOT Lesson 3 ("600 câu hỏi")!
+            self.assertEqual(navigated.get("HV 2"), ls1)
+            self.assertEqual(p2.completed_lesson_paths, set())
+            self.assertTrue(all(not ls.completed for ls in p2.course_list.courses[0].lessons))
+
+            # Checkpoint shared courses_catalog must not carry per-student progress/completed flags
+            cp = mgr.export_learning_checkpoint()
+            cat = cp["auto_rotate"]["courses_catalog"]
+            self.assertEqual(len(cat), 1)
+            self.assertIsNone(cat[0]["progress_pct"])
+            self.assertFalse(cat[0]["completed"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
