@@ -707,9 +707,16 @@ _SHARED_COURSE_PARSER_JS = r"""
     if (lowUrl.includes("/web/login")) return true;
     if (!doc) return false;
     try {
-      return Boolean(
-        doc.querySelector('form.oe_login_form, form[action*="/web/login"], input[name="password"]')
-      );
+      if (doc.querySelector('form.oe_login_form, form[action*="/web/login"], input[name="password"]')) {
+        return true;
+      }
+      if (
+        doc.querySelector('a[href*="/web/login"]')
+        && !doc.querySelector('a[href*="/web/session/logout"], .o_user_menu, .ect_countdown')
+      ) {
+        return true;
+      }
+      return false;
     } catch (e) {
       return false;
     }
@@ -1336,7 +1343,7 @@ def build_course_kickoff_js(force: bool = False) -> str:
         window.__ecotekCoursesCache = { status: "logged_out", logged_in: false, courses: [], ts: Date.now() };
         return;
       }
-      if (!res.ok || !res.courses.length) {
+      if (!res.ok) {
         const fb = await fetchCourseDoc("/slides");
         if (fb.loggedOut) {
           window.__ecotekCoursesCache = { status: "logged_out", logged_in: false, courses: [], ts: Date.now() };
@@ -1485,7 +1492,7 @@ def build_course_sync_async_js(force: bool = False, include_lessons: bool = True
       window.__ecotekCoursesCache = { status: "logged_out", logged_in: false, courses: [], ts: Date.now() };
       return Object.assign({ status: "logged_out", logged_in: false, courses: [] }, cur, curLesson);
     }
-    if (!res.ok || !res.courses.length) {
+    if (!res.ok) {
       const fb = await fetchCourseDoc("/slides");
       if (fb.loggedOut) {
         window.__ecotekCoursesCache = { status: "logged_out", logged_in: false, courses: [], ts: Date.now() };
@@ -1606,6 +1613,14 @@ _HTML_LOGIN_FORM_RE = re.compile(
     r'class=["\'][^"\']*oe_login_form|form[^>]+action=["\'][^"\']*/web/login|input[^>]+name=["\']password["\']',
     re.IGNORECASE,
 )
+_HTML_LOGIN_LINK_RE = re.compile(
+    r'href=["\'][^"\']*/web/login(?:\?|["\'])',
+    re.IGNORECASE,
+)
+_HTML_LOGGED_IN_MARKER_RE = re.compile(
+    r"/web/session/logout|o_user_menu|ect_countdown|o_wslides_channel_completion",
+    re.IGNORECASE,
+)
 _HTML_COMPLETE_RE = re.compile(
     r"o_wslides_channel_completion_completed",
     re.IGNORECASE,
@@ -1696,6 +1711,8 @@ def parse_ecotek_courses_html(
     if not raw.strip():
         return (True, [])
     if _HTML_LOGIN_FORM_RE.search(raw):
+        return (False, [])
+    if _HTML_LOGIN_LINK_RE.search(raw) and not _HTML_LOGGED_IN_MARKER_RE.search(raw):
         return (False, [])
 
     out: list[dict] = []

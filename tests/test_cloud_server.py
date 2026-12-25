@@ -5019,6 +5019,22 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(mat["students"]), 2)
             self.assertEqual(mat["students"][0]["completed_courses"], 1)
             self.assertEqual(mat["students"][1]["completed_courses"], 0)
+
+            # Case 5: Real sync_courses_via_http receiving logged_out clears stale public demo courses
+            p_guest = mgr._panes[mgr.store.accounts[1].id]
+            p_guest.course_list.update_from_payload(
+                {
+                    "status": "ready",
+                    "logged_in": True,
+                    "courses": [{"title": "Mô Phỏng", "url": "https://hoclythuyetlaixe.eco-tek.com.vn/slides/mo-phong-1"}],
+                }
+            )
+            p_guest._http_fetch_courses_sync = lambda _hdr: (False, [])  # type: ignore[method-assign]
+            res_g = await CloudBrowserPane.sync_courses_via_http(p_guest)
+            self.assertFalse(res_g["ok"])
+            self.assertEqual(res_g["error"], "logged_out")
+            self.assertFalse(p_guest.course_list.logged_in)
+            self.assertEqual(p_guest.course_list.courses, [])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

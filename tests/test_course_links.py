@@ -109,6 +109,39 @@ class TestCourseLinks(unittest.TestCase):
         self.assertFalse(ok_login)
         self.assertEqual(cs_login, [])
 
+        # Odoo guest navbar page (no form, just /web/login link + public demo courses) must return logged_in=False
+        guest_html = """
+        <html><body>
+          <nav><a href="/web/login">Đăng nhập</a></nav>
+          <div class="card"><div class="card-body">
+            <a href="/slides/mo-phong-1"><h5 class="card-title">Mô Phỏng</h5></a>
+          </div></div>
+          <div class="card"><div class="card-body">
+            <a href="/slides/phap-luat-gtdb-new-copy-2"><h5 class="card-title">Pháp luật GTDB NEW (copy)</h5></a>
+          </div></div>
+        </body></html>
+        """
+        ok_guest, cs_guest = parse_ecotek_courses_html(guest_html)
+        self.assertFalse(ok_guest)
+        self.assertEqual(cs_guest, [])
+
+        # Logged-in page containing BOTH /web/login (e.g. footer) and /web/session/logout must succeed
+        logged_html = """
+        <html><body>
+          <nav><a href="/web/session/logout">Đăng xuất</a></nav>
+          <div class="card o_wslides_course_card"><div class="card-body">
+            <a href="/slides/tt14-phap-luat-1"><h5 class="card-title">[TT14] Pháp luật</h5></a>
+          </div><div class="card-footer">
+            <div class="progress-bar" aria-valuenow="8" style="width: 8%">8%</div>
+          </div></div>
+          <footer><a href="/web/login">Login</a></footer>
+        </body></html>
+        """
+        ok_logged, cs_logged = parse_ecotek_courses_html(logged_html)
+        self.assertTrue(ok_logged)
+        self.assertEqual(len(cs_logged), 1)
+        self.assertEqual(cs_logged[0]["progress_pct"], 8)
+
     def test_normalize_course_title_key_vietnamese(self) -> None:
         self.assertEqual(
             normalize_course_title_key("  Đạo Đức   Người Lái Xe  "),

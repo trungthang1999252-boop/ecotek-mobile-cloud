@@ -2084,7 +2084,14 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           if (!allCourses.length) {
             const empty = document.createElement("div");
             empty.style.cssText = "font-size:11.5px;color:#94A3B8;";
-            empty.textContent = a.has_saved_session || a.initialized ? "Chưa có dữ liệu % — bấm ↻ hoặc Đồng bộ tất cả." : "Chưa đăng nhập EcoTek.";
+            if (a.courses_logged_in === false) {
+              empty.style.color = "#FDE047";
+              empty.textContent = "⚠️ Phiên EcoTek hết hạn — đang tự đăng nhập lại bằng CCCD...";
+            } else if (a.has_saved_session || a.initialized) {
+              empty.textContent = "⚠️ Chưa có môn nào trong «Khóa học của tôi» trên EcoTek (0 môn). Bấm ↻ để kiểm tra lại.";
+            } else {
+              empty.textContent = "Chưa đăng nhập EcoTek.";
+            }
             card.appendChild(empty);
           } else if (!courses.length) {
             const empty = document.createElement("div");

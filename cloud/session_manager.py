@@ -1091,19 +1091,20 @@ class CloudBrowserPane:
             "Accept": "text/html,application/xhtml+xml",
         }
         base = self._manager.default_url.rstrip("/")
-        for path in ("/slides/all?my=1", "/slides"):
-            req = urllib.request.Request(f"{base}{path}", headers=headers, method="GET")
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                final_url = str(resp.geturl() or "").lower()
-                if "/web/login" in final_url:
-                    return (False, [])
-                html_text = resp.read().decode("utf-8", errors="ignore")
-            logged_in, courses = parse_ecotek_courses_html(html_text, base_url=self._manager.default_url)
-            if not logged_in:
+        req = urllib.request.Request(
+            f"{base}/slides/all?my=1", headers=headers, method="GET"
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            final_url = str(resp.geturl() or "").lower()
+            if "/web/login" in final_url:
                 return (False, [])
-            if courses:
-                return (True, courses)
-        return (True, [])
+            html_text = resp.read().decode("utf-8", errors="ignore")
+        logged_in, courses = parse_ecotek_courses_html(
+            html_text, base_url=self._manager.default_url
+        )
+        if not logged_in:
+            return (False, [])
+        return (True, courses)
 
     async def sync_courses_via_http(self) -> dict[str, Any]:
         """Zero-RAM course % & Complete sync using saved storage_state cookies."""
@@ -1117,7 +1118,11 @@ class CloudBrowserPane:
         except Exception as exc:
             return {"ok": False, "logged_in": True, "error": str(exc)}
         if not logged_in:
-            self.course_list.logged_in = False
+            self.course_list.update_from_payload(
+                {"status": "logged_out", "logged_in": False}
+            )
+            self.login_status = "error"
+            self.login_error = "Phiên EcoTek hết hạn — đang tự đăng nhập lại"
             return {"ok": False, "logged_in": False, "error": "logged_out"}
         self.course_list.update_from_payload(
             {"status": "ready", "logged_in": True, "courses": courses}
@@ -2770,7 +2775,7 @@ class CloudSessionManager:
                                     and acc_id not in self._rotation_queue
                                     and not pane.is_active_learning_session()
                                 ):
-                                    self._rotation_queue.append(acc_id)
+                                    self._rotation_queue.insert(0, acc_id)
                                 self._rotation_total = max(
                                     int(self._rotation_total or 0),
                                     len(self._rotation_participants),
@@ -2790,6 +2795,16 @@ class CloudSessionManager:
                             await pane.sleep_tab(
                                 mode="deep", close_browser_if_idle=not has_more
                             )
+                        if (
+                            status == "logged_in"
+                            and pane.state_file.exists()
+                            and self.auto_sync_progress_on_startup
+                        ):
+                            try:
+                                await pane.sync_courses_via_http()
+                                self._save_rotation_state()
+                            except Exception:
+                                pass
                         elif (
                             status == "error"
                             and (has_more or should_retry)
@@ -4273,16 +4288,14 @@ class CloudSessionManager:
             return {"ok": False, "error": "no_session"}
         if res.get("ok"):
             self._save_rotation_state()
-        elif (
-            res.get("error") == "logged_out"
-            and not pane.initialized
-            and self._can_auto_relogin_pane(pane)
-        ):
-            logger.warning(
-                "Progress sync detected expired session for %s — queuing auto-relogin",
-                pane.account_name,
-            )
-            self.queue_auto_login_accounts([pane.account_id], auto_start_learning=False)
+        elif res.get("error") == "logged_out":
+            self._save_rotation_state()
+            if not pane.initialized and self._can_auto_relogin_pane(pane):
+                logger.warning(
+                    "Progress sync detected expired session for %s — queuing auto-relogin",
+                    pane.account_name,
+                )
+                self.queue_auto_login_accounts([pane.account_id], auto_start_learning=False)
         return res
 
     async def _run_sync_all_students_progress(self, target_ids: list[str]) -> None:
