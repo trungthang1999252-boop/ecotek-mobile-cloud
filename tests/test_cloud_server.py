@@ -5654,6 +5654,65 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    async def test_graceful_drain_cancels_when_ram_recovers_below_60_pct(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_drain_cancel_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            mgr.low_mem = True
+            mgr.max_open_tabs = 3
+            while len(mgr.store.accounts) < 3:
+                mgr.store.add_account(f"HV {len(mgr.store.accounts) + 1}")
+            mgr._sync_panes_from_store()
+            a1, a2, a3 = mgr.store.accounts[:3]
+            p1 = mgr._panes[a1.id]
+
+            closed_flags = {"browser": 0, "pw": 0}
+
+            class _FakeBrowser:
+                async def close(self) -> None:
+                    closed_flags["browser"] += 1
+
+            class _FakePw:
+                async def stop(self) -> None:
+                    closed_flags["pw"] += 1
+
+            class _FakePage:
+                def is_closed(self) -> bool:
+                    return False
+
+            p1.initialized = True
+            p1.page = _FakePage()  # type: ignore[assignment]
+            mgr._browser = _FakeBrowser()  # type: ignore[assignment]
+            mgr._playwright = _FakePw()  # type: ignore[assignment]
+            mgr._rotation_active = True
+            mgr._rotation_queue = [a2.id, a3.id]
+            mgr._rotation_participants = [a1.id, a2.id, a3.id]
+            mgr._browser_recycle_pending = True
+            mgr._browser_recycle_reason = "ram_soft_drain"
+
+            fill_calls: list[dict[str, object]] = []
+
+            async def _spy_fill(_now: float) -> int:
+                fill_calls.append({"pending": mgr._browser_recycle_pending})
+                return 0
+
+            mgr._fill_rotation_slots_unlocked = _spy_fill  # type: ignore[method-assign]
+            with mock.patch("cloud.session_manager.detect_memory_limits", return_value=(257, 512)):
+                await mgr.run_auto_rotation_step()
+
+            self.assertFalse(mgr._browser_recycle_pending)
+            self.assertEqual(mgr._browser_recycle_reason, "")
+            self.assertEqual(closed_flags["browser"], 0)
+            self.assertEqual(closed_flags["pw"], 0)
+            self.assertEqual(len(fill_calls), 1)
+            self.assertFalse(fill_calls[0]["pending"])
+
+            ui_src = Path("cloud/cloud_ui.py").read_text(encoding="utf-8")
+            self.assertIn("browser_recycle_pending", ui_src)
+            self.assertIn("Chờ xả RAM", ui_src)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 
 if __name__ == "__main__":

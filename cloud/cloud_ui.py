@@ -1663,6 +1663,9 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         const tip = si.low_mem
           ? `<div style="color:#FDE047;margin-top:4px;">⚡ Gói Free tiết kiệm RAM: chạy tối đa ${maxT} tab đếm giờ cùng lúc (💤 ngủ chạy ngầm vẫn đếm giờ; ⏹ ngủ sâu chỉ giữ cookie, KHÔNG chạy giờ).</div>`
           : "";
+        const drainLine = si.browser_recycle_pending
+          ? `<div style="color:#FDE047;margin-top:4px;">🧹 Đang chờ các tab đang học xong bài để xả sạch cache Chromium (không mất tiến độ).</div>`
+          : "";
         let syncLine = "";
         if (si.remote_sync_enabled) {
           const stMap = { restored: "Đã khôi phục", synced: "Đã đồng bộ", idle: "Sẵn sàng", error: "Lỗi đồng bộ" };
@@ -1679,7 +1682,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           ? `<div style="color:#86EFAC;margin-top:4px;">💾 Sao lưu ĐT: <b>${bkCnt} HV</b> (${escapeHtml(formatBackupTime(bk.saved_at))})${bkCp ? " • " + escapeHtml(bkCp) : ""}</div>`
           : `<div style="color:#94A3B8;margin-top:4px;">💾 Sao lưu ĐT: Chưa có dữ liệu</div>`;
         elServerHealth.innerHTML =
-          `<b>Trạng thái Cloud:</b> Đang mở <b>${open}/${maxT}</b> tab${sleepStr} • RAM: <b>${ramStr}</b> • Uptime: <b>${upM} phút</b>${tip}${syncLine}${bkLine}`;
+          `<b>Trạng thái Cloud:</b> Đang mở <b>${open}/${maxT}</b> tab${sleepStr} • RAM: <b>${ramStr}</b> • Uptime: <b>${upM} phút</b>${tip}${drainLine}${syncLine}${bkLine}`;
         renderMaintenanceButtons();
       }
 
@@ -1958,8 +1961,12 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         const courseLabel = cIdx > 0
           ? (`Môn #${cIdx}` + (cTitle ? ` (${cTitle})` : "") + " • ")
           : "";
+        const recyclePending = !!(state.server_info && state.server_info.browser_recycle_pending);
         if (elRotBadge) {
-          if (rot.active) {
+          if (rot.active && recyclePending) {
+            elRotBadge.className = "badge warn";
+            elRotBadge.textContent = "🧹 Chờ xả RAM";
+          } else if (rot.active) {
             elRotBadge.className = "badge info";
             elRotBadge.textContent = "Đang chạy";
           } else if (rot.finished_all || (cCnt > 0 && tCnt > 0 && qCnt === 0 && rCnt === 0)) {
@@ -1972,8 +1979,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         }
         if (elRotLine) {
           if (rot.active) {
-            elRotLine.style.color = "#7DD3FC";
-            elRotLine.textContent = `🔄 ${courseLabel}Bài #${rnd}: chạy ${rCnt} • chờ ${qCnt} • xong ${cCnt}${tCnt > 0 ? "/" + tCnt : ""}`;
+            elRotLine.style.color = recyclePending ? "#FDE047" : "#7DD3FC";
+            elRotLine.textContent = `🔄 ${courseLabel}Bài #${rnd}: chạy ${rCnt} • chờ ${qCnt} • xong ${cCnt}${tCnt > 0 ? "/" + tCnt : ""}${recyclePending ? " • 🧹 Đang chờ xong bài để xả RAM" : ""}`;
           } else if (rot.finished_all) {
             elRotLine.style.color = "#4ADE80";
             elRotLine.textContent = `🏁 Đã học xong tất cả các môn & bài • Tất cả tab đã ngủ sâu`;

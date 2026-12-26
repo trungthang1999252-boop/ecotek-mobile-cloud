@@ -4946,6 +4946,23 @@ class CloudSessionManager:
             if rotated_out > 0:
                 self._save_rotation_state()
 
+            if (
+                self._browser_recycle_pending
+                and self.open_tab_count() > 0
+                and self._browser_recycle_reason == "ram_soft_drain"
+            ):
+                ram_now, ram_limit = detect_memory_limits()
+                if ram_limit > 0 and ram_now <= int(ram_limit * 0.60):
+                    self._browser_recycle_pending = False
+                    self._browser_recycle_reason = ""
+                    self._ram_relief_until_mono = 0.0
+                    logger.info(
+                        "Cancelled graceful Chromium recycle: RAM already recovered (%d/%d MB, open_tabs=%d)",
+                        ram_now,
+                        ram_limit,
+                        self.open_tab_count(),
+                    )
+
             if self._browser_recycle_pending and self.open_tab_count() == 0:
                 ram_before, ram_limit = detect_memory_limits()
                 await self.close_idle_browser(stop_playwright=True)
