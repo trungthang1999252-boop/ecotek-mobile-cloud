@@ -1857,6 +1857,8 @@ class CloudSessionManager:
             self.health_stale_threshold_sec = 180.0
         self._browser_launched_mono: float = 0.0
         self._browser_idle_since_mono: float = 0.0
+        self._browser_recycle_pending: bool = False
+        self._browser_recycle_reason: str = ""
         default_browser_age = 4 * 3600 if self.low_mem else 8 * 3600
         try:
             self.browser_max_age_sec: float = max(
@@ -1870,6 +1872,16 @@ class CloudSessionManager:
             )
         except ValueError:
             self.browser_max_age_sec = float(default_browser_age)
+        try:
+            self.browser_ram_drain_min_age_sec: float = max(
+                60.0,
+                float(
+                    os.environ.get("ECOTEK_BROWSER_RAM_DRAIN_AGE_SEC", "900")
+                    or "900"
+                ),
+            )
+        except ValueError:
+            self.browser_ram_drain_min_age_sec = 900.0
         self._last_rotation_state_digest: str = ""
         self._bg_aux_tasks: set[asyncio.Task] = set()
         self.auto_sync_progress_on_startup: bool = bool(
@@ -2344,20 +2356,34 @@ class CloudSessionManager:
     def open_tab_count(self) -> int:
         return sum(1 for p in self._panes.values() if p.initialized)
 
-    async def close_idle_browser(self) -> bool:
+    async def close_idle_browser(self, stop_playwright: bool = False) -> bool:
         """Close the Playwright Chromium process when zero tabs are open to free RAM."""
         async with self._browser_lock:
-            if self.open_tab_count() > 0 or self._browser is None:
+            if self.open_tab_count() > 0 or (
+                self._browser is None and (not stop_playwright or self._playwright is None)
+            ):
                 return False
             browser = self._browser
             self._browser = None
             self._browser_launched_mono = 0.0
             self._browser_idle_since_mono = 0.0
-            try:
-                await asyncio.wait_for(browser.close(), timeout=8.0)
-                logger.info("Closed idle Playwright Chromium process to free RAM")
-            except Exception as exc:
-                logger.debug("close_idle_browser warning: %s", exc)
+            self._browser_recycle_pending = False
+            self._browser_recycle_reason = ""
+            if browser is not None:
+                try:
+                    await asyncio.wait_for(browser.close(), timeout=8.0)
+                    logger.info("Closed idle Playwright Chromium process to free RAM")
+                except Exception as exc:
+                    logger.debug("close_idle_browser warning: %s", exc)
+            if stop_playwright and self._playwright is not None:
+                pw = self._playwright
+                self._playwright = None
+                try:
+                    await asyncio.wait_for(pw.stop(), timeout=8.0)
+                    logger.info("Stopped idle Playwright driver to free RAM")
+                except Exception as exc:
+                    logger.debug("close_idle_browser playwright stop warning: %s", exc)
+                self.cleanup_runtime_garbage(max_temp_age_sec=300.0)
             gc.collect()
             return True
 
@@ -2387,6 +2413,22 @@ class CloudSessionManager:
             ram_limit > 0 and ram_used >= int(ram_limit * 0.85) and age >= 1800.0
         )
         if not force and age < self.browser_max_age_sec and not early_ram:
+            if (
+                self.low_mem
+                and self._rotation_active
+                and not self._browser_recycle_pending
+                and age >= self.browser_ram_drain_min_age_sec
+                and self.is_ram_pressured(ram_used, ram_limit, hard=False)
+            ):
+                self._browser_recycle_pending = True
+                self._browser_recycle_reason = "ram_soft_drain"
+                logger.info(
+                    "Scheduled graceful Chromium recycle after current tabs finish (ram=%d/%d MB, age=%ds, open_tabs=%d)",
+                    ram_used,
+                    ram_limit,
+                    int(age),
+                    self.open_tab_count(),
+                )
             return False
         if (
             self._stop_event.is_set()
@@ -2444,6 +2486,9 @@ class CloudSessionManager:
                         pass
                     self._playwright = None
             self.cleanup_runtime_garbage(max_temp_age_sec=300.0)
+            self._browser_recycle_pending = False
+            self._browser_recycle_reason = ""
+            self._ram_relief_until_mono = 0.0
             gc.collect()
             if requeued_ids:
                 self._save_rotation_state()
@@ -3680,6 +3725,8 @@ class CloudSessionManager:
         return (True, opened)
 
     async def _fill_rotation_slots_unlocked(self, now: float) -> int:
+        if self._browser_recycle_pending:
+            return 0
         rotated_in = 0
         while self._rotation_queue and self.open_tab_count() < self.max_open_tabs:
             if self.low_mem and self.open_tab_count() >= 2:
@@ -4899,6 +4946,20 @@ class CloudSessionManager:
             if rotated_out > 0:
                 self._save_rotation_state()
 
+            if self._browser_recycle_pending and self.open_tab_count() == 0:
+                ram_before, ram_limit = detect_memory_limits()
+                await self.close_idle_browser(stop_playwright=True)
+                self._browser_recycle_pending = False
+                self._browser_recycle_reason = ""
+                self._ram_relief_until_mono = 0.0
+                ram_after, _ = detect_memory_limits()
+                logger.info(
+                    "Gracefully recycled Chromium at 0 open tabs (zero progress lost, ram=%d->%d/%d MB)",
+                    ram_before,
+                    ram_after,
+                    ram_limit,
+                )
+
             # Phase B: Fill open tab slots up to max_open_tabs from rotation queue.
             rotated_in += await self._fill_rotation_slots_unlocked(now)
 
@@ -4907,6 +4968,7 @@ class CloudSessionManager:
             if (
                 self._rotation_active
                 and self.auto_rotate_next_lesson
+                and not self._browser_recycle_pending
                 and not self._rotation_queue
                 and 0 < self.open_tab_count() < self.max_open_tabs
                 and self._rotation_completed_ids
@@ -5166,6 +5228,7 @@ class CloudSessionManager:
                     if p.initialized and p.background_sleep
                 ),
                 "max_open_tabs": self.max_open_tabs,
+                "browser_recycle_pending": bool(self._browser_recycle_pending),
                 "ram_used_mb": ram_used,
                 "ram_limit_mb": ram_limit,
                 "uptime_sec": int(time.monotonic() - self._started_mono),

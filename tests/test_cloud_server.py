@@ -5573,6 +5573,88 @@ class LearningCheckpointTests(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    async def test_graceful_drain_and_recycle_on_soft_ram_pressure(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="ecotek_drain_recycle_"))
+        try:
+            mgr = CloudSessionManager(tmp)
+            mgr.low_mem = True
+            mgr.max_open_tabs = 3
+            mgr.browser_ram_drain_min_age_sec = 900.0
+            mgr.browser_max_age_sec = 4 * 3600.0
+            while len(mgr.store.accounts) < 3:
+                mgr.store.add_account(f"HV {len(mgr.store.accounts) + 1}")
+            mgr._sync_panes_from_store()
+            a1, a2, a3 = mgr.store.accounts[:3]
+            p1 = mgr._panes[a1.id]
+
+            closed_flags = {"browser": 0, "pw": 0}
+
+            class _FakeBrowser:
+                async def close(self) -> None:
+                    closed_flags["browser"] += 1
+
+            class _FakePw:
+                async def stop(self) -> None:
+                    closed_flags["pw"] += 1
+
+            class _FakePage:
+                def is_closed(self) -> bool:
+                    return False
+
+            p1.initialized = True
+            p1.page = _FakePage()  # type: ignore[assignment]
+            mgr._browser = _FakeBrowser()  # type: ignore[assignment]
+            mgr._playwright = _FakePw()  # type: ignore[assignment]
+            mgr._browser_launched_mono = 100.0
+            mgr._rotation_active = True
+            mgr._rotation_queue = [a2.id, a3.id]
+            mgr._rotation_participants = [a1.id, a2.id, a3.id]
+
+            # Step 1: soft RAM pressure (410/512 MB = 80%, < 85%) schedules drain without killing running tab
+            with mock.patch("cloud.session_manager.detect_memory_limits", return_value=(410, 512)):
+                rec_now = await mgr.maybe_recycle_browser(now_mono=1500.0)
+            self.assertFalse(rec_now)
+            self.assertEqual(closed_flags["browser"], 0)
+            self.assertEqual(closed_flags["pw"], 0)
+            self.assertTrue(mgr._browser_recycle_pending)
+
+            # Step 2: opening new tabs is paused while draining
+            opened = await mgr._fill_rotation_slots_unlocked(1500.0)
+            self.assertEqual(opened, 0)
+            self.assertEqual(mgr._rotation_queue, [a2.id, a3.id])
+
+            # Step 3: once running tab finishes (0 open tabs), run_auto_rotation_step recycles cleanly then refills
+            p1.initialized = False
+            p1.page = None
+            fill_calls: list[dict[str, object]] = []
+
+            async def _spy_fill(_now: float) -> int:
+                fill_calls.append(
+                    {
+                        "browser_is_none": mgr._browser is None,
+                        "pw_is_none": mgr._playwright is None,
+                        "pending": mgr._browser_recycle_pending,
+                    }
+                )
+                return 0
+
+            mgr._fill_rotation_slots_unlocked = _spy_fill  # type: ignore[method-assign]
+            with mock.patch("cloud.session_manager.detect_memory_limits", return_value=(410, 512)):
+                await mgr.run_auto_rotation_step()
+
+            self.assertEqual(closed_flags["browser"], 1)
+            self.assertEqual(closed_flags["pw"], 1)
+            self.assertIsNone(mgr._browser)
+            self.assertIsNone(mgr._playwright)
+            self.assertFalse(mgr._browser_recycle_pending)
+            self.assertEqual(len(fill_calls), 1)
+            self.assertTrue(fill_calls[0]["browser_is_none"])
+            self.assertTrue(fill_calls[0]["pw_is_none"])
+            self.assertFalse(fill_calls[0]["pending"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 
 if __name__ == "__main__":
     unittest.main()
