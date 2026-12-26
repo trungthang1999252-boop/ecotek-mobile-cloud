@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+import csv
 import gc
 import hashlib
 import io
@@ -21,6 +23,7 @@ from urllib.parse import urlparse
 from PIL import Image
 from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
 
+from cloud.alerts import AlertNotifier
 from cloud.remote_sync import RemoteStateSync
 
 from src.config_store import (
@@ -1839,6 +1842,16 @@ class CloudSessionManager:
         self.remote_sync = RemoteStateSync.from_env(
             self.data_dir, secret=sync_secret or self.store.mobile_token
         )
+        self.alerts = AlertNotifier.from_env()
+        self._activity_log: deque[dict[str, Any]] = deque(maxlen=80)
+        self._lesson_done_timestamps: deque[float] = deque(maxlen=200)
+        self._lessons_completed_session: int = 0
+        self._courses_completed_session: int = 0
+        self._watchdog_heals_count: int = 0
+        self._auto_relogins_count: int = 0
+        self._ram_recycles_count: int = 0
+        self._ram_peak_mb: int = 0
+        self.rotation_strategy: str = "order"
         self.rotation_state_file: Path = self.data_dir / "rotation_state.json"
         self._completed_course_paths: set[str] = set()
         self._pending_resume_after_login: bool = False
@@ -2489,6 +2502,7 @@ class CloudSessionManager:
             self._browser_recycle_pending = False
             self._browser_recycle_reason = ""
             self._ram_relief_until_mono = 0.0
+            self._ram_recycles_count += 1
             gc.collect()
             if requeued_ids:
                 self._save_rotation_state()
@@ -2497,6 +2511,10 @@ class CloudSessionManager:
                 if was_bg:
                     await pane.sleep_tab(mode="background", close_browser_if_idle=False)
             eff_reason = "ram_pressure" if early_ram and age < self.browser_max_age_sec else reason
+            self.record_activity(
+                "ram_drain",
+                f"Đã xả sạch cache Chromium ({eff_reason}, {len(requeued_ids)} tab xếp lại)",
+            )
             logger.info(
                 "Recycled Chromium browser (reason=%s, age=%ds, requeued=%d, restored=%d)",
                 eff_reason,
@@ -3038,6 +3056,7 @@ class CloudSessionManager:
                 "enabled": bool(self.auto_rotate_enabled),
                 "auto_next_lesson": bool(self.auto_rotate_next_lesson),
                 "auto_next_course": bool(self.auto_rotate_next_course),
+                "strategy": str(self.rotation_strategy or "order"),
                 "active": bool(self._rotation_active),
                 "action": str(self._rotation_action or "resume"),
                 "direction": str(self._rotation_direction or "next"),
@@ -3171,6 +3190,10 @@ class CloudSessionManager:
                 self.auto_rotate_next_lesson = bool(ar.get("auto_next_lesson", True))
             if "auto_next_course" in ar:
                 self.auto_rotate_next_course = bool(ar.get("auto_next_course", True))
+            raw_strat = str(ar.get("strategy") or "order").strip().lower()
+            self.rotation_strategy = (
+                raw_strat if raw_strat in ("order", "smart", "finish_first") else "order"
+            )
             self._rotation_action = str(ar.get("action") or "resume")
             self._rotation_direction = str(ar.get("direction") or "next")
             self._rotation_round = max(0, int(ar.get("round") or 0))
@@ -3445,12 +3468,310 @@ class CloudSessionManager:
             aid for aid in self._rotation_prev_round_ids if aid in valid_ids
         }
 
+    def record_activity(
+        self,
+        kind: str,
+        message: str,
+        account_id: str = "",
+        account_name: str = "",
+    ) -> None:
+        self._activity_log.append(
+            {
+                "ts": int(time.time()),
+                "kind": str(kind or "info"),
+                "message": str(message or ""),
+                "account_id": str(account_id or ""),
+                "account_name": str(account_name or ""),
+            }
+        )
+
+    def get_activity_log(
+        self, limit: int = 50, kind: str = ""
+    ) -> list[dict[str, Any]]:
+        lim = max(1, min(100, int(limit or 50)))
+        flt = str(kind or "").strip().lower()
+        items = list(reversed(self._activity_log))
+        if flt:
+            items = [it for it in items if str(it.get("kind") or "").lower() == flt]
+        return items[:lim]
+
+    def _compute_student_pct_stats(self, pane: Optional[CloudBrowserPane]) -> tuple[int, int, float, float]:
+        """Return (done_courses, total_courses, avg_pct, max_in_progress_pct)."""
+        if pane is None:
+            return (0, 0, 0.0, 0.0)
+        total_c = 0
+        done_c = 0
+        pct_sum = 0.0
+        max_ip = 0.0
+        for c in pane.course_list.courses:
+            if not is_course_channel_url(c.url):
+                continue
+            total_c += 1
+            is_done = bool(
+                c.is_100_complete()
+                or canonical_course_path(c.url) in pane.completed_course_paths
+            )
+            if is_done:
+                done_c += 1
+                pct_sum += 100.0
+            else:
+                pv = float(max(0, min(100, int(c.progress_pct)))) if c.progress_pct is not None else 0.0
+                pct_sum += pv
+                if 0.0 < pv < 100.0 and pv > max_ip:
+                    max_ip = pv
+        avg_pct = (pct_sum / total_c) if total_c > 0 else 0.0
+        return (done_c, total_c, avg_pct, max_ip)
+
+    def get_analytics(self) -> dict[str, Any]:
+        self._sync_panes_from_store()
+        ram_used, ram_limit = detect_memory_limits()
+        if ram_used > self._ram_peak_mb:
+            self._ram_peak_mb = int(ram_used)
+        if self._browser_recycle_pending:
+            ram_level = "draining"
+        elif ram_limit > 0 and self.is_ram_pressured(ram_used, ram_limit, hard=True):
+            ram_level = "critical"
+        elif ram_limit > 0 and ram_used >= int(ram_limit * 0.70):
+            ram_level = "elevated"
+        else:
+            ram_level = "normal"
+
+        ordered = self._ordered_accounts()
+        total_students = len(ordered)
+        students_all_done = 0
+        students_in_progress = 0
+        total_courses_done = 0
+        total_courses_all = 0
+        pct_samples: list[float] = []
+        active_rem_samples: list[float] = []
+        now_mono = time.monotonic()
+
+        for acc in ordered:
+            pane = self._panes.get(acc.id)
+            done_c, total_c, avg_pct, _ = self._compute_student_pct_stats(pane)
+            total_courses_done += done_c
+            total_courses_all += total_c
+            if total_c > 0:
+                pct_samples.append(avg_pct)
+                if done_c >= total_c:
+                    students_all_done += 1
+                elif avg_pct > 0 or (pane is not None and pane.initialized):
+                    students_in_progress += 1
+            elif pane is not None and pane.initialized:
+                students_in_progress += 1
+            if pane is not None and pane.initialized and pane.lesson_timer.has_lesson and not pane.lesson_timer.paused:
+                rem = pane.lesson_timer.remaining_seconds(now_mono=now_mono)
+                if rem is not None and rem > 0:
+                    active_rem_samples.append(float(rem))
+
+        overall_avg_pct = round(sum(pct_samples) / len(pct_samples), 1) if pct_samples else 0.0
+
+        now_wall = time.time()
+        window_cutoff = now_wall - 3600.0
+        recent_done = sum(1 for ts in self._lesson_done_timestamps if ts >= window_cutoff)
+        uptime_sec = max(0.0, now_mono - float(self._started_mono))
+        if uptime_sec >= 3600.0:
+            lessons_per_hour = round(float(recent_done), 1)
+        elif uptime_sec >= 60.0 and recent_done > 0:
+            lessons_per_hour = round(float(recent_done) * (3600.0 / uptime_sec), 1)
+        else:
+            lessons_per_hour = float(recent_done)
+
+        slots = max(1, int(self.max_open_tabs or 1))
+        avg_slot_sec = (sum(active_rem_samples) / len(active_rem_samples)) if active_rem_samples else 900.0
+        open_active = self.open_tab_count()
+        queued = len(self._rotation_queue)
+        if open_active + queued > 0:
+            total_slot_sec = sum(active_rem_samples) + (
+                max(0, open_active - len(active_rem_samples)) * avg_slot_sec
+            ) + (queued * avg_slot_sec)
+            eta_round_minutes = max(1, int(round((total_slot_sec / slots) / 60.0)))
+        else:
+            eta_round_minutes = 0
+
+        return {
+            "total_students": total_students,
+            "students_all_done": students_all_done,
+            "students_in_progress": students_in_progress,
+            "overall_avg_pct": overall_avg_pct,
+            "total_courses_done": total_courses_done,
+            "total_courses_all": total_courses_all,
+            "lessons_completed_session": int(self._lessons_completed_session),
+            "courses_completed_session": int(self._courses_completed_session),
+            "lessons_per_hour": lessons_per_hour,
+            "eta_round_minutes": eta_round_minutes,
+            "watchdog_heals_count": int(self._watchdog_heals_count),
+            "auto_relogins_count": int(self._auto_relogins_count),
+            "ram_recycles_count": int(self._ram_recycles_count),
+            "ram_used_mb": int(ram_used),
+            "ram_limit_mb": int(ram_limit),
+            "ram_peak_mb": int(self._ram_peak_mb),
+            "ram_pressure_level": ram_level,
+            "alerts_enabled": bool(self.alerts.enabled),
+            "alerts_channels": list(self.alerts.channels),
+        }
+
+    def _score_account_for_strategy(self, acc_id: str, strategy: str) -> tuple:
+        pane = self._panes.get(acc_id)
+        if pane is None:
+            return (3, 0.0, 0.0)
+        is_err = 1 if pane.login_status == "error" else 0
+        done_c, total_c, avg_pct, max_ip = self._compute_student_pct_stats(pane)
+        all_done = 1 if (total_c > 0 and done_c >= total_c) else 0
+        if strategy == "finish_first":
+            # Highest progress (<100%) first to reach 100% fastest
+            return (all_done, is_err, -avg_pct, -max_ip)
+        if strategy == "smart":
+            # Students with an in-progress course closest to 100% first, then lowest overall %
+            has_ip = 0 if max_ip > 0 else 1
+            return (all_done, is_err, has_ip, -max_ip, avg_pct)
+        return (0, 0, 0.0, 0.0)
+
+    def _sort_rotation_queue_unlocked(self) -> None:
+        strat = str(self.rotation_strategy or "order")
+        if strat == "order" or len(self._rotation_queue) <= 1:
+            return
+        self._rotation_queue = sorted(
+            self._rotation_queue,
+            key=lambda aid: self._score_account_for_strategy(aid, strat),
+        )
+
+    async def prioritize_account(
+        self, account_id: str, start_now: bool = False
+    ) -> dict[str, Any]:
+        self._sync_panes_from_store()
+        pane = self._panes.get(account_id)
+        if pane is None:
+            return {"ok": False, "error": "account_not_found"}
+        async with self._rotation_lock:
+            self._rotation_completed_ids.discard(account_id)
+            self._rotation_prev_round_ids.discard(account_id)
+            if account_id not in self._rotation_participants:
+                self._rotation_participants.append(account_id)
+            if not pane.initialized:
+                self._rotation_queue = [
+                    account_id,
+                    *[aid for aid in self._rotation_queue if aid != account_id],
+                ]
+                self._rotation_active = True
+                self.auto_rotate_enabled = True
+                self._user_paused_rotation = False
+            self._save_rotation_state()
+        self.record_activity(
+            "priority",
+            f"Ưu tiên {pane.account_name} lên đầu hàng đợi",
+            account_id=account_id,
+            account_name=pane.account_name,
+        )
+        if start_now and self.open_tab_count() < self.max_open_tabs:
+            await self.run_auto_rotation_step()
+        try:
+            q_pos = self._rotation_queue.index(account_id) + 1
+        except ValueError:
+            q_pos = 0
+        return {
+            "ok": True,
+            "account_id": account_id,
+            "queue_pos": q_pos,
+            "auto_rotate": self.get_rotation_state(),
+        }
+
+    async def request_manual_ram_drain(self) -> dict[str, Any]:
+        if self.open_tab_count() == 0:
+            await self.close_idle_browser(stop_playwright=True)
+            self._browser_recycle_pending = False
+            self._browser_recycle_reason = ""
+            self._ram_recycles_count += 1
+            self.record_activity(
+                "ram_drain",
+                "Đã xả sạch RAM Chromium ngay (0 tab đang mở)",
+            )
+            return {
+                "ok": True,
+                "recycled_now": True,
+                "drain_pending": False,
+                "message": "Đã xả sạch RAM Chromium ngay.",
+            }
+        self._browser_recycle_pending = True
+        self._browser_recycle_reason = "manual_drain"
+        self.record_activity(
+            "ram_drain",
+            "Đã bật chế độ xả RAM an toàn — chờ tab học xong bài sẽ xả sạch Chromium",
+        )
+        return {
+            "ok": True,
+            "recycled_now": False,
+            "drain_pending": True,
+            "message": "Đã bật xả RAM an toàn. Chromium sẽ tự xả sạch khi các tab đang học xong bài.",
+        }
+
+    def export_progress_csv(self) -> str:
+        matrix = self.get_progress_matrix()
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "STT",
+                "Họ tên",
+                "CCCD / Ghi chú",
+                "Số môn 100%",
+                "Tổng số môn",
+                "% Trung bình",
+                "Môn đang học",
+                "Trạng thái",
+                "Chi tiết các môn",
+            ]
+        )
+        for st in matrix.get("students") or []:
+            acc_id = str(st.get("id") or "")
+            acc = self.store.get_account(acc_id)
+            pane = self._panes.get(acc_id)
+            ident = (acc.effective_cccd or acc.note) if acc is not None else ""
+            courses = st.get("courses") or []
+            total_c = len(courses)
+            done_c = int(st.get("completed_courses") or 0)
+            avg_pct = (
+                round(
+                    sum(float(c.get("progress_pct") or 0) for c in courses) / total_c,
+                    1,
+                )
+                if total_c > 0
+                else 0.0
+            )
+            if total_c > 0 and done_c >= total_c:
+                status_str = "Hoàn thành 100%"
+            elif pane is not None and pane.initialized:
+                status_str = "Đang học"
+            elif st.get("has_session"):
+                status_str = "Đang ngủ giữ cookie"
+            else:
+                status_str = "Chưa đăng nhập"
+            details = " | ".join(
+                f"{c.get('title', 'Môn')}: {'100%' if c.get('completed') else str(c.get('progress_pct') if c.get('progress_pct') is not None else 0) + '%'}"
+                for c in courses
+            )
+            writer.writerow(
+                [
+                    st.get("index", ""),
+                    st.get("name", ""),
+                    ident,
+                    done_c,
+                    total_c,
+                    f"{avg_pct}%",
+                    st.get("current_course_title", ""),
+                    status_str,
+                    details,
+                ]
+            )
+        return "\ufeff" + buf.getvalue()
+
     def get_rotation_state(self) -> dict[str, Any]:
         self._prune_rotation_ids()
         return {
             "enabled": bool(self.auto_rotate_enabled),
             "auto_next_lesson": bool(self.auto_rotate_next_lesson),
             "auto_next_course": bool(self.auto_rotate_next_course),
+            "strategy": str(self.rotation_strategy or "order"),
             "active": bool(self._rotation_active),
             "round": int(self._rotation_round),
             "course_index": int(self._rotation_course_index),
@@ -3476,6 +3797,7 @@ class CloudSessionManager:
         enabled: Optional[bool] = None,
         auto_next_lesson: Optional[bool] = None,
         auto_next_course: Optional[bool] = None,
+        strategy: Optional[str] = None,
     ) -> dict[str, Any]:
         if enabled is not None:
             self.auto_rotate_enabled = bool(enabled)
@@ -3483,6 +3805,13 @@ class CloudSessionManager:
             self.auto_rotate_next_lesson = bool(auto_next_lesson)
         if auto_next_course is not None:
             self.auto_rotate_next_course = bool(auto_next_course)
+        if strategy is not None:
+            norm_s = str(strategy).strip().lower()
+            if norm_s in ("order", "smart", "finish_first"):
+                self.rotation_strategy = norm_s
+                self._sort_rotation_queue_unlocked()
+                self._save_rotation_state()
+                self.record_activity("strategy", f"Đổi chiến lược xoay vòng: {norm_s}")
         if not self.auto_rotate_enabled:
             self._user_paused_rotation = True
             self._rotation_active = False
@@ -3548,6 +3877,7 @@ class CloudSessionManager:
         self._rotation_active = True
         self._rotation_participants = [p.account_id for p in all_p]
         self._rotation_queue = [p.account_id for p in saved_panes]
+        self._sort_rotation_queue_unlocked()
         self._rotation_completed_ids = set()
         self._rotation_prev_round_ids.clear()
         self._rotation_total = len(all_p)
@@ -4223,6 +4553,19 @@ class CloudSessionManager:
         if cur_c.is_100_complete():
             if cur_cp:
                 pane.completed_course_paths.add(cur_cp)
+            self._courses_completed_session += 1
+            self.record_activity(
+                "course_done",
+                f"{pane.account_name} đạt 100% môn '{cur_c.title}'",
+                account_id=pane.account_id,
+                account_name=pane.account_name,
+            )
+            self.alerts.notify(
+                f"course_done:{pane.account_id}:{cur_cp}",
+                f"🎓 {pane.account_name} đã hoàn thành 100% môn: {cur_c.title}",
+                title="EcoTek • Hoàn thành môn học",
+                level="success",
+            )
             logger.info(
                 "Course 100%% Complete for %s: '%s'", pane.account_name, cur_c.title
             )
@@ -4588,6 +4931,13 @@ class CloudSessionManager:
                 pane.page = None
                 pane.context = None
                 pane.status = "idle"
+                self._watchdog_heals_count += 1
+                self.record_activity(
+                    "watchdog_heal",
+                    f"Watchdog reset tab bị đóng: {pane.account_name}",
+                    account_id=pane.account_id,
+                    account_name=pane.account_name,
+                )
                 healed += 1
                 continue
             if pane.page is None:
@@ -4615,6 +4965,13 @@ class CloudSessionManager:
                             await pane.navigate("reload")
                         except Exception:
                             pass
+                        self._watchdog_heals_count += 1
+                        self.record_activity(
+                            "watchdog_heal",
+                            f"Watchdog tải lại tab đóng băng giờ: {pane.account_name}",
+                            account_id=pane.account_id,
+                            account_name=pane.account_name,
+                        )
                         healed += 1
         return healed
 
@@ -4647,6 +5004,13 @@ class CloudSessionManager:
                     pane.account_id,
                     *[aid for aid in self._rotation_queue if aid != pane.account_id],
                 ]
+                self._watchdog_heals_count += 1
+                self.record_activity(
+                    "watchdog_heal",
+                    f"Watchdog khôi phục tab lỗi/sập: {pane.account_name}",
+                    account_id=pane.account_id,
+                    account_name=pane.account_name,
+                )
                 healed += 1
                 continue
 
@@ -4676,10 +5040,18 @@ class CloudSessionManager:
                     if pane.initialized and not pane.is_active_learning_session():
                         await pane.sleep_tab(mode="deep", close_browser_if_idle=False)
                     if re_st == "logged_in":
+                        self._auto_relogins_count += 1
+                        self.record_activity(
+                            "relogin",
+                            f"Tự đăng nhập lại thành công: {pane.account_name}",
+                            account_id=pane.account_id,
+                            account_name=pane.account_name,
+                        )
                         self._rotation_queue = [
                             pane.account_id,
                             *[aid for aid in self._rotation_queue if aid != pane.account_id],
                         ]
+                self._watchdog_heals_count += 1
                 healed += 1
                 continue
 
@@ -4849,6 +5221,16 @@ class CloudSessionManager:
         self._rotation_queue = [
             aid for aid in self._rotation_queue if aid != account_id
         ]
+        self._lessons_completed_session += 1
+        self._lesson_done_timestamps.append(time.time())
+        pane = self._panes.get(account_id)
+        acc_name = pane.account_name if pane is not None else account_id
+        self.record_activity(
+            "lesson_done",
+            f"Hoàn thành 1 bài: {acc_name}",
+            account_id=account_id,
+            account_name=acc_name,
+        )
         return False
 
     async def run_auto_rotation_step(
@@ -5094,6 +5476,16 @@ class CloudSessionManager:
                                 p.completed_course_paths.add(cur_cp)
                     self._rotation_active = False
                     logger.info("Rotation FINISHED ALL courses")
+                    self.record_activity(
+                        "round_done",
+                        "Đã hoàn thành toàn bộ các môn học trong hàng đợi!",
+                    )
+                    self.alerts.notify(
+                        "round_done",
+                        "🏆 Tất cả học viên trong hàng đợi đã hoàn thành toàn bộ môn học!",
+                        title="EcoTek • Hoàn tất học tự động",
+                        level="success",
+                    )
                     self._rotation_finished_all = bool(
                         self.auto_rotate_next_lesson
                         or self.auto_rotate_next_course
@@ -5235,6 +5627,8 @@ class CloudSessionManager:
             "auto_sort_by_timer": self.store.auto_sort_by_timer,
             "auto_rotate": self.get_rotation_state(),
             "learning_checkpoint": self.export_learning_checkpoint(),
+            "analytics": self.get_analytics(),
+            "recent_activity": self.get_activity_log(limit=15),
             "server_info": {
                 "mode": "cloud",
                 "low_mem": self.low_mem,

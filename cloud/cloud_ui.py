@@ -567,6 +567,69 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       font-size: 12.5px; line-height: 1.5; color: var(--muted);
     }
     .version-meta { font-size: 11.5px; color: var(--muted); text-align: center; }
+    /* Pro Command Center additions */
+    .kpi-grid {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px;
+    }
+    .kpi-pill {
+      background: #020617; border: 1px solid #1E293B; border-radius: 9px;
+      padding: 6px 7px; display: flex; flex-direction: column; gap: 2px; min-width: 0;
+    }
+    .kpi-label { font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .kpi-val { font-size: 13px; font-weight: 800; color: #E2E8F0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .kpi-val.ok { color: #4ADE80; }
+    .kpi-val.info { color: #7DD3FC; }
+    .kpi-val.warn { color: #FDE047; }
+    .strat-seg {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
+      background: #020617; border: 1px solid #1E293B; border-radius: 9px; padding: 3px;
+    }
+    .strat-seg button {
+      height: 30px; font-size: 11.5px; border-radius: 7px;
+      background: transparent; color: var(--muted); border: 0;
+    }
+    .strat-seg button.active {
+      background: var(--primary); color: #fff; font-weight: 700;
+    }
+    .timer-prio-btn {
+      height: 28px; padding: 0 8px; font-size: 11.5px; border-radius: 8px; flex-shrink: 0;
+      background: #1E3A8A; color: #DBEAFE; border: 1px solid #3B82F6;
+    }
+    .activity-card {
+      background: var(--surface); border: 1px solid #1E293B; border-radius: 12px;
+      padding: 10px; display: flex; flex-direction: column; gap: 7px;
+    }
+    .activity-list {
+      display: flex; flex-direction: column; gap: 5px; max-height: 220px; overflow-y: auto;
+    }
+    .activity-row {
+      display: flex; align-items: flex-start; gap: 7px; font-size: 11.5px; line-height: 1.35;
+      background: #020617; border: 1px solid #1E293B; border-radius: 8px; padding: 6px 8px;
+    }
+    .activity-msg { flex: 1; min-width: 0; color: #E2E8F0; word-break: break-word; }
+    .activity-time { flex-shrink: 0; font-size: 10.5px; color: var(--muted); font-family: ui-monospace, monospace; }
+    .filter-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+    .filter-chip {
+      height: 28px; padding: 0 9px; border-radius: 14px; font-size: 11.5px;
+      background: #0F172A; color: var(--muted); border: 1px solid #334155;
+    }
+    .filter-chip.active { background: var(--primary); color: #fff; border-color: var(--primary-light); font-weight: 700; }
+    .search-input {
+      width: 100%; height: 34px; font-size: 13px; border-radius: 9px;
+      background: #020617; border: 1px solid #334155; color: var(--text); padding: 0 10px;
+    }
+    .ram-track {
+      width: 100%; height: 7px; border-radius: 4px; background: #1E293B;
+      overflow: hidden; margin: 5px 0 4px;
+    }
+    .ram-fill { height: 100%; width: 0%; background: #22C55E; transition: width 0.3s, background 0.3s; }
+    .ram-fill.warn { background: #F59E0B; }
+    .ram-fill.crit { background: #EF4444; }
+    .health-pills { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+    .health-pill {
+      font-size: 10.5px; padding: 2px 7px; border-radius: 6px;
+      background: #0F172A; border: 1px solid #334155; color: #CBD5E1;
+    }
     .toast {
       position: fixed; left: 50%; top: 96px; transform: translateX(-50%);
       background: rgba(15, 23, 42, 0.95); border: 1px solid var(--border);
@@ -634,11 +697,39 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           <button id="btnStartRotateNow" type="button" style="flex:1.1;height:36px;font-size:13px;">▶ Tự học ngay</button>
           <button id="btnQuickProgress" type="button" style="flex:1;height:36px;font-size:12.5px;background:#065F46;color:#ECFDF5;border:1px solid #10B981;">⚡ Đánh dấu nhanh</button>
         </div>
+        <div class="strat-seg" title="Chiến lược xếp thứ tự xoay vòng tự động">
+          <button id="btnStratOrder" type="button" class="active">Thứ tự</button>
+          <button id="btnStratSmart" type="button">🧠 Thông minh</button>
+          <button id="btnStratFinish" type="button">🏁 Về đích</button>
+        </div>
       </div>
       <div id="timerList" class="timer-list"></div>
+      <div id="activityCard" class="activity-card">
+        <div class="row" style="justify-content:space-between;">
+          <button id="btnToggleActivity" type="button" style="background:transparent;border:0;padding:0;font-size:13px;font-weight:700;color:var(--text);">📜 Nhật ký 24/7 ▾</button>
+          <button id="btnRefreshActivity" type="button" style="height:26px;padding:0 9px;font-size:11.5px;">↻ Làm mới</button>
+        </div>
+        <div id="activityList" class="activity-list"></div>
+      </div>
     </div>
 
     <div id="progressView">
+      <div class="panel-card">
+        <div class="row" style="justify-content:space-between;">
+          <span style="font-size:13.5px;font-weight:700;">🏆 Tổng quan tiến độ lớp</span>
+          <span id="kpiOverallPct" class="kpi-val ok">0%</span>
+        </div>
+        <div class="pv-bar-track" style="height:8px;"><div id="kpiOverallBar" class="pv-bar-fill done" style="width:0%;"></div></div>
+        <div class="kpi-grid">
+          <div class="kpi-pill"><span class="kpi-label">🏆 Xong 100%</span><span id="kpiStudentsDone" class="kpi-val ok">0/0</span></div>
+          <div class="kpi-pill"><span class="kpi-label">⚡ Tốc độ</span><span id="kpiSpeed" class="kpi-val info">0 bài/h</span></div>
+          <div class="kpi-pill"><span class="kpi-label">⏱ Dự kiến vòng</span><span id="kpiEta" class="kpi-val warn">--</span></div>
+        </div>
+        <div class="row">
+          <button id="btnExportCsv" type="button" style="flex:1;height:34px;font-size:12px;background:#0F766E;color:#ECFEFF;border:1px solid #14B8A6;">📥 Xuất Excel (CSV)</button>
+          <button id="btnCopyReport" type="button" style="flex:1;height:34px;font-size:12px;background:#1E3A8A;color:#DBEAFE;border:1px solid #3B82F6;">📋 Copy báo cáo</button>
+        </div>
+      </div>
       <div class="panel-card">
         <div class="row" style="justify-content:space-between;">
           <span style="font-size:13.5px;font-weight:700;">📊 Tiến độ % từng môn &amp; học viên</span>
@@ -653,6 +744,13 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         <div class="course-scope-seg">
           <button id="btnProgFilterStudied" type="button" class="active">📖 Chỉ môn đã học</button>
           <button id="btnProgFilterAll" type="button">📚 Tất cả môn</button>
+        </div>
+        <input id="progSearchInput" class="search-input" type="search" placeholder="🔍 Tìm học viên theo tên hoặc CCCD..." />
+        <div class="filter-chips">
+          <button id="btnProgStAll" type="button" class="filter-chip active">Tất cả</button>
+          <button id="btnProgStActive" type="button" class="filter-chip">Đang học</button>
+          <button id="btnProgStIncomplete" type="button" class="filter-chip">Chưa xong</button>
+          <button id="btnProgStDone" type="button" class="filter-chip">100% Xong</button>
         </div>
       </div>
       <div id="progressStudentsList" style="display:flex;flex-direction:column;gap:8px;"></div>
@@ -709,6 +807,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       <div class="row" style="justify-content:space-between;padding:0 2px;">
         <span style="font-size:13px;font-weight:700;">Danh sách tài khoản</span>
       </div>
+      <input id="accSearchInput" class="search-input" type="search" placeholder="🔍 Lọc nhanh theo tên, CCCD hoặc ghi chú..." />
       <div id="accountsList" style="display:flex;flex-direction:column;gap:8px;"></div>
     </div>
   </div>
@@ -743,6 +842,19 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         <button id="btnCloseMenu" type="button" style="width:32px;height:32px;">✕</button>
       </div>
       <div id="serverHealthBox" class="health-box">Đang đọc thông số máy chủ Cloud...</div>
+      <div style="font-size:11.5px;color:var(--muted);margin-bottom:-4px;">Chất lượng ảnh / Tiết kiệm 4G</div>
+      <div class="strat-seg">
+        <button id="btnQualSaver" type="button">4G Tiết kiệm</button>
+        <button id="btnQualBalanced" type="button" class="active">Chuẩn</button>
+        <button id="btnQualHd" type="button">Sắc nét</button>
+      </div>
+      <div class="row">
+        <button id="btnDrainRam" type="button" style="flex:1;height:36px;background:#1E293B;color:#FDE047;border:1px solid #475569;">🧹 Xả RAM an toàn</button>
+        <button id="btnPushSyncNow" type="button" style="flex:1;height:36px;display:none;background:#0C4A6E;color:#E0F2FE;border:1px solid #0284C7;">☁ Đồng bộ ngay</button>
+      </div>
+      <div class="row" id="alertsTestRow" style="display:none;">
+        <button id="btnTestAlert" type="button" style="flex:1;height:34px;background:#312E81;color:#E0E7FF;border:1px solid #6366F1;">🔔 Test cảnh báo Telegram / Webhook</button>
+      </div>
       <div class="row">
         <button id="btnZoomOut" type="button" style="flex:1;height:36px;">Zoom −</button>
         <button id="btnZoomIn" type="button" style="flex:1;height:36px;">Zoom +</button>
@@ -908,9 +1020,42 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       const elBtnProgFilterStudied = document.getElementById("btnProgFilterStudied");
       const elBtnProgFilterAll = document.getElementById("btnProgFilterAll");
       let progressOnlyStudied = true;
+      let progressSearchQuery = "";
+      let progressStatusFilter = "all"; // all | active | incomplete | done
+      let accountSearchQuery = "";
+      let activityExpanded = true;
+      let frameEtags = {};
+      const FRAME_QUAL_KEY = "ecotek_cloud_frame_quality";
+      let frameQualityMode = "balanced";
+      try {
+        const sq = localStorage.getItem(FRAME_QUAL_KEY);
+        if (sq === "saver" || sq === "balanced" || sq === "hd") frameQualityMode = sq;
+      } catch (_e) {}
       const elAccountsView = document.getElementById("accountsView");
       const elTimerList = document.getElementById("timerList");
       const elAccountsList = document.getElementById("accountsList");
+      const elActivityList = document.getElementById("activityList");
+      const elBtnToggleActivity = document.getElementById("btnToggleActivity");
+      const elBtnRefreshActivity = document.getElementById("btnRefreshActivity");
+      const elBtnStratOrder = document.getElementById("btnStratOrder");
+      const elBtnStratSmart = document.getElementById("btnStratSmart");
+      const elBtnStratFinish = document.getElementById("btnStratFinish");
+      const elKpiOverallPct = document.getElementById("kpiOverallPct");
+      const elKpiOverallBar = document.getElementById("kpiOverallBar");
+      const elKpiStudentsDone = document.getElementById("kpiStudentsDone");
+      const elKpiSpeed = document.getElementById("kpiSpeed");
+      const elKpiEta = document.getElementById("kpiEta");
+      const elBtnExportCsv = document.getElementById("btnExportCsv");
+      const elBtnCopyReport = document.getElementById("btnCopyReport");
+      const elProgSearchInput = document.getElementById("progSearchInput");
+      const elAccSearchInput = document.getElementById("accSearchInput");
+      const elBtnQualSaver = document.getElementById("btnQualSaver");
+      const elBtnQualBalanced = document.getElementById("btnQualBalanced");
+      const elBtnQualHd = document.getElementById("btnQualHd");
+      const elBtnDrainRam = document.getElementById("btnDrainRam");
+      const elBtnPushSyncNow = document.getElementById("btnPushSyncNow");
+      const elAlertsTestRow = document.getElementById("alertsTestRow");
+      const elBtnTestAlert = document.getElementById("btnTestAlert");
       const elImg = document.getElementById("liveImg");
       const elPh = document.getElementById("placeholder");
       const elPhText = document.getElementById("phText");
@@ -1651,21 +1796,36 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
 
       function renderHealth() {
         const si = state.server_info || {};
+        const an = state.analytics || {};
         const open = Number(si.open_tabs || 0);
         const sleeping = Number(si.sleeping_tabs || 0);
         const maxT = Number(si.max_open_tabs || 4);
         const rUsed = Number(si.ram_used_mb || 0);
         const rLim = Number(si.ram_limit_mb || 0);
+        const rPeak = Number(an.ram_peak_mb || 0);
         const up = Number(si.uptime_sec || 0);
-        const ramStr = rLim > 0 ? `${rUsed} / ${rLim} MB` : (rUsed > 0 ? `${rUsed} MB` : "Cloud Linux");
+        const ramPct = rLim > 0 ? Math.min(100, Math.round((rUsed / rLim) * 100)) : 0;
+        const ramCls = ramPct >= 82 ? "crit" : (ramPct >= 65 ? "warn" : "");
+        const ramStr = rLim > 0
+          ? `${rUsed} / ${rLim} MB (${ramPct}%${rPeak > 0 ? ` • Đỉnh ${rPeak} MB` : ""})`
+          : (rUsed > 0 ? `${rUsed} MB` : "Cloud Linux");
         const upM = Math.floor(up / 60);
         const sleepStr = sleeping > 0 ? ` (<span style="color:#7DD3FC;">${sleeping} ngủ ngầm</span>)` : "";
+        const ramBar = rLim > 0
+          ? `<div class="ram-track"><div class="ram-fill ${ramCls}" style="width:${ramPct}%;"></div></div>`
+          : "";
         const tip = si.low_mem
           ? `<div style="color:#FDE047;margin-top:4px;">⚡ Gói Free tiết kiệm RAM: chạy tối đa ${maxT} tab đếm giờ cùng lúc (💤 ngủ chạy ngầm vẫn đếm giờ; ⏹ ngủ sâu chỉ giữ cookie, KHÔNG chạy giờ).</div>`
           : "";
         const drainLine = si.browser_recycle_pending
           ? `<div style="color:#FDE047;margin-top:4px;">🧹 Đang chờ các tab đang học xong bài để xả sạch cache Chromium (không mất tiến độ).</div>`
           : "";
+        const healPills = `<div class="health-pills">`
+          + `<span class="health-pill">🛠 Watchdog: <b>${Number(an.watchdog_heals_count || 0)}</b></span>`
+          + `<span class="health-pill">🔑 Tự ĐN: <b>${Number(an.auto_relogins_count || 0)}</b></span>`
+          + `<span class="health-pill">🧹 Xả RAM: <b>${Number(an.ram_recycles_count || 0)}</b></span>`
+          + `<span class="health-pill">⚡ Xong phiên: <b>${Number(an.lessons_completed_session || 0)} bài</b></span>`
+          + `</div>`;
         let syncLine = "";
         if (si.remote_sync_enabled) {
           const stMap = { restored: "Đã khôi phục", synced: "Đã đồng bộ", idle: "Sẵn sàng", error: "Lỗi đồng bộ" };
@@ -1675,6 +1835,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         } else {
           syncLine = `<div style="color:#94A3B8;margin-top:4px;">💾 Đồng bộ Cloud: <b>Tắt</b> — đang dùng sao lưu tự động trên ĐT</div>`;
         }
+        if (elBtnPushSyncNow) elBtnPushSyncNow.style.display = si.remote_sync_enabled ? "inline-flex" : "none";
+        if (elAlertsTestRow) elAlertsTestRow.style.display = an.alerts_enabled ? "flex" : "none";
         const bk = loadLocalBackup();
         const bkCnt = bk ? bk.entries.length : 0;
         const bkCp = bk ? formatCheckpointSummary(bk.checkpoint) : "";
@@ -1682,8 +1844,70 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           ? `<div style="color:#86EFAC;margin-top:4px;">💾 Sao lưu ĐT: <b>${bkCnt} HV</b> (${escapeHtml(formatBackupTime(bk.saved_at))})${bkCp ? " • " + escapeHtml(bkCp) : ""}</div>`
           : `<div style="color:#94A3B8;margin-top:4px;">💾 Sao lưu ĐT: Chưa có dữ liệu</div>`;
         elServerHealth.innerHTML =
-          `<b>Trạng thái Cloud:</b> Đang mở <b>${open}/${maxT}</b> tab${sleepStr} • RAM: <b>${ramStr}</b> • Uptime: <b>${upM} phút</b>${tip}${drainLine}${syncLine}${bkLine}`;
+          `<b>Trạng thái Cloud:</b> Đang mở <b>${open}/${maxT}</b> tab${sleepStr} • Uptime: <b>${upM} phút</b>`
+          + `<div style="margin-top:3px;">RAM: <b>${ramStr}</b></div>${ramBar}${healPills}${tip}${drainLine}${syncLine}${bkLine}`;
         renderMaintenanceButtons();
+        syncQualityButtons();
+      }
+
+      function syncQualityButtons() {
+        if (elBtnQualSaver) elBtnQualSaver.classList.toggle("active", frameQualityMode === "saver");
+        if (elBtnQualBalanced) elBtnQualBalanced.classList.toggle("active", frameQualityMode === "balanced");
+        if (elBtnQualHd) elBtnQualHd.classList.toggle("active", frameQualityMode === "hd");
+      }
+
+      function setFrameQuality(mode) {
+        if (mode !== "saver" && mode !== "balanced" && mode !== "hd") return;
+        frameQualityMode = mode;
+        try { localStorage.setItem(FRAME_QUAL_KEY, mode); } catch (_e) {}
+        syncQualityButtons();
+        const labels = { saver: "📶 4G Tiết kiệm dữ liệu", balanced: "⚖️ Chất lượng chuẩn", hd: "✨ Sắc nét HD" };
+        showToast(labels[mode]);
+      }
+
+      function formatRelTime(tsSec) {
+        const diff = Math.max(0, Math.floor(Date.now() / 1000) - Number(tsSec || 0));
+        if (diff < 60) return `${diff}s`;
+        if (diff < 3600) return `${Math.floor(diff / 60)}p`;
+        if (diff < 86400) return `${Math.floor(diff / 3600)}g`;
+        return `${Math.floor(diff / 86400)}n`;
+      }
+
+      function activityIcon(kind) {
+        const map = {
+          lesson_done: "✅",
+          course_done: "🎓",
+          round_done: "🏆",
+          watchdog_heal: "🛠",
+          relogin: "🔑",
+          ram_drain: "🧹",
+          priority: "⚡",
+          strategy: "🧠"
+        };
+        return map[kind] || "ℹ️";
+      }
+
+      function renderActivityFeed(events) {
+        if (!elActivityList) return;
+        elActivityList.style.display = activityExpanded ? "flex" : "none";
+        if (elBtnToggleActivity) {
+          elBtnToggleActivity.textContent = activityExpanded ? "📜 Nhật ký 24/7 ▾" : "📜 Nhật ký 24/7 ▸";
+        }
+        const list = Array.isArray(events) ? events : (Array.isArray(state.recent_activity) ? state.recent_activity : []);
+        if (!list.length) {
+          elActivityList.innerHTML = `<div style="font-size:11.5px;color:var(--muted);padding:4px 2px;">Chưa có sự kiện nào trong phiên này.</div>`;
+          return;
+        }
+        elActivityList.innerHTML = list.map(ev => {
+          return `<div class="activity-row"><span>${activityIcon(ev.kind)}</span><span class="activity-msg">${escapeHtml(ev.message || "")}</span><span class="activity-time">${escapeHtml(formatRelTime(ev.ts))}</span></div>`;
+        }).join("");
+      }
+
+      function renderStrategyButtons() {
+        const strat = String((state.auto_rotate && state.auto_rotate.strategy) || "order");
+        if (elBtnStratOrder) elBtnStratOrder.classList.toggle("active", strat === "order");
+        if (elBtnStratSmart) elBtnStratSmart.classList.toggle("active", strat === "smart");
+        if (elBtnStratFinish) elBtnStratFinish.classList.toggle("active", strat === "finish_first");
       }
 
       function isDefaultPlaceholderAccounts(accounts) {
@@ -2013,10 +2237,28 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
 
       function renderProgressView() {
         const si = (state && state.server_info) || {};
+        const an = (state && state.analytics) || {};
         const ps = si.progress_sync || {};
         const running = !!ps.running;
+        const avgPct = Math.max(0, Math.min(100, Number(an.overall_avg_pct || 0)));
+        if (elKpiOverallPct) elKpiOverallPct.textContent = `${avgPct}%`;
+        if (elKpiOverallBar) elKpiOverallBar.style.width = `${avgPct}%`;
+        if (elKpiStudentsDone) elKpiStudentsDone.textContent = `${Number(an.students_all_done || 0)}/${Number(an.total_students || (state.accounts || []).length)}`;
+        if (elKpiSpeed) elKpiSpeed.textContent = `${Number(an.lessons_per_hour || 0)} bài/h`;
+        if (elKpiEta) {
+          const etaM = Number(an.eta_round_minutes || 0);
+          elKpiEta.textContent = etaM > 0 ? `~${etaM} phút` : "--";
+        }
         if (elBtnProgFilterStudied) elBtnProgFilterStudied.classList.toggle("active", progressOnlyStudied);
         if (elBtnProgFilterAll) elBtnProgFilterAll.classList.toggle("active", !progressOnlyStudied);
+        const stMapBtns = {
+          all: "btnProgStAll", active: "btnProgStActive",
+          incomplete: "btnProgStIncomplete", done: "btnProgStDone"
+        };
+        for (const [k, bid] of Object.entries(stMapBtns)) {
+          const elB = document.getElementById(bid);
+          if (elB) elB.classList.toggle("active", progressStatusFilter === k);
+        }
         if (elProgressSyncBadge) {
           elProgressSyncBadge.className = "badge " + (running ? "info" : (ps.error ? "err" : (ps.last_at ? "ok" : "")));
           elProgressSyncBadge.textContent = running
@@ -2042,10 +2284,21 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         }
         if (!elProgressStudentsList) return;
         elProgressStudentsList.innerHTML = "";
+        const qNorm = String(progressSearchQuery || "").trim().toLowerCase();
         for (const a of (state.accounts || [])) {
+          const allCourses = Array.isArray(a.courses) ? a.courses : [];
+          const doneCount = allCourses.filter(c => c.completed || Number(c.progress_pct) >= 100).length;
+          const totalCount = allCourses.length;
+          const isAllDone = totalCount > 0 && doneCount >= totalCount;
+          if (qNorm) {
+            const hay = `${a.name || ""} ${a.cccd || ""} ${a.note || ""}`.toLowerCase();
+            if (!hay.includes(qNorm)) continue;
+          }
+          if (progressStatusFilter === "active" && !a.initialized) continue;
+          if (progressStatusFilter === "done" && !isAllDone) continue;
+          if (progressStatusFilter === "incomplete" && isAllDone) continue;
           const card = document.createElement("div");
           card.className = "pv-student-card";
-          const allCourses = Array.isArray(a.courses) ? a.courses : [];
           const curCoursePath = canonicalCoursePathJs(a.current_course_url || "");
           const isCourseStudied = (c) => {
             if (c.completed) return true;
@@ -2055,8 +2308,6 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             return false;
           };
           const courses = progressOnlyStudied ? allCourses.filter(isCourseStudied) : allCourses;
-          const doneCount = allCourses.filter(c => c.completed || Number(c.progress_pct) >= 100).length;
-          const totalCount = allCourses.length;
           const top = document.createElement("div");
           top.className = "row";
           top.style.justifyContent = "space-between";
@@ -2197,11 +2448,14 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       }
 
       function renderTimerList() {
+        renderStrategyButtons();
+        renderActivityFeed();
         elTimerList.innerHTML = "";
         for (const a of state.accounts) {
           const card = document.createElement("div");
           const fin = isTimerFinished(a);
           const doneRound = a.rotation_state === "completed" && !a.initialized;
+          const isQueued = a.rotation_state === "queued" && !a.initialized;
           const paused = !!a.timer_paused && !fin;
           const attn = !fin && !paused && isNeedsAttn(a);
           let cls = "timer-card";
@@ -2219,7 +2473,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           const subText = a.sleeping
             ? ("💤 Ngủ chạy ngầm • " + (a.timer_note || a.page_title || "Đã đăng nhập"))
             : (!a.initialized
-              ? (a.rotation_state === "queued"
+              ? (isQueued
                 ? `⏳ Chờ lượt #${a.queue_pos || 1} (tự mở học khi có slot)`
                 : (doneRound
                   ? `✅ Đã xong lượt • Tự ngủ sâu${doneLessonsNote}`
@@ -2229,6 +2483,9 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           const mmssStyle = doneRound ? ' style="font-size:14px;"' : "";
           const doneBtnCls = doneRound ? "timer-done-btn undo" : "timer-done-btn";
           const doneBtnLbl = doneRound ? "↩ Học lại" : "✅ Xong";
+          const prioBtnHtml = isQueued
+            ? `<button class="timer-prio-btn" type="button" title="Đưa học viên này lên đầu hàng đợi">⚡ Ưu tiên</button>`
+            : "";
           card.innerHTML = `
             <div class="timer-top">
               <span class="dot ${a.status || 'idle'}"></span>
@@ -2237,6 +2494,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             </div>
             <div class="timer-sub">
               <span class="timer-page">${escapeHtml(subText)}</span>
+              ${prioBtnHtml}
               <button class="${doneBtnCls}" type="button" title="${doneRound ? "Bỏ đánh dấu xong lượt" : "Đánh dấu học viên này đã xong lượt"}">${doneBtnLbl}</button>
             </div>
             <div class="prog-track"><div class="prog-fill" style="width:${pct}%"></div></div>
@@ -2245,6 +2503,17 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             selectAccount(a.id);
             setViewMode("single");
           };
+          const pBtn = card.querySelector(".timer-prio-btn");
+          if (pBtn) {
+            pBtn.onclick = async (ev) => {
+              ev.stopPropagation();
+              const r = await apiPost("/api/rotation/prioritize", { account_id: a.id, start_now: true });
+              if (r && r.ok) {
+                showToast("⚡ Đã ưu tiên lên đầu: " + a.name);
+                await loadState();
+              }
+            };
+          }
           card.querySelector(".timer-done-btn").onclick = async (ev) => {
             ev.stopPropagation();
             const payload = doneRound
@@ -2277,7 +2546,12 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
 
       function renderAccountsList() {
         elAccountsList.innerHTML = "";
+        const qNorm = String(accountSearchQuery || "").trim().toLowerCase();
         for (const a of state.accounts) {
+          if (qNorm) {
+            const hay = `${a.name || ""} ${a.cccd || ""} ${a.note || ""}`.toLowerCase();
+            if (!hay.includes(qNorm)) continue;
+          }
           const card = document.createElement("div");
           card.className = "acc-card" + (a.id === state.active_account_id ? " active" : "");
           const sub = a.cccd || a.note || "Chưa có CCCD/ghi chú";
@@ -2408,14 +2682,20 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       async function fetchFrame(accId, w, q, timeoutMs = 7000) {
         const ctrl = new AbortController();
         const tid = setTimeout(() => ctrl.abort(), timeoutMs);
+        const key = `${accId}:${w}:${q}`;
         try {
+          const hdrs = authHeaders();
+          if (frameEtags[key]) hdrs["If-None-Match"] = frameEtags[key];
           const res = await fetch(`/api/frame/${encodeURIComponent(accId)}?w=${w}&q=${q}&t=${Date.now()}`, {
             signal: ctrl.signal,
             credentials: "same-origin",
-            headers: authHeaders(),
+            headers: hdrs,
             cache: "no-store"
           });
+          if (res.status === 304) return null;
           if (!res.ok) return null;
+          const etag = res.headers.get("ETag");
+          if (etag) frameEtags[key] = etag;
           return await res.blob();
         } finally {
           clearTimeout(tid);
@@ -2435,8 +2715,16 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         refreshPending = false;
         try {
           const isBurst = Date.now() < activeUntil;
-          const q = isBurst ? 48 : 65;
-          const blob = await fetchFrame(fetchedId, 0, q, 7000);
+          let targetW = 0;
+          let q = isBurst ? 48 : 65;
+          if (frameQualityMode === "saver") {
+            targetW = 540;
+            q = isBurst ? 36 : 45;
+          } else if (frameQualityMode === "hd") {
+            targetW = 0;
+            q = isBurst ? 65 : 85;
+          }
+          const blob = await fetchFrame(fetchedId, targetW, q, 7000);
           if (blob && blob.size > 0) {
             const url = URL.createObjectURL(blob);
             elImg.onload = () => {
@@ -2965,6 +3253,129 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             } else {
               showToast("Chưa có tài khoản đã đăng nhập để tự học");
             }
+          }
+        };
+      }
+      async function setStrategy(strat) {
+        const r = await apiPost("/api/auto_rotate", { strategy: strat });
+        if (r && r.ok) {
+          const names = { order: "Theo thứ tự", smart: "🧠 Thông minh", finish_first: "🏁 Về đích trước" };
+          showToast("Chiến lược xoay vòng: " + (names[strat] || strat));
+          await loadState();
+        }
+      }
+      if (elBtnStratOrder) elBtnStratOrder.onclick = () => setStrategy("order");
+      if (elBtnStratSmart) elBtnStratSmart.onclick = () => setStrategy("smart");
+      if (elBtnStratFinish) elBtnStratFinish.onclick = () => setStrategy("finish_first");
+      if (elBtnToggleActivity) {
+        elBtnToggleActivity.onclick = () => {
+          activityExpanded = !activityExpanded;
+          renderActivityFeed();
+        };
+      }
+      if (elBtnRefreshActivity) {
+        elBtnRefreshActivity.onclick = async () => {
+          const res = await fetch("/api/activity?limit=30", { credentials: "same-origin", headers: authHeaders() });
+          if (res.ok) {
+            const data = await res.json();
+            if (data && data.events) {
+              state.recent_activity = data.events;
+              if (data.analytics) state.analytics = data.analytics;
+              renderActivityFeed(data.events);
+              showToast("Đã làm mới nhật ký 24/7");
+            }
+          }
+        };
+      }
+      if (elProgSearchInput) {
+        elProgSearchInput.oninput = () => {
+          progressSearchQuery = elProgSearchInput.value || "";
+          renderProgressView();
+        };
+      }
+      for (const [k, bid] of [["all", "btnProgStAll"], ["active", "btnProgStActive"], ["incomplete", "btnProgStIncomplete"], ["done", "btnProgStDone"]]) {
+        const elB = document.getElementById(bid);
+        if (elB) elB.onclick = () => { progressStatusFilter = k; renderProgressView(); };
+      }
+      if (elBtnExportCsv) {
+        elBtnExportCsv.onclick = async () => {
+          try {
+            const res = await fetch("/api/reports/progress.csv", { credentials: "same-origin", headers: authHeaders() });
+            if (!res.ok) { showToast("Không xuất được CSV"); return; }
+            const blob = await res.blob();
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(blob);
+            a.download = "ecotek_progress.csv";
+            document.body.appendChild(a);
+            a.click();
+            setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 800);
+            showToast("📥 Đã tải báo cáo Excel (CSV)");
+          } catch (_e) {
+            showToast("Lỗi tải báo cáo CSV");
+          }
+        };
+      }
+      if (elBtnCopyReport) {
+        elBtnCopyReport.onclick = async () => {
+          const an = state.analytics || {};
+          const lines = [
+            `📊 BÁO CÁO TIẾN ĐỘ ECOTEK (${new Date().toLocaleString("vi-VN")})`,
+            `• Trung bình lớp: ${Number(an.overall_avg_pct || 0)}% | Xong 100%: ${Number(an.students_all_done || 0)}/${Number(an.total_students || (state.accounts || []).length)} HV`,
+            `• Tốc độ: ${Number(an.lessons_per_hour || 0)} bài/giờ`
+          ];
+          for (const a of (state.accounts || [])) {
+            const cs = Array.isArray(a.courses) ? a.courses : [];
+            const dCnt = cs.filter(c => c.completed || Number(c.progress_pct) >= 100).length;
+            const avg = cs.length ? Math.round(cs.reduce((s, c) => s + (c.completed ? 100 : Number(c.progress_pct || 0)), 0) / cs.length) : 0;
+            lines.push(`- #${a.index} ${a.name}: ${cs.length ? `${avg}% (${dCnt}/${cs.length} môn)` : "Chưa sync"}`);
+          }
+          const txt = lines.join("\\n");
+          try {
+            await navigator.clipboard.writeText(txt);
+            showToast("📋 Đã copy báo cáo Zalo/Messenger!");
+          } catch (_e) {
+            showToast("Không copy tự động được — hãy thử Xuất CSV");
+          }
+        };
+      }
+      if (elAccSearchInput) {
+        elAccSearchInput.oninput = () => {
+          accountSearchQuery = elAccSearchInput.value || "";
+          renderAccountsList();
+        };
+      }
+      if (elBtnQualSaver) elBtnQualSaver.onclick = () => setFrameQuality("saver");
+      if (elBtnQualBalanced) elBtnQualBalanced.onclick = () => setFrameQuality("balanced");
+      if (elBtnQualHd) elBtnQualHd.onclick = () => setFrameQuality("hd");
+      if (elBtnDrainRam) {
+        elBtnDrainRam.onclick = async () => {
+          const r = await apiPost("/api/maintenance/drain_ram", {});
+          if (r && r.ok) {
+            showToast(r.message || "🧹 Đã kích hoạt xả RAM an toàn");
+            await loadState();
+          }
+        };
+      }
+      if (elBtnPushSyncNow) {
+        elBtnPushSyncNow.onclick = async () => {
+          elBtnPushSyncNow.disabled = true;
+          try {
+            const r = await apiPost("/api/sync/push", {});
+            showToast(r && r.ok ? "☁ Đã đồng bộ lên Cloud!" : "Đồng bộ chưa thực hiện được");
+            await loadState();
+          } finally {
+            elBtnPushSyncNow.disabled = false;
+          }
+        };
+      }
+      if (elBtnTestAlert) {
+        elBtnTestAlert.onclick = async () => {
+          elBtnTestAlert.disabled = true;
+          try {
+            const r = await apiPost("/api/alerts/test", {});
+            showToast(r && r.ok ? "🔔 Đã gửi cảnh báo thử nghiệm!" : ("Lỗi: " + ((r && r.error) || "chưa cấu hình")));
+          } finally {
+            elBtnTestAlert.disabled = false;
           }
         };
       }

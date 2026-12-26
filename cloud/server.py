@@ -12,6 +12,7 @@ import json
 import os
 import time
 import urllib.parse
+import zlib
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
@@ -370,7 +371,22 @@ def create_app(
         if not data:
             status = 404 if err == "account_not_found" else 503
             return _json({"error": err or "no_frame"}, status_code=status)
-        resp = Response(content=data, media_type="image/jpeg", headers=_NO_STORE_HEADERS)
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        etag = f'"{crc:08x}-{len(data)}"'
+        inm = (request.headers.get("if-none-match") or "").strip()
+        if inm == etag:
+            resp = Response(
+                status_code=304,
+                headers={**_NO_STORE_HEADERS, "ETag": etag},
+            )
+            if cookie_tok is not None:
+                _set_auth_cookie(resp, cookie_tok, is_https=_https_ctx.get())
+            return resp
+        resp = Response(
+            content=data,
+            media_type="image/jpeg",
+            headers={**_NO_STORE_HEADERS, "ETag": etag},
+        )
         if cookie_tok is not None:
             _set_auth_cookie(resp, cookie_tok, is_https=_https_ctx.get())
         return resp
@@ -557,13 +573,27 @@ def create_app(
             enabled_arg = body["enabled"] if "enabled" in body else None
             next_arg = body["auto_next_lesson"] if "auto_next_lesson" in body else None
             course_arg = body["auto_next_course"] if "auto_next_course" in body else None
-            if enabled_arg is None and next_arg is None and course_arg is None:
+            strat_arg = body["strategy"] if "strategy" in body else None
+            if (
+                enabled_arg is None
+                and next_arg is None
+                and course_arg is None
+                and strat_arg is None
+            ):
                 enabled_arg = True
-            rot = mgr.set_auto_rotate(
-                enabled=bool(enabled_arg) if enabled_arg is not None else None,
-                auto_next_lesson=bool(next_arg) if next_arg is not None else None,
-                auto_next_course=bool(course_arg) if course_arg is not None else None,
-            )
+            try:
+                rot = mgr.set_auto_rotate(
+                    enabled=bool(enabled_arg) if enabled_arg is not None else None,
+                    auto_next_lesson=bool(next_arg) if next_arg is not None else None,
+                    auto_next_course=bool(course_arg) if course_arg is not None else None,
+                    strategy=str(strat_arg) if strat_arg is not None else None,
+                )
+            except TypeError:
+                rot = mgr.set_auto_rotate(
+                    enabled=bool(enabled_arg) if enabled_arg is not None else None,
+                    auto_next_lesson=bool(next_arg) if next_arg is not None else None,
+                    auto_next_course=bool(course_arg) if course_arg is not None else None,
+                )
         payload: dict[str, Any] = {"ok": True, "auto_rotate": rot}
         if step_res:
             payload["step"] = step_res
@@ -1047,6 +1077,115 @@ def create_app(
         return _json(
             res if isinstance(res, dict) else {"ok": False, "error": reason},
             status_code=status_code,
+            cookie_tok=cookie_tok,
+        )
+
+    @app.post("/api/rotation/prioritize")
+    async def api_rotation_prioritize(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        acc_id = str(body.get("account_id") or "").strip()
+        if not acc_id:
+            return _json(
+                {"ok": False, "error": "missing_account_id"},
+                status_code=400,
+                cookie_tok=cookie_tok,
+            )
+        if not hasattr(mgr, "prioritize_account"):
+            return _json(
+                {"ok": False, "error": "unsupported"},
+                status_code=400,
+                cookie_tok=cookie_tok,
+            )
+        res = await mgr.prioritize_account(
+            acc_id, start_now=bool(body.get("start_now", False))
+        )
+        code = 200 if res.get("ok") else 404
+        return _json(res, status_code=code, cookie_tok=cookie_tok)
+
+    @app.get("/api/activity")
+    async def api_activity(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        try:
+            limit = max(1, min(100, int(request.query_params.get("limit") or "50")))
+        except ValueError:
+            limit = 50
+        kind = str(request.query_params.get("kind") or "").strip()
+        events = (
+            mgr.get_activity_log(limit=limit, kind=kind)
+            if hasattr(mgr, "get_activity_log")
+            else []
+        )
+        analytics = mgr.get_analytics() if hasattr(mgr, "get_analytics") else {}
+        return _json(
+            {"ok": True, "events": events, "analytics": analytics},
+            cookie_tok=cookie_tok,
+        )
+
+    @app.get("/api/analytics")
+    async def api_analytics(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        analytics = mgr.get_analytics() if hasattr(mgr, "get_analytics") else {}
+        return _json({"ok": True, "analytics": analytics}, cookie_tok=cookie_tok)
+
+    @app.get("/api/reports/progress.csv")
+    async def api_reports_progress_csv(request: Request) -> Response:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        csv_text = (
+            mgr.export_progress_csv()
+            if hasattr(mgr, "export_progress_csv")
+            else "\ufeffSTT,Họ tên\n"
+        )
+        resp = Response(
+            content=csv_text.encode("utf-8"),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                **_NO_STORE_HEADERS,
+                "Content-Disposition": 'attachment; filename="ecotek_progress.csv"',
+            },
+        )
+        if cookie_tok is not None:
+            _set_auth_cookie(resp, cookie_tok, is_https=_https_ctx.get())
+        return resp
+
+    @app.post("/api/maintenance/drain_ram")
+    async def api_maintenance_drain_ram(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        if not hasattr(mgr, "request_manual_ram_drain"):
+            return _json(
+                {"ok": False, "error": "unsupported"},
+                status_code=400,
+                cookie_tok=cookie_tok,
+            )
+        res = await mgr.request_manual_ram_drain()
+        return _json(res, cookie_tok=cookie_tok)
+
+    @app.post("/api/alerts/test")
+    async def api_alerts_test(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        notifier = getattr(mgr, "alerts", None)
+        if notifier is None or not hasattr(notifier, "send_test"):
+            return _json(
+                {"ok": False, "error": "alerts_unsupported"},
+                status_code=400,
+                cookie_tok=cookie_tok,
+            )
+        res = await notifier.send_test()
+        return _json(
+            res,
+            status_code=200 if res.get("ok") else 400,
             cookie_tok=cookie_tok,
         )
 
