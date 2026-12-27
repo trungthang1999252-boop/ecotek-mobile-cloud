@@ -210,4 +210,74 @@ describe("ecotek-router", () => {
     expect(res.headers.get("X-EcoTek-Origin")).toBe("render");
     expect(await res.text()).toBe("render-ok");
   });
+
+  it("retries /healthz once and keeps routing to PC when second attempt succeeds", async () => {
+    await env.ROUTER_KV.put("pc_url", PC_URL);
+
+    let probeAttempts = 0;
+    mockOutboundFetch({
+      [`GET ${PC_URL}/healthz`]: () => {
+        probeAttempts += 1;
+        if (probeAttempts === 1) {
+          throw new Error("Transient timeout");
+        }
+        return new Response("ok", { status: 200 });
+      },
+      [`GET ${PC_URL}/api/status`]: () =>
+        new Response(JSON.stringify({ origin: "pc" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+
+    const res = await exports.default.fetch("https://router.example.com/api/status");
+    expect(probeAttempts).toBe(2);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("X-EcoTek-Origin")).toBe("pc");
+    expect(await res.json()).toEqual({ origin: "pc" });
+  });
+
+  it("returns friendly auto-refreshing 503 Vietnamese waking page when Render returns 502 on HTML GET", async () => {
+    mockOutboundFetch({
+      [`GET ${RENDER_URL}/`]: () => new Response("Bad Gateway", { status: 502 }),
+    });
+
+    const res = await exports.default.fetch("https://router.example.com/", {
+      method: "GET",
+      headers: {
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      },
+    });
+
+    expect(res.status).toBe(503);
+    expect(res.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    expect(res.headers.get("Retry-After")).toBe("4");
+    expect(res.headers.get("X-EcoTek-Origin")).toBe("render-waking");
+
+    const html = await res.text();
+    expect(html).toContain('<meta http-equiv="refresh" content="4">');
+    expect(html).toContain("⏳ Đang đánh thức máy chủ dự phòng Render...");
+    expect(html).toContain("Máy tính đang ngoại tuyến. Hệ thống đang tự động khởi động Render và sẽ tự tải lại sau 4 giây.");
+    expect(html).toContain("Tải lại ngay");
+  });
+
+  it("preserves raw upstream status from Render for non-HTML API requests", async () => {
+    mockOutboundFetch({
+      [`GET ${RENDER_URL}/api/ping`]: () =>
+        new Response(JSON.stringify({ error: "bad gateway" }), {
+          status: 502,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+
+    const res = await exports.default.fetch("https://router.example.com/api/ping", {
+      method: "GET",
+      headers: { Accept: "application/json" },
+    });
+
+    expect(res.status).toBe(502);
+    expect(res.headers.get("X-EcoTek-Origin")).toBe("render");
+    expect(await res.json()).toEqual({ error: "bad gateway" });
+  });
 });

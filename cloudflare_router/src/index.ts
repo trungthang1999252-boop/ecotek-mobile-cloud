@@ -1,10 +1,80 @@
 const DEFAULT_RENDER_URL = "https://ecotek-cloud-phone.onrender.com";
-const HEALTH_CACHE_TTL_SECONDS = 15;
-const HEALTH_TIMEOUT_MS = 1800;
+const HEALTH_CACHE_POSITIVE_TTL_SECONDS = 15;
+const HEALTH_CACHE_NEGATIVE_TTL_SECONDS = 8;
+const HEALTH_TIMEOUT_MS = 3500;
+const HEALTH_RETRY_TIMEOUT_MS = 2500;
 const MAX_FALLBACK_CLONE_BYTES = 10 * 1024 * 1024;
 const KV_KEY_PC_URL = "pc_url";
 const KV_KEY_PC_META = "pc_meta";
 const TUNNEL_DEAD_STATUSES = new Set([502, 503, 530]);
+const RENDER_WAKING_STATUSES = new Set([502, 503, 504]);
+
+const RENDER_WAKING_HTML = `<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="refresh" content="4">
+  <title>Đang đánh thức máy chủ dự phòng Render...</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+    }
+    .card {
+      width: 100%;
+      max-width: 440px;
+      padding: 28px 24px;
+      border-radius: 16px;
+      background: #1e293b;
+      border: 1px solid #334155;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+      text-align: center;
+    }
+    h1 {
+      margin: 0 0 12px;
+      font-size: 1.25rem;
+      line-height: 1.4;
+      color: #fbbf24;
+    }
+    p {
+      margin: 0 0 22px;
+      font-size: 0.975rem;
+      line-height: 1.6;
+      color: #cbd5e1;
+    }
+    button {
+      appearance: none;
+      border: none;
+      border-radius: 10px;
+      padding: 12px 20px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      background: #3b82f6;
+      color: #ffffff;
+      cursor: pointer;
+    }
+    button:hover {
+      background: #2563eb;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>⏳ Đang đánh thức máy chủ dự phòng Render...</h1>
+    <p>Máy tính đang ngoại tuyến. Hệ thống đang tự động khởi động Render và sẽ tự tải lại sau 4 giây.</p>
+    <button type="button" onclick="window.location.reload()">Tải lại ngay</button>
+  </main>
+</body>
+</html>`;
 
 interface PcMeta {
   pc_url: string;
@@ -51,9 +121,10 @@ async function getCachedHealth(pcUrl: string): Promise<boolean | null> {
 
 async function setCachedHealth(pcUrl: string, alive: boolean): Promise<void> {
   try {
+    const ttl = alive ? HEALTH_CACHE_POSITIVE_TTL_SECONDS : HEALTH_CACHE_NEGATIVE_TTL_SECONDS;
     const cacheResp = new Response(alive ? "1" : "0", {
       headers: {
-        "Cache-Control": `max-age=${HEALTH_CACHE_TTL_SECONDS}`,
+        "Cache-Control": `max-age=${ttl}`,
         "Content-Type": "text/plain; charset=utf-8",
       },
     });
@@ -285,22 +356,29 @@ async function handleRouterControl(request: Request, env: Env, url: URL): Promis
   return jsonResponse({ ok: false, error: "Not found" }, 404);
 }
 
+async function probePcHealth(pcUrl: string, timeoutMs: number): Promise<boolean> {
+  try {
+    const resp = await fetch(`${pcUrl}/healthz`, {
+      method: "GET",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const ok = resp.ok;
+    await resp.body?.cancel().catch(() => {});
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 async function isPcAlive(pcUrl: string): Promise<boolean> {
   const cached = await getCachedHealth(pcUrl);
   if (cached !== null) {
     return cached;
   }
 
-  let alive = false;
-  try {
-    const resp = await fetch(`${pcUrl}/healthz`, {
-      method: "GET",
-      signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
-    });
-    alive = resp.ok;
-    await resp.body?.cancel().catch(() => {});
-  } catch {
-    alive = false;
+  let alive = await probePcHealth(pcUrl, HEALTH_TIMEOUT_MS);
+  if (!alive) {
+    alive = await probePcHealth(pcUrl, HEALTH_RETRY_TIMEOUT_MS);
   }
 
   await setCachedHealth(pcUrl, alive);
@@ -354,6 +432,34 @@ function shouldCloneForFallback(request: Request): boolean {
   return Number.isFinite(parsedLength) && parsedLength >= 0 && parsedLength <= MAX_FALLBACK_CLONE_BYTES;
 }
 
+function isHtmlNavigationRequest(request: Request): boolean {
+  if (request.method !== "GET") {
+    return false;
+  }
+  const accept = request.headers.get("accept") ?? "";
+  return accept.toLowerCase().includes("text/html");
+}
+
+function renderWakingResponse(): Response {
+  return new Response(RENDER_WAKING_HTML, {
+    status: 503,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Retry-After": "4",
+      "X-EcoTek-Origin": "render-waking",
+    },
+  });
+}
+
+async function finalizeRenderResponse(request: Request, renderResponse: Response): Promise<Response> {
+  if (RENDER_WAKING_STATUSES.has(renderResponse.status) && isHtmlNavigationRequest(request)) {
+    await renderResponse.body?.cancel().catch(() => {});
+    return renderWakingResponse();
+  }
+  return buildProxyResponse(renderResponse, "render");
+}
+
 async function handleProxy(request: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
   const [pcUrl, renderUrl] = [await env.ROUTER_KV.get(KV_KEY_PC_URL), getRenderUrl(env)];
 
@@ -396,11 +502,11 @@ async function handleProxy(request: Request, env: Env, ctx: ExecutionContext, ur
     }
 
     const renderResponse = await forwardToOrigin(renderUrl, requestForRender, url);
-    return buildProxyResponse(renderResponse, "render");
+    return finalizeRenderResponse(request, renderResponse);
   }
 
   const renderResponse = await forwardToOrigin(renderUrl, request, url);
-  return buildProxyResponse(renderResponse, "render");
+  return finalizeRenderResponse(request, renderResponse);
 }
 
 export default {
