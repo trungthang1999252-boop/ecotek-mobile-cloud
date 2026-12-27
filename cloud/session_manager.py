@@ -2144,6 +2144,53 @@ class CloudSessionManager:
         )
         return True
 
+    def _is_primary_pc_active_via_router(self) -> bool:
+        """Check router /healthz X-EcoTek-Origin header to detect active primary PC."""
+        try:
+            if (
+                os.name == "nt"
+                and os.environ.get("ECOTEK_CHECK_PRIMARY_ROUTER", "").strip() != "1"
+            ):
+                return False
+            router_url = os.environ.get("ECOTEK_ROUTER_URL", "").strip().rstrip("/")
+            if not router_url.startswith(("http://", "https://")):
+                return False
+            req = urllib.request.Request(
+                f"{router_url}/healthz",
+                headers={"User-Agent": "EcoTek-Cloud-Node/1.0"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                headers = getattr(resp, "headers", None)
+                origin = ""
+                if headers is not None:
+                    if hasattr(headers, "items"):
+                        for k, v in headers.items():
+                            if str(k).lower() == "x-ecotek-origin":
+                                origin = str(v).strip().lower()
+                                break
+                    elif hasattr(headers, "get"):
+                        origin = str(
+                            headers.get("X-EcoTek-Origin") or ""
+                        ).strip().lower()
+                return origin == "pc"
+        except Exception:
+            return False
+
+    async def _check_primary_pc_active(self) -> bool:
+        if (
+            os.name == "nt"
+            and os.environ.get("ECOTEK_CHECK_PRIMARY_ROUTER", "").strip() != "1"
+        ):
+            return False
+        router_url = os.environ.get("ECOTEK_ROUTER_URL", "").strip().rstrip("/")
+        if not router_url.startswith(("http://", "https://")):
+            return False
+        try:
+            return bool(await asyncio.to_thread(self._is_primary_pc_active_via_router))
+        except Exception:
+            return False
+
     def _http_self_ping_sync(self, url: str) -> int:
         req = urllib.request.Request(
             url,
@@ -2378,6 +2425,11 @@ class CloudSessionManager:
                     self._load_rotation_state()
             except asyncio.TimeoutError:
                 logger.warning("RemoteStateSync startup pull timed out after 15s; continuing startup.")
+        if await self._check_primary_pc_active():
+            self._standby_mode = True
+            logger.info(
+                "Primary PC is active via router; starting Render in Standby mode (0 tabs)."
+            )
         self._last_bg_heartbeat_mono = time.monotonic()
         if self._bg_task is None or self._bg_task.done():
             self._bg_task = asyncio.create_task(self._bg_loop(), name="EcoTekCloudBgLoop")
@@ -2881,7 +2933,9 @@ class CloudSessionManager:
             if victim.account_id not in self._rotation_participants:
                 self._rotation_participants.append(victim.account_id)
             self._rotation_active = True
-            self._ram_relief_until_mono = time.monotonic() + 30.0
+            self._ram_relief_until_mono = time.monotonic() + (
+                60.0 if self.pc_safe_mem else 30.0
+            )
             self._save_rotation_state()
             gc.collect()
             return 1
@@ -4285,7 +4339,7 @@ class CloudSessionManager:
             return 0
         rotated_in = 0
         while self._rotation_queue and self.open_tab_count() < self.max_open_tabs:
-            if self.low_mem and self.open_tab_count() >= 2:
+            if (self.low_mem or self.pc_safe_mem) and self.open_tab_count() >= 2:
                 if time.monotonic() < self._ram_relief_until_mono:
                     break
                 ram_used, ram_limit = detect_memory_limits()
@@ -5600,7 +5654,7 @@ class CloudSessionManager:
                 and self._rotation_round_progressed
             ):
                 can_pipeline = True
-                if self.low_mem and self.open_tab_count() >= 2:
+                if (self.low_mem or self.pc_safe_mem) and self.open_tab_count() >= 2:
                     if time.monotonic() < self._ram_relief_until_mono:
                         can_pipeline = False
                     else:

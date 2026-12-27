@@ -486,5 +486,178 @@ class TestWindowsRamAndPcSafeMem(unittest.TestCase):
             self.assertFalse(mgr_off.build_state()["server_info"]["pc_safe_mem"])
 
 
+class TestPcSafeMemSlotGuardAndBootStandby(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="ecotek_slot_standby_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    async def test_fill_rotation_slots_respects_relief_and_soft_ram_pressure_when_pc_safe_mem(
+        self,
+    ) -> None:
+        with (
+            mock.patch.dict(
+                "os.environ",
+                {
+                    "ECOTEK_LOW_MEM": "0",
+                    "ECOTEK_PC_SAFE_MEM": "1",
+                    "ECOTEK_MAX_OPEN_TABS": "12",
+                },
+                clear=False,
+            ),
+            mock.patch(
+                "cloud.session_manager.detect_memory_limits",
+                return_value=(3000, 4096),
+            ),
+        ):
+            mgr = CloudSessionManager(self.tmp_dir, sync_secret="tok_slot")
+
+        self.assertFalse(mgr.low_mem)
+        self.assertTrue(mgr.pc_safe_mem)
+
+        await mgr.apply_cccd_batch(
+            [
+                ("HV 1", "052205000101"),
+                ("HV 2", "052205000102"),
+                ("HV 3", "052205000103"),
+            ],
+            remove_empty_placeholders=True,
+            auto_login=False,
+        )
+        ids = [a.id for a in mgr.store.accounts]
+        for aid in ids[:2]:
+            mgr._panes[aid].initialized = True
+        mgr._rotation_queue = [ids[2]]
+
+        # 1) Active _ram_relief_until_mono blocks re-opening a 3rd tab immediately
+        mgr._ram_relief_until_mono = time.monotonic() + 60.0
+        with mock.patch(
+            "cloud.session_manager.detect_memory_limits",
+            return_value=(2000, 4096),
+        ):
+            opened = await mgr._fill_rotation_slots_unlocked(time.monotonic())
+        self.assertEqual(opened, 0)
+        self.assertEqual(mgr._rotation_queue, [ids[2]])
+
+        # 2) Expired relief still blocks if is_ram_pressured(hard=False) is True
+        mgr._ram_relief_until_mono = 0.0
+        with (
+            mock.patch(
+                "cloud.session_manager.detect_memory_limits",
+                return_value=(3900, 4096),
+            ),
+            mock.patch("cloud.session_manager.os.name", "nt"),
+        ):
+            opened_pressured = await mgr._fill_rotation_slots_unlocked(
+                time.monotonic()
+            )
+        self.assertEqual(opened_pressured, 0)
+        self.assertEqual(mgr._rotation_queue, [ids[2]])
+
+    async def test_start_enters_standby_and_skips_auto_resume_when_primary_pc_active(
+        self,
+    ) -> None:
+        mgr = CloudSessionManager(self.tmp_dir, sync_secret="tok_boot")
+        await mgr.apply_cccd_batch(
+            [("HV Boot", "052205000201")],
+            remove_empty_placeholders=True,
+            auto_login=False,
+        )
+        mgr._rotation_active = True
+
+        # Mock HTTP /healthz returning X-EcoTek-Origin: pc (case-insensitive)
+        class _FakeResp:
+            headers = {"x-ecotek-origin": "PC"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        auto_resume_mock = mock.AsyncMock()
+        mgr._run_startup_auto_resume = auto_resume_mock  # type: ignore[method-assign]
+
+        try:
+            with (
+                mock.patch.dict(
+                    "os.environ",
+                    {
+                        "ECOTEK_ROUTER_URL": "https://router.example.workers.dev",
+                        "ECOTEK_CHECK_PRIMARY_ROUTER": "1",
+                    },
+                    clear=False,
+                ),
+                mock.patch(
+                    "cloud.session_manager.urllib.request.urlopen",
+                    return_value=_FakeResp(),
+                ) as mock_urlopen,
+            ):
+                await mgr.start()
+                await asyncio.sleep(0.05)
+
+            self.assertTrue(mgr._standby_mode)
+            self.assertIsNone(mgr._startup_resume_task)
+            auto_resume_mock.assert_not_called()
+            req_arg = mock_urlopen.call_args[0][0]
+            self.assertEqual(
+                req_arg.full_url, "https://router.example.workers.dev/healthz"
+            )
+            self.assertEqual(
+                req_arg.get_header("User-agent"), "EcoTek-Cloud-Node/1.0"
+            )
+            self.assertEqual(mock_urlopen.call_args[1]["timeout"], 3.0)
+        finally:
+            await mgr.stop()
+
+    async def test_start_normal_boot_when_pc_offline_or_router_unset(self) -> None:
+        mgr = CloudSessionManager(self.tmp_dir, sync_secret="tok_boot_norm")
+        await mgr.apply_cccd_batch(
+            [("HV Normal", "052205000202")],
+            remove_empty_placeholders=True,
+            auto_login=False,
+        )
+
+        resumed_event = asyncio.Event()
+
+        async def _fake_auto_resume():
+            resumed_event.set()
+
+        mgr._run_startup_auto_resume = _fake_auto_resume  # type: ignore[method-assign]
+
+        class _RenderResp:
+            headers = {"X-EcoTek-Origin": "render"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        try:
+            with (
+                mock.patch.dict(
+                    "os.environ",
+                    {
+                        "ECOTEK_ROUTER_URL": "https://router.example.workers.dev",
+                        "ECOTEK_CHECK_PRIMARY_ROUTER": "1",
+                    },
+                    clear=False,
+                ),
+                mock.patch(
+                    "cloud.session_manager.urllib.request.urlopen",
+                    return_value=_RenderResp(),
+                ),
+            ):
+                await mgr.start()
+                await asyncio.wait_for(resumed_event.wait(), timeout=2.0)
+
+            self.assertFalse(mgr._standby_mode)
+            self.assertIsNotNone(mgr._startup_resume_task)
+        finally:
+            await mgr.stop()
+
+
 if __name__ == "__main__":
     unittest.main()
