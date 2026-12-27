@@ -12,6 +12,7 @@ from unittest import mock
 
 from pc_server.run_pc_server import (
     build_subprocess_env,
+    check_local_healthz_detail,
     extract_trycloudflare_url,
     flush_sync_push,
     parse_env_file,
@@ -308,6 +309,44 @@ class RouterHttpTests(unittest.TestCase):
             self.assertFalse(request_remote_takeover(base_url, "tok"))
             self.assertFalse(request_remote_handoff_standby("", "tok"))
             self.assertFalse(request_remote_takeover(base_url, ""))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_check_local_healthz_detail_healthy_vs_frozen_and_error(self) -> None:
+        state = {"status": 200, "body": {"ok": True, "bg_heartbeat_age_sec": 5.2}}
+
+        class HealthHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                body = json.dumps(state["body"]).encode("utf-8")
+                self.send_response(int(state["status"]))
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server, thread = self._start_mock_server(HealthHandler)
+        try:
+            ok, data = check_local_healthz_detail(server.server_port)
+            self.assertTrue(ok)
+            self.assertEqual(data.get("bg_heartbeat_age_sec"), 5.2)
+
+            # Frozen event loop: HTTP 200 but bg_heartbeat_age_sec > 90
+            state["body"] = {"ok": True, "bg_heartbeat_age_sec": 95.5}
+            ok_frozen, data_frozen = check_local_healthz_detail(server.server_port)
+            self.assertFalse(ok_frozen)
+            self.assertEqual(data_frozen.get("bg_heartbeat_age_sec"), 95.5)
+
+            # Non-200 HTTP response
+            state["status"] = 503
+            state["body"] = {"ok": False, "bg_heartbeat_age_sec": 120.0}
+            ok_503, data_503 = check_local_healthz_detail(server.server_port)
+            self.assertFalse(ok_503)
+            self.assertFalse(data_503.get("ok"))
         finally:
             server.shutdown()
             server.server_close()

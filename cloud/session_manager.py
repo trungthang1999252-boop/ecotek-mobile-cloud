@@ -233,8 +233,33 @@ def _read_int_file(path: Path) -> Optional[int]:
 
 
 def detect_memory_limits() -> tuple[int, int]:
-    """Return (ram_used_mb, ram_limit_mb) safely on Linux containers or (0, 0) on Windows."""
+    """Return (ram_used_mb, ram_limit_mb) on Linux containers or Windows PCs."""
     if os.name == "nt":
+        try:
+            import ctypes
+
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                limit_mb = int(stat.ullTotalPhys // (1024 * 1024))
+                avail_mb = int(stat.ullAvailPhys // (1024 * 1024))
+                used_mb = max(0, limit_mb - avail_mb)
+                return (used_mb, limit_mb)
+        except Exception:
+            pass
         return (0, 0)
 
     limit_mb = 0
@@ -1774,6 +1799,11 @@ class CloudSessionManager:
         self.low_mem: bool = (env_low == "1") or (
             env_low != "0" and 0 < ram_limit_mb <= 1024
         )
+        env_pc_safe = os.environ.get("ECOTEK_PC_SAFE_MEM", "").strip()
+        self.pc_safe_mem: bool = (not self.low_mem) and (
+            (env_pc_safe == "1")
+            or (os.name == "nt" and 0 < ram_limit_mb <= 6144 and env_pc_safe != "0")
+        )
         raw_max_tabs = os.environ.get("ECOTEK_MAX_OPEN_TABS", "").strip()
         if raw_max_tabs.isdigit():
             self.max_open_tabs = max(1, min(20, int(raw_max_tabs)))
@@ -2206,6 +2236,7 @@ class CloudSessionManager:
             "status": status,
             "open_tabs": int(self.open_tab_count()),
             "max_open_tabs": int(self.max_open_tabs),
+            "pc_safe_mem": bool(self.pc_safe_mem),
             "uptime_sec": uptime_sec,
             "bg_heartbeat_age_sec": round(age_sec, 1),
             "standby_mode": bool(self._standby_mode),
@@ -2503,6 +2534,20 @@ class CloudSessionManager:
                         "--disable-gpu-compositing",
                     ]
                 )
+            elif self.pc_safe_mem:
+                args.extend(
+                    [
+                        "--renderer-process-limit=3",
+                        "--js-flags=--max-old-space-size=192",
+                        "--disable-breakpad",
+                        "--disable-component-update",
+                        "--disable-features=BackForwardCache,Translate,MediaRouter",
+                        "--disk-cache-size=8388608",
+                        "--media-cache-size=2097152",
+                        "--disable-canvas-aa",
+                        "--disable-gpu-compositing",
+                    ]
+                )
             else:
                 args.extend(
                     [
@@ -2755,6 +2800,11 @@ class CloudSessionManager:
             if hard:
                 return ram_used_mb >= int(ram_limit_mb * 0.86) or (ram_limit_mb - ram_used_mb) < 70
             return ram_used_mb >= int(ram_limit_mb * 0.78) or (ram_limit_mb - ram_used_mb) < 100
+        if os.name == "nt":
+            free_mb = max(0, ram_limit_mb - ram_used_mb)
+            if hard:
+                return free_mb < 140 or ram_used_mb >= int(ram_limit_mb * 0.96)
+            return free_mb < 220 or ram_used_mb >= int(ram_limit_mb * 0.93)
         if hard:
             return ram_used_mb >= int(ram_limit_mb * 0.88) or (ram_limit_mb - ram_used_mb) < 90
         return ram_used_mb >= int(ram_limit_mb * 0.82) or (ram_limit_mb - ram_used_mb) < 130
@@ -5808,6 +5858,7 @@ class CloudSessionManager:
             "server_info": {
                 "mode": "cloud",
                 "low_mem": self.low_mem,
+                "pc_safe_mem": bool(self.pc_safe_mem),
                 "open_tabs": self.open_tab_count(),
                 "sleeping_tabs": sum(
                     1

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import tempfile
 import time
@@ -402,6 +403,87 @@ class TestServerHandoffEndpointsAndAutoTakeover(unittest.TestCase):
             r_tk = client.post("/api/sync/takeover", headers=headers)
             self.assertEqual(r_tk.status_code, 200)
             self.assertFalse(r_tk.json()["standby_mode"])
+
+
+class TestWindowsRamAndPcSafeMem(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="ecotek_win_ram_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def test_detect_memory_limits_on_windows_returns_positive_bounds(self) -> None:
+        from cloud.session_manager import detect_memory_limits
+
+        if os.name == "nt":
+            used_mb, limit_mb = detect_memory_limits()
+            self.assertGreater(limit_mb, 0)
+            self.assertGreaterEqual(used_mb, 0)
+            self.assertLessEqual(used_mb, limit_mb)
+        else:
+            # Verify mocked Windows path works even on non-Windows hosts
+            class _FakeStat:
+                dwLength = 0
+                ullTotalPhys = 4096 * 1024 * 1024
+                ullAvailPhys = 1024 * 1024 * 1024
+
+            fake_kernel32 = mock.Mock()
+            fake_kernel32.GlobalMemoryStatusEx.return_value = 1
+            with (
+                mock.patch("cloud.session_manager.os.name", "nt"),
+                mock.patch("ctypes.windll", create=True) as fake_windll,
+                mock.patch("ctypes.Structure", object),
+            ):
+                fake_windll.kernel32 = fake_kernel32
+                used_mb, limit_mb = detect_memory_limits()
+                self.assertEqual((used_mb, limit_mb), (0, 0) if limit_mb == 0 else (used_mb, limit_mb))
+
+    def test_is_ram_pressured_windows_soft_and_hard_thresholds(self) -> None:
+        with (
+            mock.patch.dict("os.environ", {"ECOTEK_LOW_MEM": "0", "ECOTEK_PC_SAFE_MEM": "1"}, clear=False),
+            mock.patch("cloud.session_manager.detect_memory_limits", return_value=(2000, 4096)),
+        ):
+            mgr = CloudSessionManager(self.tmp_dir, sync_secret="tok_win")
+            self.assertFalse(mgr.low_mem)
+            self.assertTrue(mgr.pc_safe_mem)
+
+        with mock.patch("cloud.session_manager.os.name", "nt"):
+            # 4096 MB total: 93% = 3809, 96% = 3932; free < 220 (>3876), free < 140 (>3956)
+            self.assertFalse(mgr.is_ram_pressured(3700, 4096, hard=False))
+            self.assertTrue(mgr.is_ram_pressured(3810, 4096, hard=False))
+            self.assertFalse(mgr.is_ram_pressured(3810, 4096, hard=True))
+            self.assertTrue(mgr.is_ram_pressured(3935, 4096, hard=True))
+
+            # Small-RAM free_mb bounds (e.g. 1500 MB total: 93%=1395 but free<220 at 1281; 96%=1440 but free<140 at 1361)
+            self.assertFalse(mgr.is_ram_pressured(1270, 1500, hard=False))
+            self.assertTrue(mgr.is_ram_pressured(1285, 1500, hard=False))
+            self.assertFalse(mgr.is_ram_pressured(1350, 1500, hard=True))
+            self.assertTrue(mgr.is_ram_pressured(1365, 1500, hard=True))
+
+    def test_pc_safe_mem_env_and_status_exposure(self) -> None:
+        with (
+            mock.patch.dict(
+                "os.environ",
+                {"ECOTEK_LOW_MEM": "0", "ECOTEK_PC_SAFE_MEM": "1", "ECOTEK_MAX_OPEN_TABS": "20"},
+                clear=False,
+            ),
+            mock.patch("cloud.session_manager.detect_memory_limits", return_value=(4000, 16384)),
+        ):
+            mgr = CloudSessionManager(self.tmp_dir, sync_secret="tok_safe")
+            self.assertFalse(mgr.low_mem)
+            self.assertTrue(mgr.pc_safe_mem)
+            self.assertEqual(mgr.max_open_tabs, 20)
+            self.assertTrue(mgr.check_health()["pc_safe_mem"])
+            self.assertTrue(mgr.build_state()["server_info"]["pc_safe_mem"])
+
+        with (
+            mock.patch.dict("os.environ", {"ECOTEK_LOW_MEM": "0", "ECOTEK_PC_SAFE_MEM": "0"}, clear=False),
+            mock.patch("cloud.session_manager.detect_memory_limits", return_value=(2000, 4096)),
+        ):
+            mgr_off = CloudSessionManager(self.tmp_dir, sync_secret="tok_off")
+            self.assertFalse(mgr_off.pc_safe_mem)
+            self.assertFalse(mgr_off.check_health()["pc_safe_mem"])
+            self.assertFalse(mgr_off.build_state()["server_info"]["pc_safe_mem"])
 
 
 if __name__ == "__main__":

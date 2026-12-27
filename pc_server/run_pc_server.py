@@ -32,6 +32,9 @@ DEFAULT_RENDER_URL = "https://ecotek-cloud-phone.onrender.com"
 HEALTHZ_TIMEOUT_SEC = 45.0
 TUNNEL_READY_TIMEOUT_SEC = 45.0
 MONITOR_INTERVAL_SEC = 120.0
+HEALTHZ_WATCHDOG_INTERVAL_SEC = 20.0
+HEALTHZ_FREEZE_HEARTBEAT_AGE_SEC = 90.0
+HEALTHZ_MAX_CONSECUTIVE_FAILS = 3
 CLOUDFLARED_RESTART_DELAY_SEC = 3.0
 CLOUD_APP_RESTART_DELAY_SEC = 5.0
 PLACEHOLDER_TOKEN = "CHANGE_ME_FROM_RENDER"
@@ -385,6 +388,47 @@ def flush_sync_push(port: int, access_token: str, *, timeout: float = 15.0) -> b
         return False
 
 
+def check_local_healthz_detail(port: int, timeout: float = 4.0) -> tuple[bool, dict]:
+    """Fetch `http://127.0.0.1:<port>/healthz` and return `(healthy, parsed_json_dict)`.
+
+    Considers the server unhealthy when HTTP status != 200 or
+    `bg_heartbeat_age_sec > 90` (deadlocked/frozen event loop).
+    """
+    url = f"http://127.0.0.1:{int(port)}/healthz"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = int(resp.status)
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                data = json.loads(raw) if raw.strip() else {}
+            except ValueError:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            if status != 200:
+                return (False, data)
+            try:
+                hb_age = float(data.get("bg_heartbeat_age_sec") or 0.0)
+            except (TypeError, ValueError):
+                hb_age = 0.0
+            if hb_age > HEALTHZ_FREEZE_HEARTBEAT_AGE_SEC:
+                return (False, data)
+            return (True, data)
+    except urllib.error.HTTPError as exc:
+        data = {}
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw) if raw.strip() else {}
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception:
+            pass
+        return (False, data)
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return (False, {})
+
+
 def check_local_healthz(port: int, *, timeout: float = 2.5) -> bool:
     """Return True if `http://127.0.0.1:<port>/healthz` responds with HTTP 200."""
     url = f"http://127.0.0.1:{int(port)}/healthz"
@@ -675,6 +719,8 @@ def run_server(args: argparse.Namespace) -> int:
                 logger.warning("Se thu khoi dong lai cloudflared sau %.0fs...", CLOUDFLARED_RESTART_DELAY_SEC)
 
         last_periodic_check = time.monotonic()
+        last_health_check = time.monotonic()
+        unhealthy_streak = 0
         while not stop_event.is_set():
             stop_event.wait(1.0)
             if stop_event.is_set():
@@ -688,6 +734,7 @@ def run_server(args: argparse.Namespace) -> int:
                     CLOUD_APP_RESTART_DELAY_SEC,
                 )
                 _close_cloud_stdio()
+                unhealthy_streak = 0
                 if stop_event.wait(CLOUD_APP_RESTART_DELAY_SEC):
                     break
                 cloud_proc, cloud_stdio = _start_cloud_app(port, data_dir, sub_env)
@@ -695,6 +742,7 @@ def run_server(args: argparse.Namespace) -> int:
                     logger.info("Da khoi dong lai cloud_app.py thanh cong.")
                 else:
                     logger.error("Khoi dong lai cloud_app.py that bai.")
+                last_health_check = time.monotonic()
                 continue
 
             if not args.no_tunnel and (tunnel_proc is None or tunnel_proc.poll() is not None):
@@ -711,10 +759,42 @@ def run_server(args: argparse.Namespace) -> int:
                 continue
 
             now = time.monotonic()
+            if now - last_health_check >= HEALTHZ_WATCHDOG_INTERVAL_SEC:
+                last_health_check = now
+                healthy, health_detail = check_local_healthz_detail(port)
+                if healthy:
+                    unhealthy_streak = 0
+                else:
+                    unhealthy_streak += 1
+                    hb_age = health_detail.get("bg_heartbeat_age_sec")
+                    logger.warning(
+                        "Watchdog /healthz khong dat (%d/%d, bg_heartbeat_age_sec=%s).",
+                        unhealthy_streak,
+                        HEALTHZ_MAX_CONSECUTIVE_FAILS,
+                        hb_age,
+                    )
+                    if unhealthy_streak >= HEALTHZ_MAX_CONSECUTIVE_FAILS:
+                        logger.warning(
+                            "cloud_app.py bi treo/khong phan hoi %d lan lien tiep (%ds). "
+                            "Dang khoi dong lai tien trinh...",
+                            unhealthy_streak,
+                            int(HEALTHZ_WATCHDOG_INTERVAL_SEC * HEALTHZ_MAX_CONSECUTIVE_FAILS),
+                        )
+                        _terminate_process(cloud_proc, "cloud_app")
+                        _close_cloud_stdio()
+                        unhealthy_streak = 0
+                        if stop_event.wait(2.0):
+                            break
+                        cloud_proc, cloud_stdio = _start_cloud_app(port, data_dir, sub_env)
+                        if _wait_for_healthz(port, cloud_proc, stop_event, HEALTHZ_TIMEOUT_SEC):
+                            logger.info("Watchdog da khoi dong lai cloud_app.py thanh cong.")
+                        else:
+                            logger.error("Watchdog khoi dong lai cloud_app.py that bai.")
+                        last_health_check = time.monotonic()
+                        continue
+
             if now - last_periodic_check >= MONITOR_INTERVAL_SEC:
                 last_periodic_check = now
-                if not check_local_healthz(port):
-                    logger.warning("Kiem tra dinh ky /healthz khong phan hoi 200.")
                 if not args.no_tunnel and use_router and active_tunnel_url:
                     if register_router_url(router_url, router_secret, active_tunnel_url):
                         logger.info("Da lam moi dang ky PC URL voi Router.")
