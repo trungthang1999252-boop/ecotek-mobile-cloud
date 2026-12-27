@@ -24,7 +24,7 @@ from PIL import Image
 from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
 
 from cloud.alerts import AlertNotifier
-from cloud.remote_sync import RemoteStateSync
+from cloud.remote_sync import RemoteStateSync, is_placeholder_config
 
 from src.config_store import (
     DEFAULT_URL,
@@ -1796,6 +1796,10 @@ class CloudSessionManager:
         self._login_lock = asyncio.Lock()
         self._course_lock = asyncio.Lock()
         self._rotation_lock = asyncio.Lock()
+        self._takeover_lock = asyncio.Lock()
+        self._standby_mode: bool = False
+        self._takeover_in_progress: bool = False
+        self._auto_takeover_task: Optional[asyncio.Task] = None
         self._bg_task: Optional[asyncio.Task] = None
         self._batch_login_task: Optional[asyncio.Task] = None
         self._startup_resume_task: Optional[asyncio.Task] = None
@@ -1940,12 +1944,19 @@ class CloudSessionManager:
                 await pane.save_storage_state()
         return await self.remote_sync.push_if_changed(force=True)
 
-    async def _run_startup_auto_resume(self) -> None:
+    async def _run_startup_auto_resume(self, delay_override: Optional[float] = None) -> None:
         try:
-            delay = max(0.0, float(self._startup_resume_delay_sec))
+            delay = max(
+                0.0,
+                float(
+                    self._startup_resume_delay_sec
+                    if delay_override is None
+                    else delay_override
+                ),
+            )
             if delay > 0:
                 await asyncio.sleep(delay)
-            if self._stop_event.is_set() or self._user_paused_rotation:
+            if self._stop_event.is_set() or self._user_paused_rotation or self._standby_mode:
                 return
             logger.info(
                 "Startup auto-resume starting (accounts=%d, active=%s, queue=%d)",
@@ -1963,12 +1974,145 @@ class CloudSessionManager:
                 self.max_open_tabs,
                 len(self._rotation_queue),
             )
-            if self.auto_sync_progress_on_startup and not self._stop_event.is_set():
+            if (
+                self.auto_sync_progress_on_startup
+                and not self._stop_event.is_set()
+                and not self._standby_mode
+            ):
                 self.start_sync_all_students_progress("all")
         except asyncio.CancelledError:
             pass
         except Exception as exc:
             logger.debug("Startup auto-resume warning: %s", exc)
+
+    async def enter_standby(self) -> dict[str, Any]:
+        """Flush state & cookies to remote sync, close all tabs, and enter zero-activity standby."""
+        self._standby_mode = True
+        self._batch_login_queue.clear()
+
+        for task_attr in (
+            "_startup_resume_task",
+            "_batch_login_task",
+            "_self_ping_task",
+            "_progress_sync_task",
+        ):
+            task = getattr(self, task_attr, None)
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+            setattr(self, task_attr, None)
+
+        self._save_rotation_state(skip_if_unchanged=False)
+        for pane in list(self._panes.values()):
+            if pane.initialized:
+                try:
+                    await asyncio.wait_for(pane.save_storage_state(), timeout=12.0)
+                except Exception as exc:
+                    logger.debug("Standby save_storage_state warning (%s): %s", pane.profile_name, exc)
+
+        sync_res: dict[str, Any] = {"ok": False, "skipped": True, "reason": "disabled"}
+        if self.remote_sync.enabled:
+            try:
+                sync_res = await asyncio.wait_for(
+                    self.remote_sync.push_if_changed(force=True), timeout=25.0
+                )
+            except Exception as exc:
+                sync_res = {"ok": False, "pushed": False, "error": str(exc)[:140]}
+                logger.warning("Standby remote sync push failed: %s", exc)
+
+        for pane in list(self._panes.values()):
+            if pane.initialized:
+                try:
+                    await pane.sleep_tab(mode="deep", close_browser_if_idle=False)
+                except Exception as exc:
+                    logger.debug("Standby sleep_tab warning (%s): %s", pane.profile_name, exc)
+
+        await self.close_idle_browser(stop_playwright=False)
+        logger.info("Entered standby mode (sync_ok=%s)", sync_res.get("ok"))
+        return {"ok": True, "standby_mode": True, "sync": sync_res}
+
+    async def takeover_from_remote(
+        self, *, force_pull: bool = True, resume_work: bool = True
+    ) -> dict[str, Any]:
+        """Exit standby, pull latest state from remote, reload panes/checkpoint, and resume work."""
+        async with self._takeover_lock:
+            self._takeover_in_progress = True
+            self._standby_mode = False
+            try:
+                pull_res: dict[str, Any] = {
+                    "ok": False,
+                    "restored": False,
+                    "skipped": True,
+                    "reason": "disabled",
+                }
+                if self.remote_sync.enabled:
+                    pull_res = await asyncio.wait_for(
+                        self.remote_sync.pull_if_needed(force=force_pull),
+                        timeout=25.0,
+                    )
+
+                if pull_res.get("restored") or force_pull:
+                    self.store.load()
+                    self._sync_panes_from_store()
+                    for pane in list(self._panes.values()):
+                        if not pane.initialized:
+                            pane.last_url = ""
+                            pane.resume_lesson_url = ""
+                            pane.completed_lesson_paths.clear()
+                            pane.completed_course_paths.clear()
+                            pane.course_list.current_course_url = ""
+                            pane.course_list.current_course_title = ""
+                            pane.course_list.current_lesson_url = ""
+                            pane.course_list.current_lesson_title = ""
+                    self._load_rotation_state()
+
+                if resume_work and not self._stop_event.is_set():
+                    if (
+                        self._startup_resume_task is not None
+                        and not self._startup_resume_task.done()
+                    ):
+                        self._startup_resume_task.cancel()
+                        try:
+                            await self._startup_resume_task
+                        except asyncio.CancelledError:
+                            pass
+                        except Exception:
+                            pass
+                    delay = min(1.5, max(0.0, float(self._startup_resume_delay_sec)))
+                    self._startup_resume_task = asyncio.create_task(
+                        self._run_startup_auto_resume(delay_override=delay),
+                        name="EcoTekTakeoverResume",
+                    )
+
+                logger.info(
+                    "Takeover from remote complete (restored=%s, resume_work=%s)",
+                    pull_res.get("restored"),
+                    resume_work,
+                )
+                return {"ok": True, "standby_mode": False, "sync": pull_res}
+            finally:
+                self._takeover_in_progress = False
+
+    def schedule_auto_takeover_if_standby(self) -> bool:
+        """If currently in standby, trigger background takeover on incoming user traffic."""
+        if (
+            not self._standby_mode
+            or self._takeover_in_progress
+            or self._stop_event.is_set()
+        ):
+            return False
+        if self._auto_takeover_task is not None and not self._auto_takeover_task.done():
+            return False
+        self._auto_takeover_task = asyncio.create_task(
+            self.takeover_from_remote(force_pull=True, resume_work=True),
+            name="EcoTekAutoTakeover",
+        )
+        return True
 
     def _http_self_ping_sync(self, url: str) -> int:
         req = urllib.request.Request(
@@ -1991,7 +2135,8 @@ class CloudSessionManager:
 
     def maybe_schedule_self_ping(self, now_mono: Optional[float] = None) -> bool:
         if (
-            not self.self_ping_enabled
+            self._standby_mode
+            or not self.self_ping_enabled
             or not self.self_ping_url.startswith(("http://", "https://"))
             or self._stop_event.is_set()
         ):
@@ -2063,6 +2208,8 @@ class CloudSessionManager:
             "max_open_tabs": int(self.max_open_tabs),
             "uptime_sec": uptime_sec,
             "bg_heartbeat_age_sec": round(age_sec, 1),
+            "standby_mode": bool(self._standby_mode),
+            "takeover_in_progress": bool(self._takeover_in_progress),
         }
 
     def cleanup_runtime_garbage(
@@ -2209,7 +2356,30 @@ class CloudSessionManager:
                 self.self_ping_url,
                 int(self.self_ping_interval_sec),
             )
-        if restored and (self._startup_resume_task is None or self._startup_resume_task.done()):
+        has_real_accounts = not is_placeholder_config(
+            {
+                "accounts": [
+                    {
+                        "name": a.name,
+                        "cccd": a.effective_cccd,
+                        "note": a.note,
+                    }
+                    for a in self.store.accounts
+                ]
+            }
+        )
+        should_auto_resume = (
+            not self._standby_mode
+            and (
+                restored
+                or has_real_accounts
+                or self._rotation_active
+                or bool(self._rotation_queue)
+            )
+        )
+        if should_auto_resume and (
+            self._startup_resume_task is None or self._startup_resume_task.done()
+        ):
             self._startup_resume_task = asyncio.create_task(
                 self._run_startup_auto_resume(), name="EcoTekStartupResume"
             )
@@ -2217,8 +2387,10 @@ class CloudSessionManager:
     async def stop(self) -> None:
         self._stop_event.set()
         self._batch_login_queue.clear()
-        self._save_rotation_state(skip_if_unchanged=False)
+        if not self._standby_mode:
+            self._save_rotation_state(skip_if_unchanged=False)
         for task in (
+            self._auto_takeover_task,
             self._startup_resume_task,
             self._bg_task,
             self._batch_login_task,
@@ -2239,6 +2411,7 @@ class CloudSessionManager:
                 except asyncio.CancelledError:
                     pass
         self._bg_aux_tasks.clear()
+        self._auto_takeover_task = None
         self._startup_resume_task = None
         self._bg_task = None
         self._batch_login_task = None
@@ -2251,7 +2424,7 @@ class CloudSessionManager:
             except Exception:
                 pass
 
-        if self.remote_sync.enabled:
+        if self.remote_sync.enabled and not self._standby_mode:
             try:
                 await asyncio.wait_for(
                     self.remote_sync.push_if_changed(force=True), timeout=8.0
@@ -2733,6 +2906,9 @@ class CloudSessionManager:
                     break
                 tick += 1
                 self._last_bg_heartbeat_mono = time.monotonic()
+
+                if self._standby_mode:
+                    continue
 
                 # Refresh active lesson timers & page metadata in parallel.
                 active_panes = [
@@ -5648,6 +5824,8 @@ class CloudSessionManager:
                 "remote_sync_status": str(self.remote_sync.status),
                 "remote_sync_last_at": int(self.remote_sync.last_sync_at),
                 "remote_sync_error": str(self.remote_sync.last_error),
+                "standby_mode": bool(self._standby_mode),
+                "takeover_in_progress": bool(self._takeover_in_progress),
                 "progress_sync": dict(self._progress_sync_state),
             },
         }

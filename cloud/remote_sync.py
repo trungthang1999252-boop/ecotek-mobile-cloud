@@ -45,7 +45,14 @@ def _xor_ctr_stream(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
     return bytes(out)
 
 
-def encrypt_state_blob(payload: dict[str, Any], secret: str) -> str:
+def encrypt_state_blob(
+    payload: dict[str, Any],
+    secret: str,
+    *,
+    updated_at: Optional[int] = None,
+    instance_id: str = "",
+    bundle_digest: str = "",
+) -> str:
     """Compress and Encrypt-then-MAC a state bundle dict into a JSON blob."""
     if not secret:
         raise ValueError("missing_sync_secret")
@@ -63,19 +70,25 @@ def encrypt_state_blob(payload: dict[str, Any], secret: str) -> str:
     mac = hmac.new(
         mac_key, b"ecotek_sync_v1" + salt + nonce + ct, hashlib.sha256
     ).digest()
-    envelope = {
+    envelope: dict[str, Any] = {
         "v": 1,
         "salt": base64.b64encode(salt).decode("ascii"),
         "nonce": base64.b64encode(nonce).decode("ascii"),
         "mac": base64.b64encode(mac).decode("ascii"),
         "ct": base64.b64encode(ct).decode("ascii"),
-        "updated_at": int(time.time()),
+        "updated_at": int(time.time()) if updated_at is None else int(updated_at),
     }
+    if instance_id:
+        envelope["instance_id"] = str(instance_id)
+    if bundle_digest:
+        envelope["bundle_digest"] = str(bundle_digest)
     return json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
 
 
-def decrypt_state_blob(blob_text: str, secret: str) -> dict[str, Any]:
-    """Verify MAC and decrypt an encrypted state bundle JSON blob."""
+def decrypt_state_blob_with_meta(
+    blob_text: str, secret: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Verify MAC, decrypt an encrypted state bundle JSON blob, and return (payload, meta)."""
     if not secret:
         raise ValueError("missing_sync_secret")
     envelope = json.loads(blob_text)
@@ -101,7 +114,20 @@ def decrypt_state_blob(blob_text: str, secret: str) -> dict[str, Any]:
     parsed = json.loads(raw_json)
     if not isinstance(parsed, dict):
         raise ValueError("invalid_bundle_payload")
-    return parsed
+    meta: dict[str, Any] = {
+        "updated_at": int(envelope.get("updated_at") or 0),
+    }
+    if envelope.get("instance_id"):
+        meta["instance_id"] = str(envelope["instance_id"])
+    if envelope.get("bundle_digest"):
+        meta["bundle_digest"] = str(envelope["bundle_digest"])
+    return parsed, meta
+
+
+def decrypt_state_blob(blob_text: str, secret: str) -> dict[str, Any]:
+    """Verify MAC and decrypt an encrypted state bundle JSON blob."""
+    payload, _meta = decrypt_state_blob_with_meta(blob_text, secret)
+    return payload
 
 
 def is_placeholder_config(config_obj: dict[str, Any]) -> bool:
@@ -261,6 +287,7 @@ def apply_remote_bundle(data_dir: Path, bundle: dict[str, Any]) -> bool:
     sessions_dir.mkdir(parents=True, exist_ok=True)
     raw_sessions = bundle.get("sessions")
     if isinstance(raw_sessions, dict):
+        incoming_session_names: set[str] = set()
         for fname, state_obj in raw_sessions.items():
             if not isinstance(fname, str) or not _SAFE_SESSION_FILE_RE.fullmatch(fname):
                 continue
@@ -272,6 +299,17 @@ def apply_remote_bundle(data_dir: Path, bundle: dict[str, Any]) -> bool:
             _atomic_write_text(
                 target, json.dumps(state_obj, ensure_ascii=False)
             )
+            incoming_session_names.add(fname)
+        for existing in list(sessions_dir.iterdir()):
+            if (
+                existing.is_file()
+                and _SAFE_SESSION_FILE_RE.fullmatch(existing.name)
+                and existing.name not in incoming_session_names
+            ):
+                try:
+                    existing.unlink()
+                except OSError:
+                    pass
     rot_state = bundle.get("rotation_state")
     if isinstance(rot_state, dict):
         _atomic_write_text(
@@ -570,18 +608,42 @@ class RemoteStateSync:
             return
         self._http_patch_gist(content)
 
+    def _sync_meta_path(self) -> Path:
+        return self.data_dir / ".sync_meta.json"
+
+    def _read_sync_meta(self) -> dict[str, Any]:
+        meta_path = self._sync_meta_path()
+        if not meta_path.is_file():
+            return {"updated_at": 0, "digest": ""}
+        try:
+            parsed = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                return {
+                    "updated_at": int(parsed.get("updated_at") or 0),
+                    "digest": str(parsed.get("digest") or ""),
+                }
+        except Exception:
+            pass
+        return {"updated_at": 0, "digest": ""}
+
+    def _write_sync_meta(self, updated_at: int, digest: str) -> None:
+        try:
+            _atomic_write_text(
+                self._sync_meta_path(),
+                json.dumps(
+                    {"updated_at": int(updated_at), "digest": str(digest)},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+            )
+        except Exception as exc:
+            logger.debug("RemoteStateSync failed to write .sync_meta.json: %s", exc)
+
     async def pull_if_needed(self, force: bool = False) -> dict[str, Any]:
         if not self.enabled:
             return {"ok": False, "restored": False, "skipped": True, "reason": "disabled"}
 
         async with self._lock:
-            if not force and not is_local_data_empty_default(self.data_dir):
-                return {
-                    "ok": True,
-                    "restored": False,
-                    "skipped": True,
-                    "reason": "local_has_data",
-                }
             try:
                 blob_text = await asyncio.to_thread(self._fetch_remote_blob)
                 if not blob_text or not str(blob_text).strip():
@@ -591,24 +653,60 @@ class RemoteStateSync:
                         "skipped": True,
                         "reason": "remote_empty",
                     }
-                bundle = decrypt_state_blob(blob_text, self.secret)
+                bundle, meta = decrypt_state_blob_with_meta(blob_text, self.secret)
+                remote_updated_at = int(meta.get("updated_at") or 0)
                 if is_placeholder_config(bundle.get("config") or {}):
                     return {
                         "ok": True,
                         "restored": False,
                         "skipped": True,
                         "reason": "remote_placeholder",
+                        "remote_updated_at": remote_updated_at,
                     }
+
+                local_meta = self._read_sync_meta()
+                local_updated_at = int(local_meta.get("updated_at") or 0)
+                local_empty = is_local_data_empty_default(self.data_dir)
+                should_apply = bool(
+                    force or local_empty or (remote_updated_at > local_updated_at)
+                )
+                if not should_apply:
+                    self._last_digest = compute_bundle_digest(
+                        collect_local_bundle(self.data_dir)
+                    )
+                    return {
+                        "ok": True,
+                        "restored": False,
+                        "skipped": True,
+                        "reason": "local_up_to_date",
+                        "remote_updated_at": remote_updated_at,
+                        "local_updated_at": local_updated_at,
+                    }
+
                 apply_remote_bundle(self.data_dir, bundle)
-                self._last_digest = compute_bundle_digest(
+                applied_digest = compute_bundle_digest(
                     collect_local_bundle(self.data_dir)
                 )
+                eff_ts = remote_updated_at if remote_updated_at > 0 else int(time.time())
+                self._write_sync_meta(eff_ts, applied_digest)
+                self._last_digest = applied_digest
                 self._dirty = False
                 self.status = "restored"
                 self.last_sync_at = int(time.time())
                 self.last_error = ""
-                logger.info("Restored encrypted Cloud state from %s", self.backend or "remote")
-                return {"ok": True, "restored": True, "skipped": False}
+                logger.info(
+                    "Restored encrypted Cloud state from %s (remote_updated_at=%d, local_updated_at=%d)",
+                    self.backend or "remote",
+                    remote_updated_at,
+                    local_updated_at,
+                )
+                return {
+                    "ok": True,
+                    "restored": True,
+                    "skipped": False,
+                    "remote_updated_at": remote_updated_at,
+                    "local_updated_at": local_updated_at,
+                }
             except Exception as exc:
                 self.status = "error"
                 self.last_error = self._sanitize_secret(str(exc))[:140]
@@ -645,16 +743,29 @@ class RemoteStateSync:
                         "skipped": True,
                         "reason": "unchanged",
                     }
-                blob_text = encrypt_state_blob(bundle, self.secret)
+                push_ts = int(time.time())
+                blob_text = encrypt_state_blob(
+                    bundle,
+                    self.secret,
+                    updated_at=push_ts,
+                    bundle_digest=digest,
+                )
                 await asyncio.to_thread(self._push_remote_blob, blob_text)
+                self._write_sync_meta(push_ts, digest)
                 self._last_digest = digest
                 self._last_push_mono = time.monotonic()
                 self._dirty = False
                 self.status = "synced"
-                self.last_sync_at = int(time.time())
+                self.last_sync_at = push_ts
                 self.last_error = ""
                 logger.info("Synced encrypted Cloud state to %s", self.backend or "remote")
-                return {"ok": True, "pushed": True, "skipped": False}
+                return {
+                    "ok": True,
+                    "pushed": True,
+                    "skipped": False,
+                    "updated_at": push_ts,
+                    "digest": digest,
+                }
             except Exception as exc:
                 self.status = "error"
                 self.last_error = self._sanitize_secret(str(exc))[:140]

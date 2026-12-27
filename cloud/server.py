@@ -295,6 +295,10 @@ def create_app(
                 status_code=401 if supplied_bad else 200,
                 headers=_NO_STORE_HEADERS,
             )
+        if getattr(mgr, "_standby_mode", False) and hasattr(
+            mgr, "schedule_auto_takeover_if_standby"
+        ):
+            mgr.schedule_auto_takeover_if_standby()
         html_str = cloud_ui_mod.render_cloud_html(
             state_meta["token"], app_version=state_meta["ui_version"]
         )
@@ -350,6 +354,10 @@ def create_app(
         ok, cookie_tok = _check_auth(request)
         if not ok:
             return _json({"error": "unauthorized"}, status_code=401)
+        if getattr(mgr, "_standby_mode", False) and hasattr(
+            mgr, "schedule_auto_takeover_if_standby"
+        ):
+            mgr.schedule_auto_takeover_if_standby()
         state = dict(mgr.build_state() or {})
         state["ui_version"] = state_meta["ui_version"]
         return _json(state, cookie_tok=cookie_tok)
@@ -1077,6 +1085,60 @@ def create_app(
         return _json(
             res if isinstance(res, dict) else {"ok": False, "error": reason},
             status_code=status_code,
+            cookie_tok=cookie_tok,
+        )
+
+    @app.post("/api/sync/handoff_standby")
+    async def api_sync_handoff_standby(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        if not hasattr(mgr, "enter_standby"):
+            return _json(
+                {"ok": False, "error": "standby_not_supported"},
+                status_code=400,
+                cookie_tok=cookie_tok,
+            )
+        res = await mgr.enter_standby()
+        return _json(
+            res if isinstance(res, dict) else {"ok": True},
+            status_code=200,
+            cookie_tok=cookie_tok,
+        )
+
+    @app.post("/api/sync/takeover")
+    async def api_sync_takeover(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        if not hasattr(mgr, "takeover_from_remote"):
+            return _json(
+                {"ok": False, "error": "takeover_not_supported"},
+                status_code=400,
+                cookie_tok=cookie_tok,
+            )
+        res = await mgr.takeover_from_remote(force_pull=True, resume_work=True)
+        return _json(
+            res if isinstance(res, dict) else {"ok": True},
+            status_code=200,
+            cookie_tok=cookie_tok,
+        )
+
+    @app.post("/api/sync/pull")
+    async def api_sync_pull(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        if not hasattr(mgr, "takeover_from_remote"):
+            return _json(
+                {"ok": False, "error": "pull_not_supported"},
+                status_code=400,
+                cookie_tok=cookie_tok,
+            )
+        res = await mgr.takeover_from_remote(force_pull=True, resume_work=False)
+        return _json(
+            res if isinstance(res, dict) else {"ok": True},
+            status_code=200,
             cookie_tok=cookie_tok,
         )
 

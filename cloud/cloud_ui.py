@@ -1025,6 +1025,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       let accountSearchQuery = "";
       let activityExpanded = true;
       let frameEtags = {};
+      let lastOrigin = "";
       const FRAME_QUAL_KEY = "ecotek_cloud_frame_quality";
       let frameQualityMode = "balanced";
       try {
@@ -1209,9 +1210,21 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             return;
           }
           elReconnect.style.display = "none";
+          const originHdr = (res.headers.get("X-EcoTek-Origin") || "").trim().toLowerCase();
+          if (originHdr) {
+            if (lastOrigin && lastOrigin !== originHdr) {
+              frameEtags = {};
+              loadedFrameAccId = "";
+              showToast(originHdr === "pc" ? "🖥️ Đã chuyển sang máy chủ PC" : "☁️ Đã chuyển sang máy chủ Render");
+            }
+            lastOrigin = originHdr;
+          }
           state = await res.json();
           stateFetchedAt = Date.now();
-          saveLocalBackupFromState(state.accounts, state.learning_checkpoint);
+          const siHandoff = state.server_info || {};
+          if (!siHandoff.standby_mode && !siHandoff.takeover_in_progress) {
+            saveLocalBackupFromState(state.accounts, state.learning_checkpoint);
+          }
           syncUpdateNotice(state.ui_version);
           renderUI();
           if (!autoUpdateScheduled && !autoRestoredAttempted && !restoreBusy) {
@@ -1820,6 +1833,11 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         const drainLine = si.browser_recycle_pending
           ? `<div style="color:#FDE047;margin-top:4px;">🧹 Đang chờ các tab đang học xong bài để xả sạch cache Chromium (không mất tiến độ).</div>`
           : "";
+        const handoffLine = si.takeover_in_progress
+          ? `<div style="color:#7DD3FC;margin-top:4px;">🔄 Đang tiếp nhận dữ liệu từ máy chủ trước &amp; tự học tiếp...</div>`
+          : (si.standby_mode
+            ? `<div style="color:#FDE047;margin-top:4px;">⏸ Máy chủ đang ở chế độ chờ (Standby) — máy chủ khác đang chạy chính.</div>`
+            : "");
         const healPills = `<div class="health-pills">`
           + `<span class="health-pill">🛠 Watchdog: <b>${Number(an.watchdog_heals_count || 0)}</b></span>`
           + `<span class="health-pill">🔑 Tự ĐN: <b>${Number(an.auto_relogins_count || 0)}</b></span>`
@@ -1845,7 +1863,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           : `<div style="color:#94A3B8;margin-top:4px;">💾 Sao lưu ĐT: Chưa có dữ liệu</div>`;
         elServerHealth.innerHTML =
           `<b>Trạng thái Cloud:</b> Đang mở <b>${open}/${maxT}</b> tab${sleepStr} • Uptime: <b>${upM} phút</b>`
-          + `<div style="margin-top:3px;">RAM: <b>${ramStr}</b></div>${ramBar}${healPills}${tip}${drainLine}${syncLine}${bkLine}`;
+          + `<div style="margin-top:3px;">RAM: <b>${ramStr}</b></div>${ramBar}${healPills}${tip}${drainLine}${handoffLine}${syncLine}${bkLine}`;
         renderMaintenanceButtons();
         syncQualityButtons();
       }

@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ecotek-router",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-26",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "kv_namespaces": [
+    {
+      "binding": "ROUTER_KV",
+      "id": "a52f7fad3f1242d48fc053f3ecce29c3"
+    }
+  ],
+  "vars": {
+    "RENDER_URL": "https://ecotek-cloud-phone.onrender.com"
+  },
+  "secrets": {
+    "required": ["UPDATE_SECRET"]
+  }
+}

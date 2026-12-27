@@ -1,0 +1,318 @@
+"""Unit tests for pc_server.run_pc_server."""
+
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+from pc_server.run_pc_server import (
+    build_subprocess_env,
+    extract_trycloudflare_url,
+    flush_sync_push,
+    parse_env_file,
+    register_router_url,
+    request_local_handoff_standby,
+    request_remote_handoff_standby,
+    request_remote_takeover,
+    unregister_router_url,
+)
+
+
+class ParseEnvFileTests(unittest.TestCase):
+    def test_parses_comments_quotes_spaces_and_blank_lines(self) -> None:
+        content = "\n".join(
+            [
+                "# Full line comment",
+                "   ",
+                "  # Indented comment",
+                "ECOTEK_ACCESS_TOKEN = my-secret-token  ",
+                'QUOTED_DOUBLE="hello world # keep hash"',
+                "QUOTED_SINGLE='single value'",
+                'ESCAPED_DOUBLE="line1\\nline2\\"quote\\""',
+                "INLINE_COMMENT = abc123   # trailing comment",
+                "HASH_NO_SPACE=pass#word123",
+                "EMPTY_VAL=",
+                "export EXPORTED_KEY = exported_val",
+                "MALFORMED_LINE_WITHOUT_EQUALS",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env.pc"
+            env_path.write_text(content, encoding="utf-8")
+            parsed = parse_env_file(env_path)
+
+        self.assertEqual(parsed["ECOTEK_ACCESS_TOKEN"], "my-secret-token")
+        self.assertEqual(parsed["QUOTED_DOUBLE"], "hello world # keep hash")
+        self.assertEqual(parsed["QUOTED_SINGLE"], "single value")
+        self.assertEqual(parsed["ESCAPED_DOUBLE"], 'line1\nline2"quote"')
+        self.assertEqual(parsed["INLINE_COMMENT"], "abc123")
+        self.assertEqual(parsed["HASH_NO_SPACE"], "pass#word123")
+        self.assertEqual(parsed["EMPTY_VAL"], "")
+        self.assertEqual(parsed["EXPORTED_KEY"], "exported_val")
+        self.assertNotIn("MALFORMED_LINE_WITHOUT_EQUALS", parsed)
+
+    def test_missing_env_file_returns_empty_dict(self) -> None:
+        self.assertEqual(parse_env_file(Path("nonexistent_dir_12345/.env.pc")), {})
+
+    def test_build_subprocess_env_respects_existing_and_defaults(self) -> None:
+        base = {"ECOTEK_ACCESS_TOKEN": "os-token", "EXISTING": "keep"}
+        file_vars = {
+            "ECOTEK_ACCESS_TOKEN": "file-token",
+            "ECOTEK_ROUTER_URL": "https://router.example.workers.dev",
+            "ECOTEK_MAX_OPEN_TABS": "12",
+        }
+        merged = build_subprocess_env(file_vars, base_env=base)
+        self.assertEqual(merged["ECOTEK_ACCESS_TOKEN"], "os-token")
+        self.assertEqual(merged["EXISTING"], "keep")
+        self.assertEqual(merged["ECOTEK_ROUTER_URL"], "https://router.example.workers.dev")
+        self.assertEqual(merged["ECOTEK_LOW_MEM"], "0")
+        self.assertEqual(merged["ECOTEK_MAX_OPEN_TABS"], "12")
+
+
+class ExtractTrycloudflareUrlTests(unittest.TestCase):
+    def test_extracts_url_from_cloudflared_log_lines(self) -> None:
+        lines = [
+            "2026-12-26T23:00:00Z INF +--------------------------------------------------------------------------------------------+",
+            "2026-12-26T23:00:00Z INF |  Your quick Tunnel has been created! Visit it at (it may take some time to be reachable):  |",
+            "2026-12-26T23:00:00Z INF |  https://gentle-river-42ab.trycloudflare.com                                               |",
+            "2026-12-26T23:00:00Z INF +--------------------------------------------------------------------------------------------+",
+        ]
+        extracted = [extract_trycloudflare_url(line) for line in lines]
+        self.assertEqual(
+            extracted,
+            [
+                None,
+                None,
+                "https://gentle-river-42ab.trycloudflare.com",
+                None,
+            ],
+        )
+
+    def test_rejects_unrelated_urls(self) -> None:
+        self.assertIsNone(extract_trycloudflare_url("https://example.com"))
+        self.assertIsNone(extract_trycloudflare_url("http://127.0.0.1:7860"))
+        self.assertIsNone(extract_trycloudflare_url(""))
+
+
+class RouterHttpTests(unittest.TestCase):
+    def _start_mock_server(self, handler_cls: type[BaseHTTPRequestHandler]):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread
+
+    def test_register_and_unregister_router_url(self) -> None:
+        recorded: list[dict[str, object]] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length).decode("utf-8") if length else ""
+                recorded.append(
+                    {
+                        "method": self.command,
+                        "path": self.path,
+                        "secret": self.headers.get("X-Router-Secret"),
+                        "auth_token": self.headers.get("X-Auth-Token"),
+                        "body": json.loads(raw) if raw else None,
+                    }
+                )
+                resp = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        server, thread = self._start_mock_server(Handler)
+        try:
+            base_url = f"http://127.0.0.1:{server.server_port}/"
+            reg_ok = register_router_url(
+                base_url,
+                "secret-xyz",
+                "https://alpha-beta-99.trycloudflare.com",
+                retries=1,
+                retry_delay=0.0,
+            )
+            unreg_ok = unregister_router_url(base_url, "secret-xyz")
+            sync_ok = flush_sync_push(server.server_port, "access-tok-123")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+        self.assertTrue(reg_ok)
+        self.assertTrue(unreg_ok)
+        self.assertTrue(sync_ok)
+        self.assertEqual(len(recorded), 3)
+
+        self.assertEqual(recorded[0]["method"], "POST")
+        self.assertEqual(recorded[0]["path"], "/_router/register")
+        self.assertEqual(recorded[0]["secret"], "secret-xyz")
+        self.assertEqual(recorded[0]["body"], {"pc_url": "https://alpha-beta-99.trycloudflare.com"})
+
+        self.assertEqual(recorded[1]["method"], "POST")
+        self.assertEqual(recorded[1]["path"], "/_router/unregister")
+        self.assertEqual(recorded[1]["secret"], "secret-xyz")
+
+        self.assertEqual(recorded[2]["method"], "POST")
+        self.assertEqual(recorded[2]["path"], "/api/sync/push")
+        self.assertEqual(recorded[2]["auth_token"], "access-tok-123")
+
+    def test_register_retries_transient_503_then_succeeds(self) -> None:
+        attempts = {"count": 0}
+
+        class RetryHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                attempts["count"] += 1
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                if attempts["count"] < 3:
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server, thread = self._start_mock_server(RetryHandler)
+        try:
+            with mock.patch("pc_server.run_pc_server.time.sleep"):
+                ok = register_router_url(
+                    f"http://127.0.0.1:{server.server_port}",
+                    "sec",
+                    "https://retry-ok.trycloudflare.com",
+                    retries=3,
+                    retry_delay=0.1,
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+        self.assertTrue(ok)
+        self.assertEqual(attempts["count"], 3)
+
+    def test_register_does_not_retry_on_401(self) -> None:
+        attempts = {"count": 0}
+
+        class AuthFailHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                attempts["count"] += 1
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                self.send_response(401)
+                self.end_headers()
+
+        server, thread = self._start_mock_server(AuthFailHandler)
+        try:
+            ok = register_router_url(
+                f"http://127.0.0.1:{server.server_port}",
+                "wrong-sec",
+                "https://bad-auth.trycloudflare.com",
+                retries=3,
+                retry_delay=0.1,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+        self.assertFalse(ok)
+        self.assertEqual(attempts["count"], 1)
+
+    def test_remote_handoff_standby_and_takeover_helpers(self) -> None:
+        recorded: list[dict[str, object]] = []
+
+        class HandoffHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                recorded.append(
+                    {
+                        "path": self.path,
+                        "auth_token": self.headers.get("X-Auth-Token"),
+                        "user_agent": self.headers.get("User-Agent"),
+                    }
+                )
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server, thread = self._start_mock_server(HandoffHandler)
+        try:
+            base_url = f"http://127.0.0.1:{server.server_port}/"
+            sb_ok = request_remote_handoff_standby(base_url, "tok-handoff-1")
+            tk_ok = request_remote_takeover(base_url, "tok-handoff-1")
+            local_ok = request_local_handoff_standby(server.server_port, "tok-handoff-1")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+        self.assertTrue(sb_ok)
+        self.assertTrue(tk_ok)
+        self.assertTrue(local_ok)
+        self.assertEqual(len(recorded), 3)
+        self.assertEqual(recorded[0]["path"], "/api/sync/handoff_standby")
+        self.assertEqual(recorded[0]["auth_token"], "tok-handoff-1")
+        self.assertEqual(recorded[0]["user_agent"], "EcoTek-PC-Router/1.0")
+        self.assertEqual(recorded[1]["path"], "/api/sync/takeover")
+        self.assertEqual(recorded[1]["auth_token"], "tok-handoff-1")
+        self.assertEqual(recorded[1]["user_agent"], "EcoTek-PC-Router/1.0")
+        self.assertEqual(recorded[2]["path"], "/api/sync/handoff_standby")
+        self.assertEqual(recorded[2]["auth_token"], "tok-handoff-1")
+
+    def test_remote_handoff_helpers_non_fatal_on_error(self) -> None:
+        class FailHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                self.send_response(503)
+                self.end_headers()
+
+        server, thread = self._start_mock_server(FailHandler)
+        try:
+            base_url = f"http://127.0.0.1:{server.server_port}"
+            self.assertFalse(request_remote_handoff_standby(base_url, "tok"))
+            self.assertFalse(request_remote_takeover(base_url, "tok"))
+            self.assertFalse(request_remote_handoff_standby("", "tok"))
+            self.assertFalse(request_remote_takeover(base_url, ""))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
