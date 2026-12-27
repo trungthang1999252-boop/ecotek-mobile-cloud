@@ -11,13 +11,20 @@ import unittest
 from unittest import mock
 
 from pc_server.run_pc_server import (
+    _TunnelReader,
+    acquire_lockfile,
     build_subprocess_env,
     check_local_healthz_detail,
+    check_public_tunnel_healthz,
     extract_trycloudflare_url,
     flush_sync_push,
+    is_pid_alive,
+    is_tunnel_fatal_log_line,
     parse_env_file,
     register_router_url,
+    release_lockfile,
     request_local_handoff_standby,
+    request_local_takeover,
     request_remote_handoff_standby,
     request_remote_takeover,
     unregister_router_url,
@@ -98,6 +105,31 @@ class ExtractTrycloudflareUrlTests(unittest.TestCase):
         self.assertIsNone(extract_trycloudflare_url("https://example.com"))
         self.assertIsNone(extract_trycloudflare_url("http://127.0.0.1:7860"))
         self.assertIsNone(extract_trycloudflare_url(""))
+
+    def test_is_tunnel_fatal_log_line_matches_and_ignores_normal_lines(self) -> None:
+        self.assertTrue(
+            is_tunnel_fatal_log_line(
+                '2026-12-27T10:00:00Z ERR Failed to serve tunnel connection error="Unauthorized: Tunnel not found"'
+            )
+        )
+        self.assertTrue(is_tunnel_fatal_log_line("ERR edge connection failed: tunnel not found"))
+        self.assertFalse(
+            is_tunnel_fatal_log_line(
+                "2026-12-26T23:00:00Z INF |  https://gentle-river-42ab.trycloudflare.com  |"
+            )
+        )
+        self.assertFalse(is_tunnel_fatal_log_line("2026-12-26T23:00:00Z INF Registered tunnel connection"))
+        self.assertFalse(is_tunnel_fatal_log_line(""))
+
+    def test_tunnel_reader_sets_fatal_error_event(self) -> None:
+        reader = _TunnelReader(None)
+        reader.process_line("2026-12-27T10:00:00Z INF | https://wake-test-123.trycloudflare.com |")
+        self.assertEqual(reader.found_url, "https://wake-test-123.trycloudflare.com")
+        self.assertTrue(reader.ready_event.is_set())
+        self.assertFalse(reader.fatal_error_event.is_set())
+
+        reader.process_line('2026-12-27T10:30:00Z ERR error="Unauthorized: Tunnel not found"')
+        self.assertTrue(reader.fatal_error_event.is_set())
 
 
 class RouterHttpTests(unittest.TestCase):
@@ -351,6 +383,109 @@ class RouterHttpTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2.0)
+
+    def test_check_public_tunnel_healthz(self) -> None:
+        state = {"status": 200}
+        seen: list[dict[str, object]] = []
+
+        class PublicHealthHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                seen.append(
+                    {
+                        "path": self.path,
+                        "user_agent": self.headers.get("User-Agent"),
+                    }
+                )
+                body = b'{"ok": true}'
+                self.send_response(int(state["status"]))
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server, thread = self._start_mock_server(PublicHealthHandler)
+        try:
+            base_url = f"http://127.0.0.1:{server.server_port}/"
+            self.assertTrue(check_public_tunnel_healthz(base_url, timeout=3.0))
+            state["status"] = 503
+            self.assertFalse(check_public_tunnel_healthz(base_url, timeout=3.0))
+            self.assertFalse(check_public_tunnel_healthz("", timeout=1.0))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0]["path"], "/healthz")
+        self.assertEqual(seen[0]["user_agent"], "EcoTek-PC-Router/1.0")
+
+    def test_request_local_takeover(self) -> None:
+        recorded: list[dict[str, object]] = []
+        state = {"status": 200}
+
+        class LocalTakeoverHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                recorded.append(
+                    {
+                        "path": self.path,
+                        "auth_token": self.headers.get("X-Auth-Token"),
+                        "user_agent": self.headers.get("User-Agent"),
+                    }
+                )
+                body = b'{"ok": true}'
+                self.send_response(int(state["status"]))
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server, thread = self._start_mock_server(LocalTakeoverHandler)
+        try:
+            self.assertTrue(request_local_takeover(server.server_port, "local-tok-99", timeout=3.0))
+            state["status"] = 500
+            self.assertFalse(request_local_takeover(server.server_port, "local-tok-99", timeout=3.0))
+            self.assertFalse(request_local_takeover(server.server_port, "", timeout=3.0))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+        self.assertEqual(len(recorded), 2)
+        self.assertEqual(recorded[0]["path"], "/api/sync/takeover")
+        self.assertEqual(recorded[0]["auth_token"], "local-tok-99")
+        self.assertEqual(recorded[0]["user_agent"], "EcoTek-PC-Router/1.0")
+
+
+class LockfileTests(unittest.TestCase):
+    def test_acquire_and_release_lockfile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "pc_server.lock"
+            # Alive external PID blocks duplicate launch
+            lock_path.write_text("999999\n", encoding="utf-8")
+            with mock.patch("pc_server.run_pc_server.is_pid_alive", return_value=True):
+                self.assertFalse(acquire_lockfile(lock_path))
+                self.assertEqual(lock_path.read_text(encoding="utf-8").strip(), "999999")
+
+            # Stale PID is replaced by current PID and cleaned up on release
+            with mock.patch("pc_server.run_pc_server.is_pid_alive", return_value=False):
+                self.assertTrue(acquire_lockfile(lock_path))
+                self.assertTrue(lock_path.is_file())
+
+            import os
+
+            self.assertEqual(lock_path.read_text(encoding="utf-8").strip(), str(os.getpid()))
+            self.assertTrue(is_pid_alive(os.getpid()))
+            release_lockfile(lock_path)
+            self.assertFalse(lock_path.exists())
 
 
 if __name__ == "__main__":

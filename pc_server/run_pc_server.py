@@ -8,6 +8,7 @@ monitors both processes, and flushes remote state sync on graceful shutdown.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -35,6 +36,9 @@ MONITOR_INTERVAL_SEC = 120.0
 HEALTHZ_WATCHDOG_INTERVAL_SEC = 20.0
 HEALTHZ_FREEZE_HEARTBEAT_AGE_SEC = 90.0
 HEALTHZ_MAX_CONSECUTIVE_FAILS = 3
+WAKE_WALL_GAP_SEC = 45.0
+PUBLIC_TUNNEL_CHECK_INTERVAL_SEC = 90.0
+PUBLIC_TUNNEL_MAX_CONSECUTIVE_FAILS = 2
 CLOUDFLARED_RESTART_DELAY_SEC = 3.0
 CLOUD_APP_RESTART_DELAY_SEC = 5.0
 PLACEHOLDER_TOKEN = "CHANGE_ME_FROM_RENDER"
@@ -166,6 +170,14 @@ def extract_trycloudflare_url(text: str) -> Optional[str]:
     if not match:
         return None
     return match.group(0).lower()
+
+
+def is_tunnel_fatal_log_line(line: str) -> bool:
+    """Return True if a cloudflared log line indicates the Quick Tunnel expired or is missing."""
+    if not line:
+        return False
+    lowered = line.lower()
+    return "unauthorized: tunnel not found" in lowered or "tunnel not found" in lowered
 
 
 def find_cloudflared_binary() -> Optional[str]:
@@ -358,6 +370,28 @@ def request_local_handoff_standby(
         return False
 
 
+def request_local_takeover(
+    port: int,
+    access_token: str,
+    timeout: float = 20.0,
+) -> bool:
+    """Ask local PC cloud_app.py to pull Render's latest progress and resume unfinished work."""
+    token = access_token.strip()
+    if not token:
+        return False
+    url = f"http://127.0.0.1:{int(port)}/api/sync/takeover"
+    try:
+        status, _ = _post_json(url, {}, {"X-Auth-Token": token}, timeout=timeout)
+        if 200 <= status < 300:
+            logger.info("Da dong bo tien do tu Render va ban giao lai cho PC (/api/sync/takeover).")
+            return True
+        logger.warning("Local takeover tra ve HTTP %d.", status)
+        return False
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        logger.warning("Khong the goi local takeover: %s", exc)
+        return False
+
+
 def flush_sync_push(port: int, access_token: str, *, timeout: float = 15.0) -> bool:
     """Trigger `/api/sync/push` on the local server using `X-Auth-Token` before shutdown."""
     token = access_token.strip()
@@ -440,6 +474,86 @@ def check_local_healthz(port: int, *, timeout: float = 2.5) -> bool:
         return False
 
 
+def check_public_tunnel_healthz(tunnel_url: str, timeout: float = 6.0) -> bool:
+    """Return True if `{tunnel_url}/healthz` responds with HTTP 200."""
+    base = tunnel_url.strip().rstrip("/")
+    if not base:
+        return False
+    url = f"{base}/healthz"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "EcoTek-PC-Router/1.0"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return int(resp.status) == 200
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+        return False
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Return True if a process with ``pid`` is currently running."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return int(kernel32.GetLastError()) == ERROR_ACCESS_DENIED
+        try:
+            exit_code = ctypes.c_ulong(0)
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            return bool(ok) and int(exit_code.value) == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def acquire_lockfile(lock_path: Path) -> bool:
+    """Create ``lock_path`` with current PID if no other live instance holds it."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    current_pid = os.getpid()
+    if lock_path.is_file():
+        try:
+            raw = lock_path.read_text(encoding="utf-8").strip()
+            existing_pid = int(raw) if raw else 0
+        except (OSError, ValueError):
+            existing_pid = 0
+        if existing_pid and existing_pid != current_pid and is_pid_alive(existing_pid):
+            logger.info(
+                "EcoTek PC Server dang chay (PID %d, lockfile %s). Bo qua khoi dong trung lap.",
+                existing_pid,
+                lock_path,
+            )
+            return False
+    lock_path.write_text(f"{current_pid}\n", encoding="utf-8")
+    return True
+
+
+def release_lockfile(lock_path: Path) -> None:
+    """Remove ``lock_path`` only if it is still owned by the current process."""
+    try:
+        if not lock_path.is_file():
+            return
+        raw = lock_path.read_text(encoding="utf-8").strip()
+        if raw == str(os.getpid()):
+            lock_path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("Khong the xoa lockfile %s: %s", lock_path, exc)
+
+
 def _creation_flags() -> int:
     if os.name == "nt":
         return int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -493,12 +607,56 @@ def _wait_for_healthz(
     return False
 
 
+class _TunnelReader:
+    """Reads cloudflared log stream, captures the trycloudflare URL, and detects fatal errors."""
+
+    def __init__(self, stream: object) -> None:
+        self.stream = stream
+        self.found_url: Optional[str] = None
+        self.ready_event = threading.Event()
+        self.fatal_error_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> threading.Thread:
+        self._thread = threading.Thread(
+            target=self.run,
+            name="cloudflared-reader",
+            daemon=True,
+        )
+        self._thread.start()
+        return self._thread
+
+    def process_line(self, line: str) -> None:
+        clean = line.rstrip()
+        if not self.found_url:
+            url = extract_trycloudflare_url(clean)
+            if url:
+                self.found_url = url
+                self.ready_event.set()
+        if is_tunnel_fatal_log_line(clean):
+            logger.warning("[cloudflared-fatal] %s", clean)
+            self.fatal_error_event.set()
+        elif clean and ("ERR" in clean or "trycloudflare.com" in clean):
+            logger.info("[cloudflared] %s", clean)
+
+    def run(self) -> None:
+        try:
+            if self.stream is None:
+                return
+            for line in self.stream:  # type: ignore[union-attr]
+                self.process_line(line)
+        except Exception:
+            pass
+        finally:
+            self.ready_event.set()
+
+
 def _start_cloudflared(
     cloudflared_bin: str,
     port: int,
     stop_event: threading.Event,
     timeout_sec: float = TUNNEL_READY_TIMEOUT_SEC,
-) -> tuple[Optional[subprocess.Popen[str]], Optional[str]]:
+) -> tuple[Optional[subprocess.Popen[str]], Optional[str], Optional[threading.Event]]:
     cmd = [
         cloudflared_bin,
         "tunnel",
@@ -518,45 +676,25 @@ def _start_cloudflared(
         creationflags=_creation_flags(),
     )
 
-    found_url: dict[str, Optional[str]] = {"url": None}
-    ready_event = threading.Event()
-
-    def _reader() -> None:
-        assert proc.stdout is not None
-        try:
-            for line in proc.stdout:
-                clean = line.rstrip()
-                if not found_url["url"]:
-                    url = extract_trycloudflare_url(clean)
-                    if url:
-                        found_url["url"] = url
-                        ready_event.set()
-                if clean and ("ERR" in clean or "trycloudflare.com" in clean):
-                    logger.info("[cloudflared] %s", clean)
-        except Exception:
-            pass
-        finally:
-            ready_event.set()
-
-    reader_thread = threading.Thread(target=_reader, name="cloudflared-reader", daemon=True)
-    reader_thread.start()
+    reader = _TunnelReader(proc.stdout)
+    reader.start()
 
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         if stop_event.is_set():
             _terminate_process(proc, "cloudflared")
-            return None, None
-        if found_url["url"]:
-            return proc, found_url["url"]
-        if proc.poll() is not None and ready_event.is_set():
+            return None, None, None
+        if reader.found_url:
+            return proc, reader.found_url, reader.fatal_error_event
+        if proc.poll() is not None and reader.ready_event.is_set():
             break
-        ready_event.wait(0.25)
+        reader.ready_event.wait(0.25)
 
-    if found_url["url"]:
-        return proc, found_url["url"]
+    if reader.found_url:
+        return proc, reader.found_url, reader.fatal_error_event
 
     _terminate_process(proc, "cloudflared")
-    return None, None
+    return None, None, None
 
 
 def _terminate_process(proc: Optional[subprocess.Popen], name: str, timeout: float = 6.0) -> None:
@@ -618,206 +756,286 @@ def run_server(args: argparse.Namespace) -> int:
         log_file = (REPO_ROOT / log_file).resolve()
     _configure_logging(log_file)
 
-    env_file = Path(args.env_file)
-    if not env_file.is_absolute():
-        env_file = (REPO_ROOT / env_file).resolve()
-
-    env_vars = parse_env_file(env_file)
-    sub_env = build_subprocess_env(env_vars)
-
-    ok, access_token = _validate_config(env_file, sub_env)
-    if not ok:
-        return 1
-
-    router_url = sub_env.get("ECOTEK_ROUTER_URL", "").strip()
-    router_secret = sub_env.get("ECOTEK_ROUTER_SECRET", "").strip()
-    render_url = sub_env.get("ECOTEK_RENDER_URL", "").strip() or DEFAULT_RENDER_URL
-    use_router = bool(router_url and router_secret)
-    if (router_url and not router_secret) or (router_secret and not router_url):
-        logger.warning(
-            "Can thiet lap ca ECOTEK_ROUTER_URL va ECOTEK_ROUTER_SECRET de dang ky router. "
-            "Tam thoi bo qua dang ky router."
-        )
-
-    cloudflared_bin: Optional[str] = None
-    if not args.no_tunnel:
-        cloudflared_bin = find_cloudflared_binary()
-        if not cloudflared_bin:
-            logger.error(
-                "Khong tim thay 'cloudflared.exe' trong PATH hoac C:\\Program Files\\cloudflared.\n"
-                "Vui long cai dat bang lenh: winget install Cloudflare.cloudflared\n"
-                "Hoac chay thu cuc bo voi co --no-tunnel."
-            )
-            return 1
-
-    stop_event = threading.Event()
-
-    def _handle_signal(signum: int, _frame: object) -> None:
-        logger.info("Nhan tin hieu dung (%s), dang dong server an toan...", signum)
-        stop_event.set()
-
-    signal.signal(signal.SIGINT, _handle_signal)
-    signal.signal(signal.SIGTERM, _handle_signal)
-    if hasattr(signal, "SIGBREAK"):
-        signal.signal(signal.SIGBREAK, _handle_signal)
-
-    port = int(args.port)
-    cloud_proc: Optional[subprocess.Popen[bytes]] = None
-    cloud_stdio = None
-    tunnel_proc: Optional[subprocess.Popen[str]] = None
-    active_tunnel_url = ""
-
-    def _close_cloud_stdio() -> None:
-        nonlocal cloud_stdio
-        if cloud_stdio is not None:
-            try:
-                cloud_stdio.close()
-            except Exception:
-                pass
-            cloud_stdio = None
-
-    def _launch_tunnel() -> bool:
-        nonlocal tunnel_proc, active_tunnel_url
-        if args.no_tunnel or not cloudflared_bin:
-            return True
-        logger.info("Dang mo Cloudflare Quick Tunnel toi http://127.0.0.1:%d ...", port)
-        proc, url = _start_cloudflared(cloudflared_bin, port, stop_event)
-        if not proc or not url:
-            logger.error("Khong lay duoc URL *.trycloudflare.com tu cloudflared.")
-            return False
-        tunnel_proc = proc
-        active_tunnel_url = url
-        _save_tunnel_url(data_dir, active_tunnel_url)
-        logger.info("Tunnel PC dang hoat dong tai: %s", active_tunnel_url)
-        logger.info("Da luu URL vao: %s", data_dir / "pc_tunnel_url.txt")
-        if use_router:
-            if register_router_url(router_url, router_secret, active_tunnel_url):
-                logger.info("Da dang ky PC URL len Router: %s", router_url)
-            else:
-                logger.warning("Dang ky Router that bai (se thu lai sau moi 120s).")
-        return True
+    lock_file = data_dir / "pc_server.lock"
+    if not acquire_lockfile(lock_file):
+        return 0
 
     try:
-        if render_url:
-            logger.info("Dang yeu cau Render tam dung (Standby) va dong bo truoc khi PC chay...")
-            request_remote_handoff_standby(render_url, access_token)
+        env_file = Path(args.env_file)
+        if not env_file.is_absolute():
+            env_file = (REPO_ROOT / env_file).resolve()
 
-        logger.info("Dang khoi dong EcoTek Cloud app tren http://127.0.0.1:%d ...", port)
-        cloud_proc, cloud_stdio = _start_cloud_app(port, data_dir, sub_env)
-        if not _wait_for_healthz(port, cloud_proc, stop_event, HEALTHZ_TIMEOUT_SEC):
-            if not stop_event.is_set():
-                logger.error(
-                    "cloud_app.py khong san sang tai /healthz sau %.0fs. Xem log: %s",
-                    HEALTHZ_TIMEOUT_SEC,
-                    data_dir / "pc_cloud_app_stdio.log",
-                )
+        env_vars = parse_env_file(env_file)
+        sub_env = build_subprocess_env(env_vars)
+
+        ok, access_token = _validate_config(env_file, sub_env)
+        if not ok:
             return 1
 
-        logger.info("EcoTek local server da san sang (HTTP 200 /healthz).")
+        router_url = sub_env.get("ECOTEK_ROUTER_URL", "").strip()
+        router_secret = sub_env.get("ECOTEK_ROUTER_SECRET", "").strip()
+        render_url = sub_env.get("ECOTEK_RENDER_URL", "").strip() or DEFAULT_RENDER_URL
+        use_router = bool(router_url and router_secret)
+        if (router_url and not router_secret) or (router_secret and not router_url):
+            logger.warning(
+                "Can thiet lap ca ECOTEK_ROUTER_URL va ECOTEK_ROUTER_SECRET de dang ky router. "
+                "Tam thoi bo qua dang ky router."
+            )
+
+        cloudflared_bin: Optional[str] = None
         if not args.no_tunnel:
-            if not _launch_tunnel() and not stop_event.is_set():
-                logger.warning("Se thu khoi dong lai cloudflared sau %.0fs...", CLOUDFLARED_RESTART_DELAY_SEC)
-
-        last_periodic_check = time.monotonic()
-        last_health_check = time.monotonic()
-        unhealthy_streak = 0
-        while not stop_event.is_set():
-            stop_event.wait(1.0)
-            if stop_event.is_set():
-                break
-
-            if cloud_proc is None or cloud_proc.poll() is not None:
-                code = cloud_proc.poll() if cloud_proc else -1
+            cloudflared_bin = find_cloudflared_binary()
+            if not cloudflared_bin:
                 logger.error(
-                    "cloud_app.py da thoat dot ngot (ma %s). Se khoi dong lai sau %.0fs...",
-                    code,
-                    CLOUD_APP_RESTART_DELAY_SEC,
+                    "Khong tim thay 'cloudflared.exe' trong PATH hoac C:\\Program Files\\cloudflared.\n"
+                    "Vui long cai dat bang lenh: winget install Cloudflare.cloudflared\n"
+                    "Hoac chay thu cuc bo voi co --no-tunnel."
                 )
-                _close_cloud_stdio()
-                unhealthy_streak = 0
-                if stop_event.wait(CLOUD_APP_RESTART_DELAY_SEC):
-                    break
-                cloud_proc, cloud_stdio = _start_cloud_app(port, data_dir, sub_env)
-                if _wait_for_healthz(port, cloud_proc, stop_event, HEALTHZ_TIMEOUT_SEC):
-                    logger.info("Da khoi dong lai cloud_app.py thanh cong.")
-                else:
-                    logger.error("Khoi dong lai cloud_app.py that bai.")
-                last_health_check = time.monotonic()
-                continue
+                return 1
 
-            if not args.no_tunnel and (tunnel_proc is None or tunnel_proc.poll() is not None):
-                code = tunnel_proc.poll() if tunnel_proc else -1
-                logger.warning(
-                    "cloudflared da dung (ma %s). Se khoi dong lai sau %.0fs...",
-                    code,
-                    CLOUDFLARED_RESTART_DELAY_SEC,
-                )
-                if stop_event.wait(CLOUDFLARED_RESTART_DELAY_SEC):
-                    break
-                _launch_tunnel()
-                last_periodic_check = time.monotonic()
-                continue
+        stop_event = threading.Event()
 
-            now = time.monotonic()
-            if now - last_health_check >= HEALTHZ_WATCHDOG_INTERVAL_SEC:
-                last_health_check = now
-                healthy, health_detail = check_local_healthz_detail(port)
-                if healthy:
-                    unhealthy_streak = 0
+        def _handle_signal(signum: int, _frame: object) -> None:
+            logger.info("Nhan tin hieu dung (%s), dang dong server an toan...", signum)
+            stop_event.set()
+
+        signal.signal(signal.SIGINT, _handle_signal)
+        signal.signal(signal.SIGTERM, _handle_signal)
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, _handle_signal)
+
+        port = int(args.port)
+        cloud_proc: Optional[subprocess.Popen[bytes]] = None
+        cloud_stdio = None
+        tunnel_proc: Optional[subprocess.Popen[str]] = None
+        tunnel_fatal_event: Optional[threading.Event] = None
+        active_tunnel_url = ""
+
+        def _close_cloud_stdio() -> None:
+            nonlocal cloud_stdio
+            if cloud_stdio is not None:
+                try:
+                    cloud_stdio.close()
+                except Exception:
+                    pass
+                cloud_stdio = None
+
+        def _launch_tunnel() -> bool:
+            nonlocal tunnel_proc, active_tunnel_url, tunnel_fatal_event
+            if args.no_tunnel or not cloudflared_bin:
+                return True
+            logger.info("Dang mo Cloudflare Quick Tunnel toi http://127.0.0.1:%d ...", port)
+            proc, url, fatal_ev = _start_cloudflared(cloudflared_bin, port, stop_event)
+            if not proc or not url:
+                logger.error("Khong lay duoc URL *.trycloudflare.com tu cloudflared.")
+                return False
+            tunnel_proc = proc
+            tunnel_fatal_event = fatal_ev
+            active_tunnel_url = url
+            _save_tunnel_url(data_dir, active_tunnel_url)
+            logger.info("Tunnel PC dang hoat dong tai: %s", active_tunnel_url)
+            logger.info("Da luu URL vao: %s", data_dir / "pc_tunnel_url.txt")
+            if use_router:
+                if register_router_url(router_url, router_secret, active_tunnel_url):
+                    logger.info("Da dang ky PC URL len Router: %s", router_url)
                 else:
-                    unhealthy_streak += 1
-                    hb_age = health_detail.get("bg_heartbeat_age_sec")
-                    logger.warning(
-                        "Watchdog /healthz khong dat (%d/%d, bg_heartbeat_age_sec=%s).",
-                        unhealthy_streak,
-                        HEALTHZ_MAX_CONSECUTIVE_FAILS,
-                        hb_age,
+                    logger.warning("Dang ky Router that bai (se thu lai sau moi 120s).")
+            return True
+
+        try:
+            if render_url:
+                logger.info("Dang yeu cau Render tam dung (Standby) va dong bo truoc khi PC chay...")
+                request_remote_handoff_standby(render_url, access_token)
+
+            logger.info("Dang khoi dong EcoTek Cloud app tren http://127.0.0.1:%d ...", port)
+            cloud_proc, cloud_stdio = _start_cloud_app(port, data_dir, sub_env)
+            if not _wait_for_healthz(port, cloud_proc, stop_event, HEALTHZ_TIMEOUT_SEC):
+                if not stop_event.is_set():
+                    logger.error(
+                        "cloud_app.py khong san sang tai /healthz sau %.0fs. Xem log: %s",
+                        HEALTHZ_TIMEOUT_SEC,
+                        data_dir / "pc_cloud_app_stdio.log",
                     )
-                    if unhealthy_streak >= HEALTHZ_MAX_CONSECUTIVE_FAILS:
-                        logger.warning(
-                            "cloud_app.py bi treo/khong phan hoi %d lan lien tiep (%ds). "
-                            "Dang khoi dong lai tien trinh...",
-                            unhealthy_streak,
-                            int(HEALTHZ_WATCHDOG_INTERVAL_SEC * HEALTHZ_MAX_CONSECUTIVE_FAILS),
-                        )
-                        _terminate_process(cloud_proc, "cloud_app")
+                return 1
+
+            logger.info("EcoTek local server da san sang (HTTP 200 /healthz).")
+            if not args.no_tunnel:
+                if not _launch_tunnel() and not stop_event.is_set():
+                    logger.warning("Se thu khoi dong lai cloudflared sau %.0fs...", CLOUDFLARED_RESTART_DELAY_SEC)
+
+            last_loop_wall = time.time()
+            last_periodic_check = time.monotonic()
+            last_health_check = time.monotonic()
+            last_public_tunnel_check = time.monotonic()
+            unhealthy_streak = 0
+            public_tunnel_fail_streak = 0
+
+            def _restart_tunnel(reason: str) -> None:
+                nonlocal tunnel_proc, active_tunnel_url, tunnel_fatal_event
+                nonlocal last_periodic_check, last_public_tunnel_check, public_tunnel_fail_streak
+                if args.no_tunnel:
+                    return
+                logger.warning("%s", reason)
+                _terminate_process(tunnel_proc, "cloudflared")
+                tunnel_proc = None
+                tunnel_fatal_event = None
+                active_tunnel_url = ""
+                public_tunnel_fail_streak = 0
+                if stop_event.wait(CLOUDFLARED_RESTART_DELAY_SEC):
+                    return
+                _launch_tunnel()
+                now_mono = time.monotonic()
+                last_periodic_check = now_mono
+                last_public_tunnel_check = now_mono
+
+            while not stop_event.is_set():
+                stop_event.wait(1.0)
+                if stop_event.is_set():
+                    break
+
+                now_wall = time.time()
+                wall_gap = now_wall - last_loop_wall
+                last_loop_wall = now_wall
+                if wall_gap > WAKE_WALL_GAP_SEC:
+                    logger.warning(
+                        "Phat hien may tinh vua thuc day sau %.0fs ngu/tam dung -> ban giao lai tu Render va mo lai tunnel...",
+                        wall_gap,
+                    )
+                    if render_url:
+                        request_remote_handoff_standby(render_url, access_token)
+                    if cloud_proc is None or cloud_proc.poll() is not None:
                         _close_cloud_stdio()
-                        unhealthy_streak = 0
-                        if stop_event.wait(2.0):
-                            break
                         cloud_proc, cloud_stdio = _start_cloud_app(port, data_dir, sub_env)
-                        if _wait_for_healthz(port, cloud_proc, stop_event, HEALTHZ_TIMEOUT_SEC):
-                            logger.info("Watchdog da khoi dong lai cloud_app.py thanh cong.")
-                        else:
-                            logger.error("Watchdog khoi dong lai cloud_app.py that bai.")
-                        last_health_check = time.monotonic()
+                        _wait_for_healthz(port, cloud_proc, stop_event, HEALTHZ_TIMEOUT_SEC)
+                    if not stop_event.is_set():
+                        request_local_takeover(port, access_token)
+                    if not stop_event.is_set() and not args.no_tunnel:
+                        _restart_tunnel("Khoi dong lai cloudflared sau khi may thuc day...")
+                    unhealthy_streak = 0
+                    now_mono = time.monotonic()
+                    last_health_check = now_mono
+                    last_periodic_check = now_mono
+                    last_public_tunnel_check = now_mono
+                    last_loop_wall = time.time()
+                    continue
+
+                if cloud_proc is None or cloud_proc.poll() is not None:
+                    code = cloud_proc.poll() if cloud_proc else -1
+                    logger.error(
+                        "cloud_app.py da thoat dot ngot (ma %s). Se khoi dong lai sau %.0fs...",
+                        code,
+                        CLOUD_APP_RESTART_DELAY_SEC,
+                    )
+                    _close_cloud_stdio()
+                    unhealthy_streak = 0
+                    if stop_event.wait(CLOUD_APP_RESTART_DELAY_SEC):
+                        break
+                    cloud_proc, cloud_stdio = _start_cloud_app(port, data_dir, sub_env)
+                    if _wait_for_healthz(port, cloud_proc, stop_event, HEALTHZ_TIMEOUT_SEC):
+                        logger.info("Da khoi dong lai cloud_app.py thanh cong.")
+                    else:
+                        logger.error("Khoi dong lai cloud_app.py that bai.")
+                    last_health_check = time.monotonic()
+                    continue
+
+                if not args.no_tunnel:
+                    if tunnel_fatal_event is not None and tunnel_fatal_event.is_set():
+                        _restart_tunnel(
+                            "cloudflared bao loi tunnel het han/khong ton tai (Tunnel not found) -> dang tao tunnel moi..."
+                        )
+                        continue
+                    if tunnel_proc is None or tunnel_proc.poll() is not None:
+                        code = tunnel_proc.poll() if tunnel_proc else -1
+                        _restart_tunnel(
+                            f"cloudflared da dung (ma {code}). Se khoi dong lai sau {CLOUDFLARED_RESTART_DELAY_SEC:.0f}s..."
+                        )
                         continue
 
-            if now - last_periodic_check >= MONITOR_INTERVAL_SEC:
-                last_periodic_check = now
-                if not args.no_tunnel and use_router and active_tunnel_url:
-                    if register_router_url(router_url, router_secret, active_tunnel_url):
-                        logger.info("Da lam moi dang ky PC URL voi Router.")
+                now = time.monotonic()
+                if now - last_health_check >= HEALTHZ_WATCHDOG_INTERVAL_SEC:
+                    last_health_check = now
+                    healthy, health_detail = check_local_healthz_detail(port)
+                    if healthy:
+                        unhealthy_streak = 0
                     else:
-                        logger.warning("Lam moi dang ky Router that bai.")
+                        unhealthy_streak += 1
+                        hb_age = health_detail.get("bg_heartbeat_age_sec")
+                        logger.warning(
+                            "Watchdog /healthz khong dat (%d/%d, bg_heartbeat_age_sec=%s).",
+                            unhealthy_streak,
+                            HEALTHZ_MAX_CONSECUTIVE_FAILS,
+                            hb_age,
+                        )
+                        if unhealthy_streak >= HEALTHZ_MAX_CONSECUTIVE_FAILS:
+                            logger.warning(
+                                "cloud_app.py bi treo/khong phan hoi %d lan lien tiep (%ds). "
+                                "Dang khoi dong lai tien trinh...",
+                                unhealthy_streak,
+                                int(HEALTHZ_WATCHDOG_INTERVAL_SEC * HEALTHZ_MAX_CONSECUTIVE_FAILS),
+                            )
+                            _terminate_process(cloud_proc, "cloud_app")
+                            _close_cloud_stdio()
+                            unhealthy_streak = 0
+                            if stop_event.wait(2.0):
+                                break
+                            cloud_proc, cloud_stdio = _start_cloud_app(port, data_dir, sub_env)
+                            if _wait_for_healthz(port, cloud_proc, stop_event, HEALTHZ_TIMEOUT_SEC):
+                                logger.info("Watchdog da khoi dong lai cloud_app.py thanh cong.")
+                            else:
+                                logger.error("Watchdog khoi dong lai cloud_app.py that bai.")
+                            last_health_check = time.monotonic()
+                            continue
 
-        return 0
+                if (
+                    not args.no_tunnel
+                    and active_tunnel_url
+                    and (now - last_public_tunnel_check >= PUBLIC_TUNNEL_CHECK_INTERVAL_SEC)
+                ):
+                    last_public_tunnel_check = now
+                    if check_local_healthz(port):
+                        if check_public_tunnel_healthz(active_tunnel_url):
+                            public_tunnel_fail_streak = 0
+                        else:
+                            public_tunnel_fail_streak += 1
+                            logger.warning(
+                                "Public tunnel %s khong phan hoi /healthz (%d/%d).",
+                                active_tunnel_url,
+                                public_tunnel_fail_streak,
+                                PUBLIC_TUNNEL_MAX_CONSECUTIVE_FAILS,
+                            )
+                            if public_tunnel_fail_streak >= PUBLIC_TUNNEL_MAX_CONSECUTIVE_FAILS:
+                                _restart_tunnel(
+                                    f"Public tunnel {active_tunnel_url} mat ket noi {public_tunnel_fail_streak} lan lien tiep -> dang mo lai tunnel moi..."
+                                )
+                                continue
+
+                if now - last_periodic_check >= MONITOR_INTERVAL_SEC:
+                    last_periodic_check = now
+                    if not args.no_tunnel and use_router and active_tunnel_url:
+                        if register_router_url(router_url, router_secret, active_tunnel_url):
+                            logger.info("Da lam moi dang ky PC URL voi Router.")
+                        else:
+                            logger.warning("Lam moi dang ky Router that bai.")
+
+            return 0
+        finally:
+            logger.info("Bat dau quy trinh tat an toan...")
+            if cloud_proc is not None and cloud_proc.poll() is None:
+                if request_local_handoff_standby(port, access_token):
+                    logger.info("Da luu tien do, dong bo GitLab va dong tab local (/api/sync/handoff_standby).")
+                elif flush_sync_push(port, access_token):
+                    logger.info("Da dong bo du lieu moi nhat (/api/sync/push) truoc khi tat.")
+            if use_router:
+                if unregister_router_url(router_url, router_secret):
+                    logger.info("Da go dang ky PC URL khoi Router.")
+            if render_url:
+                request_remote_takeover(render_url, access_token)
+            _terminate_process(tunnel_proc, "cloudflared")
+            _terminate_process(cloud_proc, "cloud_app")
+            _close_cloud_stdio()
+            logger.info("EcoTek PC Server da dung hoan toan.")
     finally:
-        logger.info("Bat dau quy trinh tat an toan...")
-        if cloud_proc is not None and cloud_proc.poll() is None:
-            if request_local_handoff_standby(port, access_token):
-                logger.info("Da luu tien do, dong bo GitLab va dong tab local (/api/sync/handoff_standby).")
-            elif flush_sync_push(port, access_token):
-                logger.info("Da dong bo du lieu moi nhat (/api/sync/push) truoc khi tat.")
-        if use_router:
-            if unregister_router_url(router_url, router_secret):
-                logger.info("Da go dang ky PC URL khoi Router.")
-        if render_url:
-            request_remote_takeover(render_url, access_token)
-        _terminate_process(tunnel_proc, "cloudflared")
-        _terminate_process(cloud_proc, "cloud_app")
-        _close_cloud_stdio()
-        logger.info("EcoTek PC Server da dung hoan toan.")
+        release_lockfile(lock_file)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
