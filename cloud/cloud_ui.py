@@ -394,6 +394,14 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
     .timer-done-btn.undo {
       background: #1E293B; color: #CBD5E1; border-color: #475569;
     }
+    .timer-del-btn, .pv-del-btn {
+      height: 28px; padding: 0 8px; font-size: 11.5px; border-radius: 8px; flex-shrink: 0;
+      background: #3F1D24; color: #FECACA; border: 1px solid #7F1D1D;
+    }
+    .pv-del-btn { height: 26px; }
+    .timer-del-btn.confirming, .pv-del-btn.confirming {
+      background: #DC2626; color: #FFFFFF; border-color: #EF4444; font-weight: 700;
+    }
     .qp-section-title { font-size: 12px; font-weight: 700; color: #93C5FD; margin-top: 4px; }
     .qp-chips { display: flex; flex-wrap: wrap; gap: 6px; max-height: 185px; overflow-y: auto; padding: 2px 0; }
     .qp-chip {
@@ -892,6 +900,9 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       <div class="row">
         <button id="btnEditLogoutSession" type="button" style="flex:1;height:36px;background:#3F1D24;color:#FECACA;">🚪 Xóa phiên đăng nhập EcoTek</button>
       </div>
+      <div class="row">
+        <button id="btnEditDeleteAcc" type="button" style="flex:1;height:36px;background:#7F1D1D;color:#FECACA;">🗑 Xóa học viên</button>
+      </div>
     </div>
   </div>
 
@@ -982,6 +993,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       let cccdScanBusy = false;
       let autoWokeOnce = false;
       let pendingDeleteId = "";
+      let pendingDeleteTimer = null;
       let loadedFrameAccId = "";
       const LOCAL_BACKUP_KEY = "ecotek_cloud_accounts_backup_v1";
       let restoreBusy = false;
@@ -2352,8 +2364,19 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             if (r && r.ok) showToast(`Đã đồng bộ % cho ${a.name}`);
             await loadState();
           };
+          const delBtn = document.createElement("button");
+          const isPendingDel = pendingDeleteId === a.id;
+          delBtn.type = "button";
+          delBtn.className = "pv-del-btn" + (isPendingDel ? " confirming" : "");
+          delBtn.textContent = isPendingDel ? "Xác nhận?" : "🗑 Xóa";
+          delBtn.title = "Xóa học viên này";
+          delBtn.onclick = (ev) => {
+            ev.stopPropagation();
+            handleDeleteAccountClick(a);
+          };
           rightWrap.appendChild(badge);
           rightWrap.appendChild(syncBtn);
+          rightWrap.appendChild(delBtn);
           top.appendChild(titleSpan);
           top.appendChild(rightWrap);
           card.appendChild(top);
@@ -2504,6 +2527,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           const prioBtnHtml = isQueued
             ? `<button class="timer-prio-btn" type="button" title="Đưa học viên này lên đầu hàng đợi">⚡ Ưu tiên</button>`
             : "";
+          const isPendingDel = pendingDeleteId === a.id;
           card.innerHTML = `
             <div class="timer-top">
               <span class="dot ${a.status || 'idle'}"></span>
@@ -2514,6 +2538,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
               <span class="timer-page">${escapeHtml(subText)}</span>
               ${prioBtnHtml}
               <button class="${doneBtnCls}" type="button" title="${doneRound ? "Bỏ đánh dấu xong lượt" : "Đánh dấu học viên này đã xong lượt"}">${doneBtnLbl}</button>
+              <button class="timer-del-btn${isPendingDel ? ' confirming' : ''}" type="button" title="Xóa học viên này">${isPendingDel ? 'Xác nhận?' : '🗑 Xóa'}</button>
             </div>
             <div class="prog-track"><div class="prog-fill" style="width:${pct}%"></div></div>
           `;
@@ -2543,6 +2568,10 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
               await loadState();
             }
           };
+          card.querySelector(".timer-del-btn").onclick = (ev) => {
+            ev.stopPropagation();
+            handleDeleteAccountClick(a);
+          };
           elTimerList.appendChild(card);
         }
       }
@@ -2560,6 +2589,59 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         if (a.initialized) return `<span class="badge info">Đang mở</span>`;
         if (a.has_saved_session) return `<span class="badge">⏹ Ngủ sâu (đã lưu cookie)</span>`;
         return `<span class="badge">Chưa mở</span>`;
+      }
+
+      function syncEditDeleteButton() {
+        const btn = document.getElementById("btnEditDeleteAcc");
+        if (!btn) return;
+        const editId = document.getElementById("editAccId").value;
+        const isPending = !!editId && pendingDeleteId === editId;
+        btn.textContent = isPending ? "⚠ Bấm lần nữa để xóa học viên" : "🗑 Xóa học viên";
+        btn.style.background = isPending ? "#DC2626" : "#7F1D1D";
+        btn.style.color = isPending ? "#FFFFFF" : "#FECACA";
+        btn.style.fontWeight = isPending ? "700" : "";
+      }
+
+      function rerenderDeleteViews() {
+        if (viewMode === "accounts") renderAccountsList();
+        else if (viewMode === "progress") renderProgressView();
+        else if (viewMode === "timer") renderTimerList();
+        syncEditDeleteButton();
+      }
+
+      async function handleDeleteAccountClick(acc) {
+        if (!acc || !acc.id) return;
+        const accId = acc.id;
+        const accName = acc.name || "học viên";
+        if (pendingDeleteId !== accId) {
+          pendingDeleteId = accId;
+          if (pendingDeleteTimer) clearTimeout(pendingDeleteTimer);
+          pendingDeleteTimer = setTimeout(() => {
+            if (pendingDeleteId === accId) {
+              pendingDeleteId = "";
+              rerenderDeleteViews();
+            }
+          }, 3500);
+          rerenderDeleteViews();
+          showToast("Bấm lần nữa để xác nhận xóa " + accName);
+          return;
+        }
+        pendingDeleteId = "";
+        if (pendingDeleteTimer) {
+          clearTimeout(pendingDeleteTimer);
+          pendingDeleteTimer = null;
+        }
+        const res = await apiReq("DELETE", `/api/accounts/${encodeURIComponent(accId)}`);
+        if (res && res.ok) {
+          if (elEditModal.style.display === "flex" && document.getElementById("editAccId").value === accId) {
+            elEditModal.style.display = "none";
+          }
+          showToast("🗑 Đã xóa học viên " + accName);
+          await loadState();
+        } else {
+          rerenderDeleteViews();
+          showToast("Không xóa được học viên " + accName);
+        }
       }
 
       function renderAccountsList() {
@@ -2598,8 +2680,8 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
               <button data-act="open" type="button" style="background:var(--primary);color:#fff;">▶ Xem</button>
               ${loginBtnHtml}
               <button data-act="edit" type="button">✏ Sửa</button>
-              <button data-act="del" type="button" style="background:${isPendingDel ? '#DC2626' : '#3F1D24'};color:#FECACA;">
-                ${isPendingDel ? 'Xác nhận?' : '🗑'}
+              <button data-act="del" type="button" style="background:${isPendingDel ? '#DC2626' : '#3F1D24'};color:${isPendingDel ? '#FFFFFF' : '#FECACA'};${isPendingDel ? 'font-weight:700;' : ''}">
+                ${isPendingDel ? '⚠ Xác nhận xóa?' : '🗑 Xóa'}
               </button>
             </div>
           `;
@@ -2632,23 +2714,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
             };
           }
           card.querySelector('[data-act="edit"]').onclick = () => openEditModal(a);
-          card.querySelector('[data-act="del"]').onclick = async () => {
-            if (pendingDeleteId !== a.id) {
-              pendingDeleteId = a.id;
-              renderAccountsList();
-              setTimeout(() => {
-                if (pendingDeleteId === a.id) {
-                  pendingDeleteId = "";
-                  if (viewMode === "accounts") renderAccountsList();
-                }
-              }, 3500);
-              return;
-            }
-            pendingDeleteId = "";
-            await apiReq("DELETE", `/api/accounts/${encodeURIComponent(a.id)}`);
-            showToast("Đã xóa tài khoản " + a.name);
-            await loadState();
-          };
+          card.querySelector('[data-act="del"]').onclick = () => handleDeleteAccountClick(a);
           elAccountsList.appendChild(card);
         }
       }
@@ -2657,6 +2723,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         document.getElementById("editAccId").value = a.id;
         document.getElementById("editAccName").value = a.name || "";
         document.getElementById("editAccNote").value = a.note || a.cccd || "";
+        syncEditDeleteButton();
         elEditModal.style.display = "flex";
       }
 
@@ -3149,8 +3216,20 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       };
 
       // Edit Modal
-      document.getElementById("btnCloseEdit").onclick = () => { elEditModal.style.display = "none"; };
-      elEditModal.addEventListener("click", e => { if (e.target === elEditModal) elEditModal.style.display = "none"; });
+      function closeEditModal() {
+        elEditModal.style.display = "none";
+        const editId = document.getElementById("editAccId").value;
+        if (editId && pendingDeleteId === editId) {
+          pendingDeleteId = "";
+          if (pendingDeleteTimer) {
+            clearTimeout(pendingDeleteTimer);
+            pendingDeleteTimer = null;
+          }
+          rerenderDeleteViews();
+        }
+      }
+      document.getElementById("btnCloseEdit").onclick = closeEditModal;
+      elEditModal.addEventListener("click", e => { if (e.target === elEditModal) closeEditModal(); });
       document.getElementById("btnSaveEdit").onclick = async () => {
         const id = document.getElementById("editAccId").value;
         const name = document.getElementById("editAccName").value.trim();
@@ -3171,6 +3250,18 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           elEditModal.style.display = "none";
           showToast("Đã xóa phiên đăng nhập EcoTek");
           await loadState();
+        };
+      }
+      const elBtnEditDeleteAcc = document.getElementById("btnEditDeleteAcc");
+      if (elBtnEditDeleteAcc) {
+        elBtnEditDeleteAcc.onclick = () => {
+          const id = document.getElementById("editAccId").value;
+          if (!id) return;
+          const acc = accountById(id) || {
+            id,
+            name: document.getElementById("editAccName").value.trim() || "học viên",
+          };
+          handleDeleteAccountClick(acc);
         };
       }
 

@@ -310,6 +310,10 @@ class TestCloudProApiAndUi(unittest.TestCase):
             'id="btnDrainRam"',
             'id="btnPushSyncNow"',
             'id="btnTestAlert"',
+            'id="btnEditDeleteAcc"',
+            "pv-del-btn",
+            "timer-del-btn",
+            "handleDeleteAccountClick",
             "If-None-Match",
         ):
             self.assertIn(needle, html)
