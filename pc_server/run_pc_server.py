@@ -167,6 +167,16 @@ def build_subprocess_env(
     return merged
 
 
+def _normalize_public_tunnel_url(raw: str) -> str:
+    """Normalize a configured Named Tunnel public URL (ensuring https:// scheme and no trailing slash)."""
+    val = str(raw or "").strip().rstrip("/")
+    if not val:
+        return ""
+    if not val.lower().startswith(("http://", "https://")):
+        val = f"https://{val}"
+    return val
+
+
 def extract_trycloudflare_url(text: str) -> Optional[str]:
     """Extract a `https://<id>.trycloudflare.com` URL from a cloudflared output line."""
     if not text:
@@ -756,6 +766,7 @@ class _TunnelReader:
         self.stream = stream
         self.found_url: Optional[str] = None
         self.ready_event = threading.Event()
+        self.registered_event = threading.Event()
         self.fatal_error_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -775,6 +786,9 @@ class _TunnelReader:
             if url:
                 self.found_url = url
                 self.ready_event.set()
+        if "registered tunnel connection" in clean.lower():
+            self.registered_event.set()
+            logger.info("[cloudflared] %s", clean)
         if is_tunnel_fatal_log_line(clean):
             logger.warning("[cloudflared-fatal] %s", clean)
             self.fatal_error_event.set()
@@ -838,6 +852,72 @@ def _start_cloudflared(
 
     if reader.found_url:
         return proc, reader.found_url, reader.fatal_error_event
+
+    _terminate_process(proc, "cloudflared")
+    return None, None, None
+
+
+def _start_cloudflared_named(
+    cloudflared_bin: str,
+    tunnel_token: str,
+    public_url: str,
+    stop_event: threading.Event,
+    timeout_sec: float = TUNNEL_READY_TIMEOUT_SEC,
+) -> tuple[Optional[subprocess.Popen[str]], Optional[str], Optional[threading.Event]]:
+    """Start a persistent Cloudflare Named Tunnel passing token via TUNNEL_TOKEN env (never CLI args)."""
+    norm_url = _normalize_public_tunnel_url(public_url)
+    tok = tunnel_token.strip()
+    if not tok or not norm_url:
+        return None, None, None
+    cmd = [
+        cloudflared_bin,
+        "tunnel",
+        "--protocol",
+        "http2",
+        "--edge-ip-version",
+        "4",
+        "--no-autoupdate",
+        "run",
+    ]
+    cf_env = dict(os.environ)
+    cf_env["TUNNEL_TOKEN"] = tok
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(REPO_ROOT),
+        env=cf_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        creationflags=_creation_flags(),
+    )
+
+    reader = _TunnelReader(proc.stdout)
+    reader.start()
+
+    start_mono = time.monotonic()
+    deadline = start_mono + timeout_sec
+    grace_sec = min(12.0, timeout_sec)
+    while time.monotonic() < deadline:
+        if stop_event.is_set():
+            _terminate_process(proc, "cloudflared")
+            return None, None, None
+        if proc.poll() is not None:
+            return None, None, None
+        if reader.registered_event.is_set():
+            return proc, norm_url, reader.fatal_error_event
+        if (
+            not reader.fatal_error_event.is_set()
+            and (time.monotonic() - start_mono) >= grace_sec
+            and proc.poll() is None
+        ):
+            return proc, norm_url, reader.fatal_error_event
+        reader.registered_event.wait(0.25)
+
+    if proc.poll() is None and not reader.fatal_error_event.is_set():
+        return proc, norm_url, reader.fatal_error_event
 
     _terminate_process(proc, "cloudflared")
     return None, None, None
@@ -957,6 +1037,10 @@ def run_server(args: argparse.Namespace) -> int:
         tunnel_fatal_event: Optional[threading.Event] = None
         active_tunnel_url = ""
         last_tunnel_reachable = False
+        named_tunnel_token = sub_env.get("ECOTEK_TUNNEL_TOKEN", "").strip()
+        named_tunnel_url = _normalize_public_tunnel_url(
+            sub_env.get("ECOTEK_TUNNEL_PUBLIC_URL", "")
+        )
 
         def _close_cloud_stdio() -> None:
             nonlocal cloud_stdio
@@ -973,11 +1057,27 @@ def run_server(args: argparse.Namespace) -> int:
                 last_tunnel_reachable = True
                 return True
             last_tunnel_reachable = False
-            logger.info("Dang mo Cloudflare Quick Tunnel toi http://127.0.0.1:%d ...", port)
-            proc, url, fatal_ev = _start_cloudflared(cloudflared_bin, port, stop_event)
-            if not proc or not url:
-                logger.error("Khong lay duoc URL *.trycloudflare.com tu cloudflared.")
-                return False
+            if named_tunnel_token and named_tunnel_url:
+                logger.info("Dang mo Cloudflare Named Tunnel co dinh (%s)...", named_tunnel_url)
+                proc, url, fatal_ev = _start_cloudflared_named(
+                    cloudflared_bin,
+                    named_tunnel_token,
+                    named_tunnel_url,
+                    stop_event,
+                )
+                if not proc or not url:
+                    logger.error("Khong khoi dong duoc Cloudflare Named Tunnel (%s).", named_tunnel_url)
+                    return False
+            else:
+                if named_tunnel_token and not named_tunnel_url:
+                    logger.warning(
+                        "Da dat ECOTEK_TUNNEL_TOKEN nhung thieu ECOTEK_TUNNEL_PUBLIC_URL -> tam chuyen sang Quick Tunnel."
+                    )
+                logger.info("Dang mo Cloudflare Quick Tunnel toi http://127.0.0.1:%d ...", port)
+                proc, url, fatal_ev = _start_cloudflared(cloudflared_bin, port, stop_event)
+                if not proc or not url:
+                    logger.error("Khong lay duoc URL *.trycloudflare.com tu cloudflared.")
+                    return False
             tunnel_proc = proc
             tunnel_fatal_event = fatal_ev
             active_tunnel_url = url

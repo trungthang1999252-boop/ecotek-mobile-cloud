@@ -12,6 +12,8 @@ from unittest import mock
 
 from pc_server.run_pc_server import (
     _TunnelReader,
+    _normalize_public_tunnel_url,
+    _start_cloudflared_named,
     acquire_lockfile,
     build_subprocess_env,
     check_local_healthz_detail,
@@ -525,6 +527,59 @@ class PublicTunnelHealthzTests(unittest.TestCase):
         m_dir.assert_called_once_with(
             "104.16.132.229", "example-quick.trycloudflare.com", port=443, timeout=5.0
         )
+
+
+class NamedTunnelTests(unittest.TestCase):
+    def test_normalize_public_tunnel_url(self) -> None:
+        self.assertEqual(
+            _normalize_public_tunnel_url("  ecotek.example.com/  "),
+            "https://ecotek.example.com",
+        )
+        self.assertEqual(
+            _normalize_public_tunnel_url("https://ecotek.example.com///"),
+            "https://ecotek.example.com",
+        )
+        self.assertEqual(
+            _normalize_public_tunnel_url("http://localhost:7860/"),
+            "http://localhost:7860",
+        )
+        self.assertEqual(_normalize_public_tunnel_url("   "), "")
+
+    def test_tunnel_reader_sets_registered_event(self) -> None:
+        reader = _TunnelReader(None)
+        self.assertFalse(reader.registered_event.is_set())
+        reader.process_line(
+            "2026-12-29T14:43:59Z INF Registered tunnel connection connIndex=0 protocol=http2"
+        )
+        self.assertTrue(reader.registered_event.is_set())
+        self.assertFalse(reader.fatal_error_event.is_set())
+
+    def test_start_cloudflared_named_passes_token_via_env_only(self) -> None:
+        import io
+
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdout = io.StringIO(
+            "2026-12-29T15:00:00Z INF Registered tunnel connection connIndex=0 protocol=http2\n"
+        )
+        stop_ev = threading.Event()
+        with mock.patch("pc_server.run_pc_server.subprocess.Popen", return_value=fake_proc) as m_popen:
+            proc, url, fatal_ev = _start_cloudflared_named(
+                "cloudflared.exe",
+                "secret-tunnel-token-xyz",
+                "ecotek.example.com/",
+                stop_ev,
+                timeout_sec=5.0,
+            )
+
+        self.assertIs(proc, fake_proc)
+        self.assertEqual(url, "https://ecotek.example.com")
+        self.assertIsNotNone(fatal_ev)
+        called_args = m_popen.call_args[0][0]
+        called_env = m_popen.call_args[1]["env"]
+        self.assertNotIn("secret-tunnel-token-xyz", " ".join(called_args))
+        self.assertEqual(called_args[-1], "run")
+        self.assertEqual(called_env["TUNNEL_TOKEN"], "secret-tunnel-token-xyz")
 
 
 if __name__ == "__main__":
