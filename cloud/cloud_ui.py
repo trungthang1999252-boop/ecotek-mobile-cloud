@@ -342,6 +342,15 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       background: var(--surface); border: 1.5px solid #1E293B; border-radius: 12px;
       padding: 10px 12px; display: flex; flex-direction: column; gap: 7px;
     }
+    .pv-student-meta {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      font-size: 11.5px; color: #94A3B8; padding: 2px 0;
+    }
+    .pv-daily-time {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-weight: 700; color: #7DD3FC;
+    }
+    .pv-daily-time.limit { color: #FDE047; }
     .pv-course-row {
       display: flex; flex-direction: column; gap: 3px; padding: 6px 8px;
       background: #020617; border: 1px solid #1E293B; border-radius: 8px;
@@ -577,7 +586,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
     .version-meta { font-size: 11.5px; color: var(--muted); text-align: center; }
     /* Pro Command Center additions */
     .kpi-grid {
-      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px;
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px;
     }
     .kpi-pill {
       background: #020617; border: 1px solid #1E293B; border-radius: 9px;
@@ -732,6 +741,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           <div class="kpi-pill"><span class="kpi-label">🏆 Xong 100%</span><span id="kpiStudentsDone" class="kpi-val ok">0/0</span></div>
           <div class="kpi-pill"><span class="kpi-label">⚡ Tốc độ</span><span id="kpiSpeed" class="kpi-val info">0 bài/h</span></div>
           <div class="kpi-pill"><span class="kpi-label">⏱ Dự kiến vòng</span><span id="kpiEta" class="kpi-val warn">--</span></div>
+          <div class="kpi-pill"><span class="kpi-label">🕒 Học hôm nay</span><span id="kpiDailyStudy" class="kpi-val info">0p</span></div>
         </div>
         <div class="row">
           <button id="btnExportCsv" type="button" style="flex:1;height:34px;font-size:12px;background:#0F766E;color:#ECFEFF;border:1px solid #14B8A6;">📥 Xuất Excel (CSV)</button>
@@ -1058,6 +1068,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       const elKpiStudentsDone = document.getElementById("kpiStudentsDone");
       const elKpiSpeed = document.getElementById("kpiSpeed");
       const elKpiEta = document.getElementById("kpiEta");
+      const elKpiDailyStudy = document.getElementById("kpiDailyStudy");
       const elBtnExportCsv = document.getElementById("btnExportCsv");
       const elBtnCopyReport = document.getElementById("btnCopyReport");
       const elProgSearchInput = document.getElementById("progSearchInput");
@@ -2265,12 +2276,24 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         }
       }
 
+      function formatDailyStudyVi(sec) {
+        const s = Math.max(0, Math.floor(Number(sec || 0)));
+        if (s === 0) return "0p";
+        if (s < 60) return "<1p";
+        const h = Math.floor(s / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        return h > 0 ? `${h}h ${String(m).padStart(2, "0")}p` : `${m}p`;
+      }
+
       function renderProgressView() {
         const si = (state && state.server_info) || {};
         const an = (state && state.analytics) || {};
         const ps = si.progress_sync || {};
         const running = !!ps.running;
         const avgPct = Math.max(0, Math.min(100, Number(an.overall_avg_pct || 0)));
+        const totalDailySec = (an.daily_study_total_sec !== undefined && an.daily_study_total_sec !== null)
+          ? Number(an.daily_study_total_sec || 0)
+          : (state.accounts || []).reduce((sum, x) => sum + Number(x.daily_study_sec || 0), 0);
         if (elKpiOverallPct) elKpiOverallPct.textContent = `${avgPct}%`;
         if (elKpiOverallBar) elKpiOverallBar.style.width = `${avgPct}%`;
         if (elKpiStudentsDone) elKpiStudentsDone.textContent = `${Number(an.students_all_done || 0)}/${Number(an.total_students || (state.accounts || []).length)}`;
@@ -2279,6 +2302,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           const etaM = Number(an.eta_round_minutes || 0);
           elKpiEta.textContent = etaM > 0 ? `~${etaM} phút` : "--";
         }
+        if (elKpiDailyStudy) elKpiDailyStudy.textContent = formatDailyStudyVi(totalDailySec);
         if (elBtnProgFilterStudied) elBtnProgFilterStudied.classList.toggle("active", progressOnlyStudied);
         if (elBtnProgFilterAll) elBtnProgFilterAll.classList.toggle("active", !progressOnlyStudied);
         const stMapBtns = {
@@ -2380,6 +2404,22 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           top.appendChild(titleSpan);
           top.appendChild(rightWrap);
           card.appendChild(top);
+          const metaRow = document.createElement("div");
+          metaRow.className = "pv-student-meta";
+          const metaLeft = document.createElement("span");
+          metaLeft.textContent = "🕒 Học hôm nay: ";
+          const dailyVal = document.createElement("span");
+          dailyVal.className = "pv-daily-time" + (a.daily_limit_reached ? " limit" : "");
+          dailyVal.textContent = formatDailyStudyVi(a.daily_study_sec);
+          metaLeft.appendChild(dailyVal);
+          metaRow.appendChild(metaLeft);
+          if (a.daily_limit_reached) {
+            const limitBadge = document.createElement("span");
+            limitBadge.className = "badge warn";
+            limitBadge.textContent = "Đủ 8h/ngày";
+            metaRow.appendChild(limitBadge);
+          }
+          card.appendChild(metaRow);
           if (!allCourses.length) {
             const empty = document.createElement("div");
             empty.style.cssText = "font-size:11.5px;color:#94A3B8;";
@@ -3427,16 +3467,19 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       if (elBtnCopyReport) {
         elBtnCopyReport.onclick = async () => {
           const an = state.analytics || {};
+          const totalDailySec = (an.daily_study_total_sec !== undefined && an.daily_study_total_sec !== null)
+            ? Number(an.daily_study_total_sec || 0)
+            : (state.accounts || []).reduce((sum, x) => sum + Number(x.daily_study_sec || 0), 0);
           const lines = [
             `📊 BÁO CÁO TIẾN ĐỘ ECOTEK (${new Date().toLocaleString("vi-VN")})`,
             `• Trung bình lớp: ${Number(an.overall_avg_pct || 0)}% | Xong 100%: ${Number(an.students_all_done || 0)}/${Number(an.total_students || (state.accounts || []).length)} HV`,
-            `• Tốc độ: ${Number(an.lessons_per_hour || 0)} bài/giờ`
+            `• Tốc độ: ${Number(an.lessons_per_hour || 0)} bài/giờ | Học hôm nay: ${formatDailyStudyVi(totalDailySec)}`
           ];
           for (const a of (state.accounts || [])) {
             const cs = Array.isArray(a.courses) ? a.courses : [];
             const dCnt = cs.filter(c => c.completed || Number(c.progress_pct) >= 100).length;
             const avg = cs.length ? Math.round(cs.reduce((s, c) => s + (c.completed ? 100 : Number(c.progress_pct || 0)), 0) / cs.length) : 0;
-            lines.push(`- #${a.index} ${a.name}: ${cs.length ? `${avg}% (${dCnt}/${cs.length} môn)` : "Chưa sync"}`);
+            lines.push(`- #${a.index} ${a.name}: ${cs.length ? `${avg}% (${dCnt}/${cs.length} môn)` : "Chưa sync"} | Hôm nay: ${formatDailyStudyVi(a.daily_study_sec)}`);
           }
           const txt = lines.join("\\n");
           try {

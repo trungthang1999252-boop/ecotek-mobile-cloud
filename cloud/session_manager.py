@@ -3165,7 +3165,10 @@ class CloudSessionManager:
                 if not self._stop_event.is_set():
                     await self.run_auto_rotation_step()
                     if not self._rotation_active:
-                        await self._heal_manual_open_tabs(time.monotonic())
+                        now_bg = time.monotonic()
+                        if self._tick_daily_study_counters(now_bg):
+                            self._save_rotation_state()
+                        await self._heal_manual_open_tabs(now_bg)
 
                 await self.reclaim_ram_if_critical()
 
@@ -4031,9 +4034,15 @@ class CloudSessionManager:
         pct_samples: list[float] = []
         active_rem_samples: list[float] = []
         now_mono = time.monotonic()
+        today_str = self._local_date_str()
+        daily_study_total_sec = 0
 
         for acc in ordered:
             pane = self._panes.get(acc.id)
+            if pane is not None:
+                self._reset_pane_daily_if_new_day(pane, today_str)
+                if pane.daily_study_date == today_str:
+                    daily_study_total_sec += max(0, int(pane.daily_study_sec or 0))
             done_c, total_c, avg_pct, _ = self._compute_student_pct_stats(pane)
             total_courses_done += done_c
             total_courses_all += total_c
@@ -4086,6 +4095,8 @@ class CloudSessionManager:
             "courses_completed_session": int(self._courses_completed_session),
             "lessons_per_hour": lessons_per_hour,
             "eta_round_minutes": eta_round_minutes,
+            "daily_study_total_sec": int(daily_study_total_sec),
+            "daily_study_date": today_str,
             "watchdog_heals_count": int(self._watchdog_heals_count),
             "auto_relogins_count": int(self._auto_relogins_count),
             "ram_recycles_count": int(self._ram_recycles_count),
@@ -4191,8 +4202,20 @@ class CloudSessionManager:
             "message": "Đã bật xả RAM an toàn. Chromium sẽ tự xả sạch khi các tab đang học xong bài.",
         }
 
+    @staticmethod
+    def _format_study_duration_vi(sec: int) -> str:
+        s = max(0, int(sec or 0))
+        if s == 0:
+            return "0p"
+        if s < 60:
+            return "<1p"
+        h = s // 3600
+        m = (s % 3600) // 60
+        return f"{h}h {m:02d}p" if h > 0 else f"{m}p"
+
     def export_progress_csv(self) -> str:
         matrix = self.get_progress_matrix()
+        today_str = self._local_date_str()
         buf = io.StringIO()
         writer = csv.writer(buf)
         writer.writerow(
@@ -4203,6 +4226,7 @@ class CloudSessionManager:
                 "Số môn 100%",
                 "Tổng số môn",
                 "% Trung bình",
+                "Học hôm nay",
                 "Môn đang học",
                 "Trạng thái",
                 "Chi tiết các môn",
@@ -4212,6 +4236,13 @@ class CloudSessionManager:
             acc_id = str(st.get("id") or "")
             acc = self.store.get_account(acc_id)
             pane = self._panes.get(acc_id)
+            if pane is not None:
+                self._reset_pane_daily_if_new_day(pane, today_str)
+            d_sec = (
+                max(0, int(pane.daily_study_sec or 0))
+                if (pane is not None and pane.daily_study_date == today_str)
+                else 0
+            )
             ident = (acc.effective_cccd or acc.note) if acc is not None else ""
             courses = st.get("courses") or []
             total_c = len(courses)
@@ -4244,6 +4275,7 @@ class CloudSessionManager:
                     done_c,
                     total_c,
                     f"{avg_pct}%",
+                    self._format_study_duration_vi(d_sec),
                     st.get("current_course_title", ""),
                     status_str,
                     details,
@@ -4328,6 +4360,49 @@ class CloudSessionManager:
             and pane.daily_study_date == today_str
             and pane.daily_study_sec >= self._pinned_daily_limit_sec
         )
+
+    def _tick_daily_study_counters(self, now_mono: float) -> bool:
+        today_str = self._local_date_str()
+        daily_changed = False
+        for p_d in self._panes.values():
+            cleared = self._reset_pane_daily_if_new_day(p_d, today_str)
+            if cleared and self._is_pane_priority(p_d):
+                daily_changed = True
+                self._rotation_completed_ids.discard(p_d.account_id)
+                logger.info(
+                    "New day (%s): cleared daily 8h limit for pinned student %s",
+                    today_str,
+                    p_d.account_name,
+                )
+            if (
+                p_d.initialized
+                and p_d.lesson_timer.has_lesson
+                and not p_d.lesson_timer.paused
+                and not p_d.lesson_timer.is_finished(now_mono=now_mono)
+            ):
+                if p_d.daily_study_date != today_str:
+                    p_d.daily_study_date = today_str
+                    p_d.daily_study_sec = 0
+                    p_d._daily_study_last_tick_mono = 0.0
+                if p_d._daily_study_last_tick_mono > 0:
+                    dt = max(0.0, min(60.0, now_mono - p_d._daily_study_last_tick_mono))
+                    p_d.daily_study_sec += int(round(dt))
+                p_d._daily_study_last_tick_mono = now_mono
+                if (
+                    self._pinned_daily_limit_sec > 0
+                    and p_d.daily_study_sec >= self._pinned_daily_limit_sec
+                    and p_d.daily_limit_date != today_str
+                ):
+                    p_d.daily_limit_date = today_str
+                    daily_changed = True
+                    logger.info(
+                        "Daily 8h study target reached for %s (%ds) — will hand off after current lesson",
+                        p_d.account_name,
+                        p_d.daily_study_sec,
+                    )
+            else:
+                p_d._daily_study_last_tick_mono = 0.0
+        return daily_changed
 
     def _is_pane_all_courses_complete(self, pane: CloudBrowserPane) -> bool:
         chs = [c for c in pane.course_list.courses if is_course_channel_url(c.url)]
@@ -6285,46 +6360,7 @@ class CloudSessionManager:
             self._prune_rotation_ids()
             now = time.monotonic() if now_mono is None else float(now_mono)
             today_str = self._local_date_str()
-            daily_changed = False
-            for p_d in self._panes.values():
-                cleared = self._reset_pane_daily_if_new_day(p_d, today_str)
-                if cleared and self._is_pane_priority(p_d):
-                    daily_changed = True
-                    self._rotation_completed_ids.discard(p_d.account_id)
-                    logger.info(
-                        "New day (%s): cleared daily 8h limit for pinned student %s",
-                        today_str,
-                        p_d.account_name,
-                    )
-                if (
-                    p_d.initialized
-                    and p_d.lesson_timer.has_lesson
-                    and not p_d.lesson_timer.paused
-                    and not p_d.lesson_timer.is_finished(now_mono=now)
-                ):
-                    if p_d.daily_study_date != today_str:
-                        p_d.daily_study_date = today_str
-                        p_d.daily_study_sec = 0
-                        p_d._daily_study_last_tick_mono = 0.0
-                    if p_d._daily_study_last_tick_mono > 0:
-                        dt = max(0.0, min(60.0, now - p_d._daily_study_last_tick_mono))
-                        p_d.daily_study_sec += int(round(dt))
-                    p_d._daily_study_last_tick_mono = now
-                    if (
-                        self._pinned_daily_limit_sec > 0
-                        and p_d.daily_study_sec >= self._pinned_daily_limit_sec
-                        and p_d.daily_limit_date != today_str
-                    ):
-                        p_d.daily_limit_date = today_str
-                        daily_changed = True
-                        logger.info(
-                            "Daily 8h study target reached for %s (%ds) — will hand off after current lesson",
-                            p_d.account_name,
-                            p_d.daily_study_sec,
-                        )
-                else:
-                    p_d._daily_study_last_tick_mono = 0.0
-            if daily_changed:
+            if self._tick_daily_study_counters(now):
                 self._save_rotation_state()
             rotated_out = 0
             rotated_in = 0
@@ -6640,6 +6676,7 @@ class CloudSessionManager:
     def build_state(self) -> dict[str, Any]:
         self._sync_panes_from_store()
         self._prune_rotation_ids()
+        today_str = self._local_date_str()
         ram_used, ram_limit = detect_memory_limits()
         ordered = self._ordered_accounts()
         queue_pos_map = {
@@ -6724,9 +6761,21 @@ class CloudSessionManager:
                         self._is_pane_secondary_priority(pane) if pane is not None else False
                     ),
                     "priority_tier": self._pane_priority_rank(pane) if pane is not None else 0,
-                    "daily_study_sec": int(pane.daily_study_sec or 0) if pane is not None else 0,
+                    "daily_study_sec": (
+                        int(pane.daily_study_sec or 0)
+                        if (
+                            pane is not None
+                            and not self._reset_pane_daily_if_new_day(pane, today_str)
+                            and pane.daily_study_date == today_str
+                        )
+                        else (
+                            int(pane.daily_study_sec or 0)
+                            if (pane is not None and pane.daily_study_date == today_str)
+                            else 0
+                        )
+                    ),
                     "daily_limit_reached": (
-                        self._is_pane_daily_limited_today(pane, self._local_date_str())
+                        self._is_pane_daily_limited_today(pane, today_str)
                         if pane is not None
                         else False
                     ),

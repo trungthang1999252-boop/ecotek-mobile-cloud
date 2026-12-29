@@ -192,8 +192,16 @@ class TestCloudProManagerFeatures(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.mgr._browser_recycle_pending)
 
     def test_analytics_and_csv_export(self) -> None:
+        today = self.mgr._local_date_str()
         p1 = self.mgr._panes["a0000001"]
         p2 = self.mgr._panes["a0000002"]
+        p3 = self.mgr._panes["a0000003"]
+        p1.daily_study_date = today
+        p1.daily_study_sec = 5400  # 1h 30p
+        p2.daily_study_date = today
+        p2.daily_study_sec = 1800  # 30p
+        p3.daily_study_date = "2000-01-01"
+        p3.daily_study_sec = 9999
         p1.course_list.courses = [
             _make_course("https://hoclythuyetlaixe.eco-tek.com.vn/slides/c1-1", "Đạo đức", 100, True)
         ]
@@ -206,11 +214,16 @@ class TestCloudProManagerFeatures(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(an["students_all_done"], 1)
         self.assertEqual(an["overall_avg_pct"], 75.0)
         self.assertEqual(an["lessons_completed_session"], 1)
+        self.assertEqual(an["daily_study_total_sec"], 7200)
+        self.assertEqual(an["daily_study_date"], today)
+        self.assertEqual(p3.daily_study_sec, 0)
         self.assertIn("ram_pressure_level", an)
 
         csv_text = self.mgr.export_progress_csv()
         self.assertTrue(csv_text.startswith("\ufeff"))
         self.assertIn("Họ tên", csv_text)
+        self.assertIn("Học hôm nay", csv_text)
+        self.assertIn("1h 30p", csv_text)
         self.assertIn("Nguyễn Văn A", csv_text)
         self.assertIn("038095001111", csv_text)
         self.assertIn("Hoàn thành 100%", csv_text)
@@ -300,6 +313,8 @@ class TestCloudProApiAndUi(unittest.TestCase):
             'id="btnStratFinish"',
             'id="activityList"',
             'id="kpiOverallPct"',
+            'id="kpiDailyStudy"',
+            "formatDailyStudyVi",
             'id="btnExportCsv"',
             'id="btnCopyReport"',
             'id="progSearchInput"',
