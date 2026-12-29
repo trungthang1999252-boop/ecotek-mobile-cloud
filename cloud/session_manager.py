@@ -2692,9 +2692,16 @@ class CloudSessionManager:
 
         age = (now - self._browser_launched_mono) if self._browser_launched_mono > 0 else 0.0
         ram_used, ram_limit = detect_memory_limits()
-        early_ram = bool(
-            ram_limit > 0 and ram_used >= int(ram_limit * 0.85) and age >= 1800.0
-        )
+        if os.name == "nt" and not self.low_mem:
+            early_ram = bool(
+                ram_limit > 0
+                and age >= 7200.0
+                and self.is_ram_pressured(ram_used, ram_limit, hard=True)
+            )
+        else:
+            early_ram = bool(
+                ram_limit > 0 and ram_used >= int(ram_limit * 0.85) and age >= 1800.0
+            )
         if not force and age < self.browser_max_age_sec and not early_ram:
             if (
                 self.low_mem
@@ -2855,8 +2862,8 @@ class CloudSessionManager:
         if os.name == "nt":
             free_mb = max(0, ram_limit_mb - ram_used_mb)
             if hard:
-                return free_mb < 140 or ram_used_mb >= int(ram_limit_mb * 0.96)
-            return free_mb < 220 or ram_used_mb >= int(ram_limit_mb * 0.93)
+                return free_mb < 65 or ram_used_mb >= int(ram_limit_mb * 0.985)
+            return free_mb < 95 or ram_used_mb >= int(ram_limit_mb * 0.975)
         if hard:
             return ram_used_mb >= int(ram_limit_mb * 0.88) or (ram_limit_mb - ram_used_mb) < 90
         return ram_used_mb >= int(ram_limit_mb * 0.82) or (ram_limit_mb - ram_used_mb) < 130

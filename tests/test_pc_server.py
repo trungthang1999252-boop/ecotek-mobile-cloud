@@ -101,9 +101,22 @@ class ExtractTrycloudflareUrlTests(unittest.TestCase):
             ],
         )
 
+    def test_extracts_multi_label_trycloudflare_subdomain(self) -> None:
+        self.assertEqual(
+            extract_trycloudflare_url(
+                "2026-12-28T13:56:28Z INF |  https://handling-favors-stuck-atom.z1.trycloudflare.com  |"
+            ),
+            "https://handling-favors-stuck-atom.z1.trycloudflare.com",
+        )
+
     def test_rejects_unrelated_urls(self) -> None:
         self.assertIsNone(extract_trycloudflare_url("https://example.com"))
         self.assertIsNone(extract_trycloudflare_url("http://127.0.0.1:7860"))
+        self.assertIsNone(
+            extract_trycloudflare_url(
+                'failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": dial tcp: lookup api.trycloudflare.com: no such host'
+            )
+        )
         self.assertIsNone(extract_trycloudflare_url(""))
 
     def test_is_tunnel_fatal_log_line_matches_and_ignores_normal_lines(self) -> None:
@@ -486,6 +499,15 @@ class LockfileTests(unittest.TestCase):
             self.assertTrue(is_pid_alive(os.getpid()))
             release_lockfile(lock_path)
             self.assertFalse(lock_path.exists())
+
+    def test_is_pid_alive_detects_python_and_pid_reuse_on_windows(self) -> None:
+        import os
+
+        if os.name != "nt":
+            self.skipTest("Windows-specific PID verification test")
+        self.assertTrue(is_pid_alive(os.getpid(), expected_python=True))
+        self.assertFalse(is_pid_alive(os.getpid(), expected_python=True, max_creation_time=1000.0))
+        self.assertFalse(is_pid_alive(os.getpid(), expected_python=True, max_creation_time=1015.0))
 
 
 if __name__ == "__main__":

@@ -448,17 +448,34 @@ class TestWindowsRamAndPcSafeMem(unittest.TestCase):
             self.assertTrue(mgr.pc_safe_mem)
 
         with mock.patch("cloud.session_manager.os.name", "nt"):
-            # 4096 MB total: 93% = 3809, 96% = 3932; free < 220 (>3876), free < 140 (>3956)
-            self.assertFalse(mgr.is_ram_pressured(3700, 4096, hard=False))
-            self.assertTrue(mgr.is_ram_pressured(3810, 4096, hard=False))
-            self.assertFalse(mgr.is_ram_pressured(3810, 4096, hard=True))
-            self.assertTrue(mgr.is_ram_pressured(3935, 4096, hard=True))
+            # 4096 MB total: 97.5% = 3993, 98.5% = 4034; free < 95 (>4001), free < 65 (>4031)
+            self.assertFalse(mgr.is_ram_pressured(3900, 4096, hard=False))
+            self.assertTrue(mgr.is_ram_pressured(3993, 4096, hard=False))
+            self.assertFalse(mgr.is_ram_pressured(4010, 4096, hard=True))
+            self.assertTrue(mgr.is_ram_pressured(4034, 4096, hard=True))
 
-            # Small-RAM free_mb bounds (e.g. 1500 MB total: 93%=1395 but free<220 at 1281; 96%=1440 but free<140 at 1361)
-            self.assertFalse(mgr.is_ram_pressured(1270, 1500, hard=False))
-            self.assertTrue(mgr.is_ram_pressured(1285, 1500, hard=False))
-            self.assertFalse(mgr.is_ram_pressured(1350, 1500, hard=True))
-            self.assertTrue(mgr.is_ram_pressured(1365, 1500, hard=True))
+            # Small-RAM free_mb bounds (e.g. 1500 MB total: free < 95 at 1406, free < 65 at 1436)
+            self.assertFalse(mgr.is_ram_pressured(1400, 1500, hard=False))
+            self.assertTrue(mgr.is_ram_pressured(1406, 1500, hard=False))
+            self.assertFalse(mgr.is_ram_pressured(1430, 1500, hard=True))
+            self.assertTrue(mgr.is_ram_pressured(1436, 1500, hard=True))
+
+    def test_maybe_recycle_browser_windows_does_not_trigger_at_88_pct_30m(self) -> None:
+        import asyncio
+
+        with (
+            mock.patch.dict("os.environ", {"ECOTEK_LOW_MEM": "0", "ECOTEK_PC_SAFE_MEM": "1"}, clear=False),
+            mock.patch("cloud.session_manager.detect_memory_limits", return_value=(3600, 4096)),
+        ):
+            mgr = CloudSessionManager(self.tmp_dir, sync_secret="tok_win")
+            mgr._browser = object()
+            mgr._browser_launched_mono = 100.0
+            with (
+                mock.patch("cloud.session_manager.os.name", "nt"),
+                mock.patch.object(mgr, "open_tab_count", return_value=4),
+            ):
+                recycled = asyncio.run(mgr.maybe_recycle_browser(now_mono=2000.0))
+        self.assertFalse(recycled)
 
     def test_pc_safe_mem_env_and_status_exposure(self) -> None:
         with (
@@ -545,7 +562,7 @@ class TestPcSafeMemSlotGuardAndBootStandby(unittest.IsolatedAsyncioTestCase):
         with (
             mock.patch(
                 "cloud.session_manager.detect_memory_limits",
-                return_value=(3900, 4096),
+                return_value=(4010, 4096),
             ),
             mock.patch("cloud.session_manager.os.name", "nt"),
         ):

@@ -319,6 +319,13 @@ def apply_remote_bundle(data_dir: Path, bundle: dict[str, Any]) -> bool:
     return True
 
 
+def _subprocess_no_window_kwargs() -> dict[str, Any]:
+    if os.name != "nt":
+        return {}
+    flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return {"creationflags": flags} if flags else {}
+
+
 class RemoteStateSync:
     """Optional encrypted remote persistence (GitLab Git state branch, GitLab Snippet, or GitHub Gist)."""
 
@@ -508,7 +515,8 @@ class RemoteStateSync:
 
     def _git_fetch_blob(self) -> Optional[str]:
         remote_url = self._gitlab_git_remote_url()
-        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+        no_win = _subprocess_no_window_kwargs()
         with tempfile.TemporaryDirectory(prefix="ecotek_git_pull_") as td:
             subprocess.run(
                 ["git", "init", "-q"],
@@ -518,6 +526,7 @@ class RemoteStateSync:
                 text=True,
                 timeout=15,
                 check=True,
+                **no_win,
             )
             res = subprocess.run(
                 [
@@ -534,6 +543,7 @@ class RemoteStateSync:
                 capture_output=True,
                 text=True,
                 timeout=25,
+                **no_win,
             )
             if res.returncode != 0:
                 err_low = (res.stderr or res.stdout or "").lower()
@@ -551,6 +561,7 @@ class RemoteStateSync:
                 capture_output=True,
                 text=True,
                 timeout=10,
+                **no_win,
             )
             if show.returncode != 0:
                 return None
@@ -558,7 +569,8 @@ class RemoteStateSync:
 
     def _git_push_blob(self, content: str) -> None:
         remote_url = self._gitlab_git_remote_url()
-        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+        no_win = _subprocess_no_window_kwargs()
         with tempfile.TemporaryDirectory(prefix="ecotek_git_push_") as td:
             (Path(td) / self.filename).write_text(content, encoding="utf-8")
             cmds = [
@@ -586,6 +598,7 @@ class RemoteStateSync:
                     capture_output=True,
                     text=True,
                     timeout=25,
+                    **no_win,
                 )
                 if res.returncode != 0:
                     raise RuntimeError(

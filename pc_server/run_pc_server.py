@@ -30,8 +30,8 @@ DEFAULT_ENV_FILE = REPO_ROOT / ".env.pc"
 DEFAULT_DATA_DIR = REPO_ROOT / "cloud_data"
 DEFAULT_PORT = 7860
 DEFAULT_RENDER_URL = "https://ecotek-cloud-phone.onrender.com"
-HEALTHZ_TIMEOUT_SEC = 45.0
-TUNNEL_READY_TIMEOUT_SEC = 45.0
+HEALTHZ_TIMEOUT_SEC = 120.0
+TUNNEL_READY_TIMEOUT_SEC = 60.0
 MONITOR_INTERVAL_SEC = 120.0
 HEALTHZ_WATCHDOG_INTERVAL_SEC = 20.0
 HEALTHZ_FREEZE_HEARTBEAT_AGE_SEC = 90.0
@@ -43,7 +43,7 @@ CLOUDFLARED_RESTART_DELAY_SEC = 3.0
 CLOUD_APP_RESTART_DELAY_SEC = 5.0
 PLACEHOLDER_TOKEN = "CHANGE_ME_FROM_RENDER"
 
-_TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+_TRYCLOUDFLARE_RE = re.compile(r"https://(?:[a-z0-9-]+\.)+trycloudflare\.com", re.IGNORECASE)
 
 _COMMON_CLOUDFLARED_PATHS = (
     r"C:\Program Files (x86)\cloudflared\cloudflared.exe",
@@ -166,10 +166,12 @@ def extract_trycloudflare_url(text: str) -> Optional[str]:
     """Extract a `https://<id>.trycloudflare.com` URL from a cloudflared output line."""
     if not text:
         return None
-    match = _TRYCLOUDFLARE_RE.search(text)
-    if not match:
-        return None
-    return match.group(0).lower()
+    for match in _TRYCLOUDFLARE_RE.finditer(text):
+        url = match.group(0).lower()
+        if url == "https://api.trycloudflare.com" or url.startswith("https://api."):
+            continue
+        return url
+    return None
 
 
 def is_tunnel_fatal_log_line(line: str) -> bool:
@@ -492,8 +494,13 @@ def check_public_tunnel_healthz(tunnel_url: str, timeout: float = 6.0) -> bool:
         return False
 
 
-def is_pid_alive(pid: int) -> bool:
-    """Return True if a process with ``pid`` is currently running."""
+def is_pid_alive(
+    pid: int,
+    *,
+    expected_python: bool = False,
+    max_creation_time: Optional[float] = None,
+) -> bool:
+    """Return True if a process with ``pid`` is currently running and matches optional checks."""
     if pid <= 0:
         return False
     if os.name == "nt":
@@ -503,11 +510,47 @@ def is_pid_alive(pid: int) -> bool:
         kernel32 = ctypes.windll.kernel32
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not handle:
+            if expected_python:
+                return False
             return int(kernel32.GetLastError()) == ERROR_ACCESS_DENIED
         try:
             exit_code = ctypes.c_ulong(0)
             ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-            return bool(ok) and int(exit_code.value) == STILL_ACTIVE
+            if not (bool(ok) and int(exit_code.value) == STILL_ACTIVE):
+                return False
+
+            if expected_python:
+                buf_len = ctypes.c_ulong(1024)
+                buf = ctypes.create_unicode_buffer(1024)
+                if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
+                    basename = Path(buf.value).name.lower()
+                    if not basename.startswith("python") and basename != "py.exe":
+                        return False
+
+            if max_creation_time is not None:
+                class _FILETIME(ctypes.Structure):
+                    _fields_ = [
+                        ("dwLowDateTime", ctypes.c_uint32),
+                        ("dwHighDateTime", ctypes.c_uint32),
+                    ]
+
+                creation = _FILETIME()
+                exit_t = _FILETIME()
+                kernel_t = _FILETIME()
+                user_t = _FILETIME()
+                if kernel32.GetProcessTimes(
+                    handle,
+                    ctypes.byref(creation),
+                    ctypes.byref(exit_t),
+                    ctypes.byref(kernel_t),
+                    ctypes.byref(user_t),
+                ):
+                    ft_val = (int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime)
+                    creation_ts = (ft_val / 10_000_000.0) - 11644473600.0
+                    if creation_ts > max_creation_time:
+                        return False
+
+            return True
         finally:
             kernel32.CloseHandle(handle)
     try:
@@ -526,18 +569,33 @@ def acquire_lockfile(lock_path: Path) -> bool:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     current_pid = os.getpid()
     if lock_path.is_file():
+        lock_mtime: Optional[float] = None
+        try:
+            lock_mtime = lock_path.stat().st_mtime
+        except OSError:
+            lock_mtime = None
         try:
             raw = lock_path.read_text(encoding="utf-8").strip()
             existing_pid = int(raw) if raw else 0
         except (OSError, ValueError):
             existing_pid = 0
-        if existing_pid and existing_pid != current_pid and is_pid_alive(existing_pid):
-            logger.info(
-                "EcoTek PC Server dang chay (PID %d, lockfile %s). Bo qua khoi dong trung lap.",
+        if existing_pid and existing_pid != current_pid:
+            max_ct = (lock_mtime + 15.0) if lock_mtime is not None else None
+            if is_pid_alive(
                 existing_pid,
-                lock_path,
+                expected_python=True,
+                max_creation_time=max_ct,
+            ):
+                logger.info(
+                    "EcoTek PC Server dang chay (PID %d, lockfile %s). Bo qua khoi dong trung lap.",
+                    existing_pid,
+                    lock_path,
+                )
+                return False
+            logger.info(
+                "Bo qua lockfile cu/khong hop le (PID %d) va ghi de.",
+                existing_pid,
             )
-            return False
     lock_path.write_text(f"{current_pid}\n", encoding="utf-8")
     return True
 
@@ -660,6 +718,8 @@ def _start_cloudflared(
     cmd = [
         cloudflared_bin,
         "tunnel",
+        "--protocol",
+        "http2",
         "--url",
         f"http://127.0.0.1:{port}",
         "--no-autoupdate",
