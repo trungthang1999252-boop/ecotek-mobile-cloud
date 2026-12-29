@@ -6,6 +6,7 @@ import asyncio
 import gc
 import io
 import logging
+import os
 import re
 import threading
 from dataclasses import dataclass, field
@@ -88,7 +89,15 @@ def _get_rapid_ocr(low_mem: bool = False) -> Any:
             if _RAPID_INSTANCE is None:
                 from rapidocr_onnxruntime import RapidOCR
 
-                _RAPID_INSTANCE = RapidOCR()
+                threads = max(2, min(4, os.cpu_count() or 2))
+                try:
+                    _RAPID_INSTANCE = RapidOCR(
+                        intra_op_num_threads=threads,
+                        inter_op_num_threads=1,
+                        use_cls=False,
+                    )
+                except TypeError:
+                    _RAPID_INSTANCE = RapidOCR()
     return _RAPID_INSTANCE
 
 
@@ -239,13 +248,19 @@ def _upscale_image(pil_img: Image.Image) -> Image.Image:
     w, h = pil_img.size
     if w <= 0 or h <= 0:
         return pil_img
-    if w < 1600:
-        target_w = min(3200, max(1600, int(round(w * 2.0))))
+    max_w, max_h = 1800, 2600
+    if w > max_w or h > max_h:
+        scale = min(float(max_w) / float(w), float(max_h) / float(h))
+        target_w = max(1, int(round(w * scale)))
+        target_h = max(1, int(round(h * scale)))
+        return pil_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    if w < 1400:
+        target_w = min(2000, max(1400, int(round(w * 1.6))))
         scale = target_w / float(w)
         target_h = max(1, int(round(h * scale)))
-        if target_h > 3200:
-            scale = 3200.0 / float(h)
-            target_h = 3200
+        if target_h > max_h:
+            scale = float(max_h) / float(h)
+            target_h = max_h
             target_w = max(1, int(round(w * scale)))
         return pil_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
     return pil_img
@@ -449,16 +464,11 @@ def scan_cccd_images(
                 del enh_np
             winrt_full_set: set[str] = set()
         else:
-            # Pass 1: RapidOCR on upscaled RGB image.
-            pass1_boxes = _run_rapid_boxes(ocr, rgb_np)
+            # Pass 1: RapidOCR on prepared RGB image (orientation classifier disabled for speed).
+            pass1_boxes = _run_rapid_boxes(ocr, rgb_np, use_cls=False)
             pass1_merged = pass1_boxes + _merge_adjacent_numeric_boxes(pass1_boxes)
 
-            # Pass 2: RapidOCR on CLAHE contrast-enhanced sharpened image.
-            enh_np = _build_enhanced_image(rgb_np)
-            pass2_boxes = _run_rapid_boxes(ocr, enh_np)
-            pass2_merged = pass2_boxes + _merge_adjacent_numeric_boxes(pass2_boxes)
-
-            # Pass 3: Windows native WinRT full-image OCR.
+            # Pass 3: Windows native WinRT full-image OCR (fast cross-check before optional Pass 2).
             winrt_lines = _run_winrt_ocr_lines(pil_up)
             if not winrt_checked:
                 winrt_checked = True
@@ -469,6 +479,24 @@ def scan_cccd_images(
             for line in winrt_lines:
                 for cand in normalize_cccd_token(line):
                     winrt_full_set.add(cand)
+
+            pass1_valid_codes = {
+                cand
+                for b in pass1_merged
+                for cand in normalize_cccd_token(b[4])
+                if is_valid_vn_cccd(cand)
+            }
+            winrt_valid_codes = {
+                cand for cand in winrt_full_set if is_valid_vn_cccd(cand)
+            }
+            # Pass 2 (CLAHE full-page) only runs when Pass 1 missed codes or found none.
+            if not pass1_valid_codes or bool(winrt_valid_codes - pass1_valid_codes):
+                enh_np = _build_enhanced_image(rgb_np)
+                pass2_boxes = _run_rapid_boxes(ocr, enh_np, use_cls=False)
+                pass2_merged = pass2_boxes + _merge_adjacent_numeric_boxes(pass2_boxes)
+                del enh_np
+            else:
+                pass2_merged = []
 
         # Cluster candidate CCCD boxes across Pass 1 and Pass 2.
         clusters: list[dict[str, Any]] = []
@@ -558,7 +586,13 @@ def scan_cccd_images(
                             for cand in normalize_cccd_token(txt):
                                 votes.append((cand, sc, "rapid", "p4_rapid"))
                 else:
-                    zoom_scale = min(max(3.0, 72.0 / max(1, ch)), 220.0 / max(1, ch))
+                    # Add Pass 3 full-image WinRT votes first so already-verified clusters skip Pass 4.
+                    existing_cands = {v[0] for v in votes}
+                    for cand in existing_cands:
+                        if cand in winrt_full_set:
+                            votes.append((cand, 0.92, "winrt", "p3_winrt"))
+
+                    zoom_scale = min(max(2.0, 64.0 / max(1, ch)), 160.0 / max(1, ch))
                     if zoom_scale > 1.05:
                         new_w = max(1, int(round(cw * zoom_scale)))
                         new_h = max(1, int(round(ch * zoom_scale)))
@@ -570,27 +604,40 @@ def scan_cccd_images(
                     )
                     crop_png = _encode_png(bordered)
 
-                    # Pass 4a: RapidOCR on 3x zoomed padded crop.
-                    for _, _, _, _, txt, sc in _run_rapid_boxes(ocr, bordered):
-                        for cand in normalize_cccd_token(txt):
-                            votes.append((cand, sc, "rapid", "p4_rapid"))
+                    has_rapid_valid = any(
+                        is_valid_vn_cccd(cand) and sc >= 0.90
+                        for cand, sc, eng, _ in votes
+                        if eng == "rapid"
+                    )
+                    has_winrt_match = any(
+                        is_valid_vn_cccd(cand)
+                        for cand, _, eng, _ in votes
+                        if eng == "winrt"
+                    )
+                    is_already_verified = (has_rapid_valid and has_winrt_match) or (
+                        not winrt_available
+                        and any(
+                            is_valid_vn_cccd(cand) and sc >= 0.95
+                            for cand, sc, eng, _ in votes
+                            if eng == "rapid"
+                        )
+                    )
+                    if not is_already_verified:
+                        # Pass 4a: RapidOCR on zoomed padded crop.
+                        for _, _, _, _, txt, sc in _run_rapid_boxes(ocr, bordered, use_cls=False):
+                            for cand in normalize_cccd_token(txt):
+                                votes.append((cand, sc, "rapid", "p4_rapid"))
 
-                    # Pass 4b: WinRT OCR on 3x zoomed padded crop.
-                    crop_pil = Image.fromarray(bordered)
-                    crop_winrt_lines = _run_winrt_ocr_lines(crop_pil)
-                    if crop_winrt_lines and not winrt_available:
-                        winrt_available = True
-                        if "WinRT" not in engines_used:
-                            engines_used.append("WinRT")
-                    for line in crop_winrt_lines:
-                        for cand in normalize_cccd_token(line):
-                            votes.append((cand, 0.95, "winrt", "p4_winrt"))
-
-            # Add Pass 3 full-image WinRT votes for any candidate matching this cell.
-            existing_cands = {v[0] for v in votes}
-            for cand in existing_cands:
-                if cand in winrt_full_set:
-                    votes.append((cand, 0.92, "winrt", "p3_winrt"))
+                        # Pass 4b: WinRT OCR on zoomed padded crop.
+                        crop_pil = Image.fromarray(bordered)
+                        crop_winrt_lines = _run_winrt_ocr_lines(crop_pil)
+                        if crop_winrt_lines and not winrt_available:
+                            winrt_available = True
+                            if "WinRT" not in engines_used:
+                                engines_used.append("WinRT")
+                        for line in crop_winrt_lines:
+                            for cand in normalize_cccd_token(line):
+                                votes.append((cand, 0.95, "winrt", "p4_winrt"))
 
             # Tally per candidate code.
             stats: dict[str, dict[str, Any]] = {}

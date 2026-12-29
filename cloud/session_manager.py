@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import csv
+from datetime import datetime
 import gc
 import hashlib
 import io
@@ -78,6 +79,21 @@ _HTTP_ERROR_TITLE_RE = re.compile(
     r"^\s*(?:401|403|404|500|502|503|504)\b|\b(?:403\s*\|\s*ecotek|access\s*denied|forbidden)\b",
     re.IGNORECASE,
 )
+
+_NETWORK_ERROR_RE = re.compile(
+    r"\bnet::ERR_(?:INTERNET_DISCONNECTED|NAME_NOT_RESOLVED|NETWORK_CHANGED|"
+    r"CONNECTION_REFUSED|CONNECTION_RESET|CONNECTION_TIMED_OUT|CONNECTION_CLOSED|"
+    r"CONNECTION_ABORTED|ADDRESS_UNREACHABLE|TIMED_OUT|PROXY_CONNECTION_FAILED|"
+    r"TUNNEL_CONNECTION_FAILED|DNS_TIMED_OUT|SOCKET_NOT_CONNECTED|FAILED)\b"
+    r"|chrome-error://"
+    r"|\b(?:getaddrinfo\s+failed|temporary\s+failure\s+in\s+name\s+resolution|"
+    r"network\s+is\s+unreachable|name\s+or\s+service\s+not\s+known)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_network_error_text(text: str) -> bool:
+    return bool(text and _NETWORK_ERROR_RE.search(str(text)))
 
 
 def _strip_lesson_completion(lessons: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -399,6 +415,7 @@ class CloudBrowserPane:
         self.background_sleep: bool = False
         self.status: str = "idle"  # idle | loading | ready | sleeping | error
         self.init_error: str = ""
+        self.network_error: str = ""
         self.page_title: str = ""
         self.current_url: str = DEFAULT_URL
         self.last_url: str = ""
@@ -414,6 +431,10 @@ class CloudBrowserPane:
         self.scroll_pin = ScrollPinState()
         self.completed_lesson_paths: set[str] = set()
         self.completed_course_paths: set[str] = set()
+        self.daily_study_date: str = ""
+        self.daily_study_sec: int = 0
+        self.daily_limit_date: str = ""
+        self._daily_study_last_tick_mono: float = 0.0
         self.resume_lesson_url: str = ""
         self._ever_had_page: bool = False
         self._no_timer_since_mono: Optional[float] = None
@@ -627,6 +648,21 @@ class CloudBrowserPane:
         title = str(self.page_title or "").strip()
         return bool(title and _HTTP_ERROR_TITLE_RE.search(title))
 
+    def is_network_error_page(self) -> bool:
+        """Return True if this pane hit a Chromium/network outage error (e.g. ERR_INTERNET_DISCONNECTED)."""
+        if self.lesson_timer.has_lesson:
+            return False
+        cur_low = (self.current_url or "").strip().lower()
+        if cur_low.startswith("chrome-error://"):
+            return True
+        if self.page is not None and not self.page.is_closed():
+            try:
+                if str(self.page.url or "").strip().lower().startswith("chrome-error://"):
+                    return True
+            except Exception:
+                pass
+        return _is_network_error_text(self.network_error) or _is_network_error_text(self.init_error)
+
     async def _detect_logged_in_dom_unlocked(self) -> bool:
         """Lightweight read-only DOM check for logged-in markers on non-login pages."""
         page = self.page
@@ -682,6 +718,7 @@ class CloudBrowserPane:
             self.background_sleep = False
             self.status = "loading"
             self.init_error = ""
+            self.network_error = ""
             try:
                 vp = (
                     {"width": 800, "height": 600}
@@ -735,18 +772,39 @@ class CloudBrowserPane:
                 try:
                     await page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
                     self.current_url = page.url or target_url
+                    if (self.current_url or "").strip().lower().startswith("chrome-error://"):
+                        await self._close_context_unlocked()
+                        self.status = "error"
+                        self.init_error = "chrome-error"
+                        self.network_error = "chrome-error"
+                        return (False, "chrome-error")
                     if self.current_url.startswith(("http://", "https://")):
                         self.last_url = self.current_url
                     self.page_title = await page.title()
+                    self.init_error = ""
+                    self.network_error = ""
                     self.status = "sleeping" if self.background_sleep else "ready"
                 except Exception as nav_exc:
-                    self.current_url = page.url or target_url
+                    cur_after_exc = page.url or target_url
+                    err_str = str(nav_exc)
+                    if _is_network_error_text(err_str) or cur_after_exc.strip().lower().startswith("chrome-error://"):
+                        logger.warning(
+                            "Initial goto network error for %s: %s",
+                            self.profile_name,
+                            nav_exc,
+                        )
+                        await self._close_context_unlocked()
+                        self.status = "error"
+                        self.init_error = err_str
+                        self.network_error = err_str[:240]
+                        return (False, err_str)
+                    self.current_url = cur_after_exc
                     self.status = (
                         "error"
                         if self.current_url == "about:blank"
                         else ("sleeping" if self.background_sleep else "ready")
                     )
-                    self.init_error = str(nav_exc)
+                    self.init_error = err_str
                     logger.warning("Initial goto warning for %s: %s", self.profile_name, nav_exc)
 
                 await self._apply_page_enhancements()
@@ -863,6 +921,7 @@ class CloudBrowserPane:
                 self._no_timer_since_mono = None
                 self._no_timer_reloaded = False
                 self._last_observed_rem = None
+                self.network_error = ""
                 await self._close_context_unlocked()
                 self.lesson_timer.clear()
                 self.lesson_nav.clear()
@@ -929,6 +988,7 @@ class CloudBrowserPane:
             self.scroll_pin.clear()
             self.login_status = ""
             self.login_error = ""
+            self.network_error = ""
             self.background_sleep = False
             self.last_url = ""
             self.invalidate_frame_cache()
@@ -955,7 +1015,9 @@ class CloudBrowserPane:
             return
         try:
             self.current_url = page.url or self.current_url
-            if (self.current_url or "").startswith(("http://", "https://")):
+            if (self.current_url or "").strip().lower().startswith("chrome-error://"):
+                self.network_error = "chrome-error"
+            elif (self.current_url or "").startswith(("http://", "https://")):
                 self.last_url = self.current_url
             self.page_title = await asyncio.wait_for(page.title(), timeout=5.0)
         except Exception:
@@ -969,6 +1031,8 @@ class CloudBrowserPane:
                 self.lesson_timer.update_from_probe(raw)
             elif raw is not None:
                 self.lesson_timer.update_from_probe(parse_probe_result(json.dumps(raw)))
+            if self.lesson_timer.has_lesson:
+                self.network_error = ""
             if (
                 self.lesson_timer.has_lesson
                 and not self.lesson_timer.paused
@@ -1223,7 +1287,7 @@ class CloudBrowserPane:
         )
         nav_target = resolved["url"] or clean
         ok = await self.navigate("goto", nav_target)
-        if not ok:
+        if not ok or self.is_network_error_page():
             return False
         cur_low = (self.current_url or "").strip().lower()
         if "/web/login" in cur_low:
@@ -1539,7 +1603,7 @@ class CloudBrowserPane:
         if not self.initialized:
             target = url if (act == "goto" and url) else self._manager.default_url
             ok, _ = await self.ensure_initialized(initial_url=target)
-            return ok
+            return bool(ok and not self.is_network_error_page())
 
         async with self.lock:
             page = self.page
@@ -1565,8 +1629,15 @@ class CloudBrowserPane:
                 else:
                     return False
                 self.current_url = page.url or self.current_url
+                if (self.current_url or "").strip().lower().startswith("chrome-error://"):
+                    self.network_error = "chrome-error"
+                    self.init_error = "chrome-error"
+                    self.status = "error"
+                    return False
                 if (self.current_url or "").startswith(("http://", "https://")):
                     self.last_url = self.current_url
+                self.network_error = ""
+                self.init_error = ""
                 self.page_title = await page.title()
                 self.status = "sleeping" if self.background_sleep else "ready"
                 if act != "reload":
@@ -1575,6 +1646,10 @@ class CloudBrowserPane:
                 self._last_observed_rem = None
                 self.invalidate_frame_cache()
             except Exception as exc:
+                err_str = str(exc)
+                if _is_network_error_text(err_str):
+                    self.network_error = err_str[:240]
+                    self.init_error = err_str
                 logger.debug("navigate(%s) failed for %s: %s", act, self.profile_name, exc)
                 return False
         await self._refresh_meta_and_timer()
@@ -1768,6 +1843,36 @@ class CloudBrowserPane:
                 self.login_error = f"Lỗi tải trang đăng nhập ({str(exc)[:100]})"
                 return "error"
 
+    async def check_daily_limit_banner(self) -> tuple[bool, str]:
+        """Read-only probe detecting EcoTek 8-hour daily study limit messages on the active page."""
+        if not self.initialized or self.page is None or self.page.is_closed():
+            return (False, "")
+        js = r"""(() => {
+  const re = /(?:quá|vượt quá|đạt|đủ|giới hạn|tối đa|hết).{0,40}(?:8\s*(?:giờ|tiếng)|thời gian học.{0,25}(?:trong ngày|mỗi ngày|hôm nay))|8\s*(?:giờ|tiếng).{0,30}(?:trong ngày|mỗi ngày|\/ngày)/i;
+  const sels = [".modal.show", ".alert", ".toast", ".o_notification"];
+  for (const sel of sels) {
+    const els = document.querySelectorAll(sel);
+    for (const el of els) {
+      if (!el || el.offsetParent === null) continue;
+      const txt = String(el.innerText || "").trim();
+      if (!txt) continue;
+      const m = txt.match(re);
+      if (m) return { hit: true, text: txt.slice(0, 180) };
+    }
+  }
+  const body = String((document.body && document.body.innerText) || "").slice(0, 4000);
+  const bm = body.match(re);
+  if (bm) return { hit: true, text: bm[0].slice(0, 180) };
+  return { hit: false, text: "" };
+})()"""
+        try:
+            res = await asyncio.wait_for(self.page.evaluate(js), timeout=3.0)
+        except Exception:
+            return (False, "")
+        if isinstance(res, dict) and res.get("hit"):
+            return (True, str(res.get("text") or "").strip())
+        return (False, "")
+
 
 class CloudSessionManager:
     """Manages ConfigStore accounts, isolated Playwright contexts, and background timers."""
@@ -1861,6 +1966,10 @@ class CloudSessionManager:
         self._rotation_shared_first_url: str = ""
         self._rotation_direction: str = "next"
         self._rotation_participants: list[str] = []
+        self._pinned_priority_keys: list[str] = []
+        self._pinned_exclusive: bool = True
+        self._pinned_exclusive_mode: str = "auto"  # "auto" | "always" | "never"
+        self._pinned_daily_limit_sec: int = 8 * 3600
         self._rotation_queue: list[str] = []
         self._rotation_completed_ids: set[str] = set()
         self._rotation_prev_round_ids: set[str] = set()
@@ -1895,6 +2004,9 @@ class CloudSessionManager:
         self._batch_login_retried: set[str] = set()
         self._rotation_retry_counts: dict[str, int] = {}
         self._course_recheck_counts: dict[tuple[str, str], int] = {}
+        self._network_backoff_until_mono: float = 0.0
+        self._network_outage_streak: int = 0
+        self.network_retry_backoff_sec: float = 30.0
         self._last_bg_heartbeat_mono: float = time.monotonic()
         try:
             self.health_stale_threshold_sec: float = max(
@@ -2882,6 +2994,7 @@ class CloudSessionManager:
         if candidates:
             candidates.sort(
                 key=lambda p: (
+                    1 if self._is_pane_pinned(p) else 0,
                     0 if p.background_sleep else 1,
                     1 if p.is_logged_in_session() else 0,
                     p.last_activity_mono,
@@ -2915,6 +3028,7 @@ class CloudSessionManager:
             return 0
         learning_candidates.sort(
             key=lambda p: (
+                1 if self._is_pane_pinned(p) else 0,
                 0 if p.background_sleep else 1,
                 -(p.lesson_timer.remaining_seconds() or 0),
                 p.last_activity_mono,
@@ -3300,6 +3414,9 @@ class CloudSessionManager:
                 "current_lesson_title": str(pane.course_list.current_lesson_title or ""),
                 "in_progress": in_prog,
                 "remaining_sec": int(rem_sec) if rem_sec is not None else None,
+                "daily_study_date": str(pane.daily_study_date or ""),
+                "daily_study_sec": int(pane.daily_study_sec or 0),
+                "daily_limit_date": str(pane.daily_limit_date or ""),
                 "completed_lesson_paths": sorted(pane.completed_lesson_paths),
                 "completed_course_paths": sorted(pane.completed_course_paths),
                 "courses_progress": [
@@ -3357,6 +3474,10 @@ class CloudSessionManager:
                 "visited_course_paths": list(self._rotation_visited_course_paths),
                 "completed_course_paths": sorted(self._completed_course_paths),
                 "participant_keys": participant_keys,
+                "pinned_priority_keys": list(self._pinned_priority_keys),
+                "pinned_exclusive": bool(self._pinned_exclusive),
+                "pinned_exclusive_mode": str(self._pinned_exclusive_mode or "auto"),
+                "pinned_daily_limit_sec": int(self._pinned_daily_limit_sec),
                 "queue_keys": queue_keys,
                 "completed_keys": completed_keys,
                 "prev_round_keys": prev_round_keys,
@@ -3415,6 +3536,7 @@ class CloudSessionManager:
             return {"ok": False, "error": "invalid_checkpoint"}
         self._user_paused_rotation = False
         self._rotation_retry_counts.clear()
+        self._clear_network_outage_unlocked()
 
         raw_students = checkpoint.get("students")
         restored_students = 0
@@ -3426,6 +3548,13 @@ class CloudSessionManager:
                 if pane is None:
                     continue
                 restored_students += 1
+                pane.daily_study_date = str(sdata.get("daily_study_date") or "")
+                try:
+                    pane.daily_study_sec = max(0, int(sdata.get("daily_study_sec") or 0))
+                except (TypeError, ValueError):
+                    pane.daily_study_sec = 0
+                pane.daily_limit_date = str(sdata.get("daily_limit_date") or "")
+                self._reset_pane_daily_if_new_day(pane, self._local_date_str())
                 for lp in sdata.get("completed_lesson_paths") or []:
                     cp = canonical_course_path(str(lp))
                     if cp:
@@ -3541,6 +3670,28 @@ class CloudSessionManager:
                 ]
             self._rotation_participants = participants
 
+            if "pinned_priority_keys" in ar:
+                norm_pinned: list[str] = []
+                for pk_raw in ar.get("pinned_priority_keys") or []:
+                    nk = self._normalize_pinned_key(str(pk_raw))
+                    if nk and nk not in norm_pinned:
+                        norm_pinned.append(nk)
+                self._pinned_priority_keys = norm_pinned
+            if "pinned_exclusive" in ar:
+                self._pinned_exclusive = bool(ar.get("pinned_exclusive", True))
+            if "pinned_exclusive_mode" in ar:
+                raw_mode = str(ar.get("pinned_exclusive_mode") or "auto").strip().lower()
+                self._pinned_exclusive_mode = (
+                    raw_mode if raw_mode in ("auto", "always", "never") else "auto"
+                )
+            if "pinned_daily_limit_sec" in ar:
+                try:
+                    self._pinned_daily_limit_sec = max(
+                        60, int(ar.get("pinned_daily_limit_sec") or 8 * 3600)
+                    )
+                except (TypeError, ValueError):
+                    self._pinned_daily_limit_sec = 8 * 3600
+
             queue_ids_from_cp: list[str] = []
             for qk in ar.get("queue_keys") or []:
                 p = self._find_pane_by_progress_key(str(qk))
@@ -3607,6 +3758,15 @@ class CloudSessionManager:
                     if aid in completed_ids or aid in rebuilt_queue:
                         continue
                     rebuilt_queue.append(aid)
+
+            active_pinned_restore = self._active_pinned_ids()
+            if active_pinned_restore:
+                for pid in reversed(active_pinned_restore):
+                    if pid not in self._rotation_participants:
+                        self._rotation_participants.insert(0, pid)
+                rebuilt_queue = list(active_pinned_restore) + [
+                    aid for aid in rebuilt_queue if aid not in active_pinned_restore
+                ]
 
             self._rotation_queue = rebuilt_queue
             self._rotation_active = bool(ar.get("active") or rebuilt_queue)
@@ -4052,8 +4212,187 @@ class CloudSessionManager:
             )
         return "\ufeff" + buf.getvalue()
 
+    def _local_date_str(self) -> str:
+        return datetime.now().strftime("%Y-%m-%d")
+
+    def _normalize_pinned_key(self, raw: str) -> str:
+        s = str(raw or "").strip()
+        if not s:
+            return ""
+        if s.startswith(("c:", "id:")):
+            return s
+        digits = "".join(ch for ch in s if ch.isdigit())
+        if len(digits) == 12:
+            return f"c:{digits}"
+        s_low = s.lower()
+        for acc in self.store.accounts:
+            pane = self._panes.get(acc.id)
+            if pane is None:
+                continue
+            acc_cccd = "".join(ch for ch in str(acc.effective_cccd or "") if ch.isdigit())
+            if acc.id == s or (acc_cccd and acc_cccd == s) or (s_low in str(acc.name or "").lower()):
+                return self._pane_progress_key(pane)
+        return s
+
+    def _is_pane_pinned(self, pane: CloudBrowserPane) -> bool:
+        if not self._pinned_priority_keys:
+            return False
+        key = self._pane_progress_key(pane)
+        if key in self._pinned_priority_keys:
+            return True
+        cccd = "".join(ch for ch in str(pane.account_cccd or "") if ch.isdigit())
+        if len(cccd) == 12 and f"c:{cccd}" in self._pinned_priority_keys:
+            return True
+        return pane.account_id in self._pinned_priority_keys
+
+    def _reset_pane_daily_if_new_day(
+        self, pane: CloudBrowserPane, today_str: str
+    ) -> bool:
+        if pane.daily_study_date and pane.daily_study_date != today_str:
+            pane.daily_study_sec = 0
+            pane.daily_study_date = today_str
+            pane._daily_study_last_tick_mono = 0.0
+        if pane.daily_limit_date and pane.daily_limit_date != today_str:
+            pane.daily_limit_date = ""
+            return True
+        return False
+
+    def _is_pane_daily_limited_today(
+        self, pane: CloudBrowserPane, today_str: str
+    ) -> bool:
+        self._reset_pane_daily_if_new_day(pane, today_str)
+        if pane.daily_limit_date == today_str:
+            return True
+        return bool(
+            self._pinned_daily_limit_sec > 0
+            and pane.daily_study_date == today_str
+            and pane.daily_study_sec >= self._pinned_daily_limit_sec
+        )
+
+    def _is_pane_all_courses_complete(self, pane: CloudBrowserPane) -> bool:
+        chs = [c for c in pane.course_list.courses if is_course_channel_url(c.url)]
+        return bool(
+            chs
+            and all(
+                c.is_100_complete()
+                or canonical_course_path(c.url) in pane.completed_course_paths
+                for c in chs
+            )
+        )
+
+    def _active_pinned_ids(self, today_str: Optional[str] = None) -> list[str]:
+        if not self._pinned_priority_keys:
+            return []
+        today = today_str or self._local_date_str()
+        out: list[str] = []
+        for pk in self._pinned_priority_keys:
+            pane = self._find_pane_by_progress_key(pk)
+            if pane is None and pk in self._panes:
+                pane = self._panes[pk]
+            if pane is None or pane.account_id in out:
+                continue
+            if not (
+                self._is_course_eligible_pane(pane)
+                or self._can_auto_relogin_pane(pane)
+            ):
+                continue
+            if self._is_pane_daily_limited_today(pane, today):
+                continue
+            if self._is_pane_all_courses_complete(pane):
+                continue
+            out.append(pane.account_id)
+        return out
+
+    def _is_pinned_exclusive_active(self, today_str: Optional[str] = None) -> bool:
+        active_pinned = self._active_pinned_ids(today_str)
+        if not active_pinned or not self._pinned_exclusive:
+            return False
+        mode = str(self._pinned_exclusive_mode or "auto").strip().lower()
+        if mode == "always":
+            return True
+        if mode == "never":
+            return False
+        # Default "auto": exclusive only on low-mem/Cloud or when max_open_tabs <= pinned count;
+        # PC Server with extra slots (e.g. 7-8 tabs) runs hybrid fixed-slot mode!
+        return bool(self.low_mem or self.max_open_tabs <= len(active_pinned))
+
+    def _pinned_mode_label(self, today_str: Optional[str] = None) -> str:
+        active_pinned = self._active_pinned_ids(today_str)
+        if self._is_pinned_exclusive_active(today_str):
+            return "exclusive"
+        if active_pinned:
+            return "fixed_slots"
+        return "off"
+
+    def set_pinned_priority(
+        self,
+        keys: list[str],
+        exclusive: bool = True,
+        daily_limit_hours: float = 8.0,
+        exclusive_mode: str = "auto",
+    ) -> dict[str, Any]:
+        norm_keys: list[str] = []
+        for raw in keys or []:
+            nk = self._normalize_pinned_key(str(raw))
+            if nk and nk not in norm_keys:
+                norm_keys.append(nk)
+        self._pinned_priority_keys = norm_keys
+        self._pinned_exclusive = bool(exclusive)
+        raw_mode = str(exclusive_mode or "auto").strip().lower()
+        self._pinned_exclusive_mode = (
+            raw_mode if raw_mode in ("auto", "always", "never") else "auto"
+        )
+        try:
+            lim_h = float(daily_limit_hours)
+        except (TypeError, ValueError):
+            lim_h = 8.0
+        self._pinned_daily_limit_sec = max(60, int(round(lim_h * 3600)))
+
+        today_str = self._local_date_str()
+        active_pinned = self._active_pinned_ids(today_str)
+        if active_pinned:
+            for pid in reversed(active_pinned):
+                if pid in self._rotation_participants:
+                    self._rotation_participants.remove(pid)
+                self._rotation_participants.insert(0, pid)
+                self._rotation_completed_ids.discard(pid)
+            pinned_unopened = [
+                pid
+                for pid in active_pinned
+                if pid in self._panes and not self._panes[pid].initialized
+            ]
+            rest_q = [
+                aid for aid in self._rotation_queue if aid not in active_pinned
+            ]
+            self._rotation_queue = list(pinned_unopened) + rest_q
+            self._rotation_total = max(
+                int(self._rotation_total or 0), len(self._rotation_participants)
+            )
+            if self._rotation_queue or any(
+                self._panes[pid].initialized
+                for pid in active_pinned
+                if pid in self._panes
+            ):
+                self._rotation_active = True
+                self._rotation_finished_all = False
+
+        self._save_rotation_state()
+        self.mark_remote_sync_dirty()
+        return {
+            "ok": True,
+            "pinned_priority_keys": list(self._pinned_priority_keys),
+            "pinned_exclusive": bool(self._pinned_exclusive),
+            "pinned_exclusive_mode": str(self._pinned_exclusive_mode),
+            "pinned_mode": self._pinned_mode_label(today_str),
+            "pinned_daily_limit_sec": int(self._pinned_daily_limit_sec),
+            "pinned_exclusive_active": bool(self._is_pinned_exclusive_active(today_str)),
+            "active_pinned_ids": active_pinned,
+        }
+
     def get_rotation_state(self) -> dict[str, Any]:
         self._prune_rotation_ids()
+        today_str = self._local_date_str()
+        active_pinned = self._active_pinned_ids(today_str)
         return {
             "enabled": bool(self.auto_rotate_enabled),
             "auto_next_lesson": bool(self.auto_rotate_next_lesson),
@@ -4077,6 +4416,15 @@ class CloudSessionManager:
             "running_count": self.open_tab_count(),
             "total_count": int(self._rotation_total),
             "max_open_tabs": int(self.max_open_tabs),
+            "network_paused": bool(time.monotonic() < self._network_backoff_until_mono),
+            "network_outage_streak": int(self._network_outage_streak),
+            "pinned_priority_keys": list(self._pinned_priority_keys),
+            "pinned_exclusive": bool(self._pinned_exclusive),
+            "pinned_exclusive_mode": str(self._pinned_exclusive_mode),
+            "pinned_mode": self._pinned_mode_label(today_str),
+            "pinned_daily_limit_sec": int(self._pinned_daily_limit_sec),
+            "pinned_exclusive_active": bool(self._is_pinned_exclusive_active(today_str)),
+            "active_pinned_ids": active_pinned,
         }
 
     def set_auto_rotate(
@@ -4120,6 +4468,7 @@ class CloudSessionManager:
         self._rotation_prev_round_ids.clear()
         self._rotation_retry_counts.clear()
         self._course_recheck_counts.clear()
+        self._clear_network_outage_unlocked()
         self._rotation_visited_course_paths.clear()
         self._rotation_course_index = 0
         self._rotation_current_course_url = ""
@@ -4131,6 +4480,7 @@ class CloudSessionManager:
         self._user_paused_rotation = False
         self.auto_rotate_enabled = True
         self._rotation_retry_counts.clear()
+        self._clear_network_outage_unlocked()
         self._prune_rotation_ids()
         open_panes: list[CloudBrowserPane] = []
         saved_panes: list[CloudBrowserPane] = []
@@ -4275,18 +4625,80 @@ class CloudSessionManager:
             "first_lesson_url": chosen["first_lesson_url"],
         }
 
+    def _record_network_outage_unlocked(
+        self, now: float, pane: CloudBrowserPane, detail: str = ""
+    ) -> float:
+        self._network_outage_streak += 1
+        backoff = min(
+            120.0,
+            max(1.0, float(self.network_retry_backoff_sec))
+            * (2 ** min(self._network_outage_streak - 1, 2)),
+        )
+        self._network_backoff_until_mono = max(
+            self._network_backoff_until_mono, now + backoff
+        )
+        if self._network_outage_streak == 1:
+            self.record_activity(
+                "network_pause",
+                f"Mất mạng tạm thời — giữ hàng đợi & chờ thử lại ({pane.account_name})",
+                account_id=pane.account_id,
+                account_name=pane.account_name,
+            )
+        return backoff
+
+    def _clear_network_outage_unlocked(self) -> None:
+        self._network_outage_streak = 0
+        self._network_backoff_until_mono = 0.0
+
+    def _pane_has_known_incomplete_course(
+        self, pane: CloudBrowserPane, course_path: str
+    ) -> bool:
+        if not course_path:
+            return False
+        for c in pane.course_list.courses:
+            if canonical_course_path(c.url) != course_path:
+                continue
+            if c.is_100_complete():
+                return False
+            if c.progress_pct is not None and int(c.progress_pct) < 100:
+                return True
+            return False
+        return False
+
+    def _mark_course_completed_if_eligible_unlocked(self, cur_cp: str) -> bool:
+        if not cur_cp:
+            return False
+        any_known_incomplete = False
+        for aid in self._rotation_participants:
+            p = self._panes.get(aid)
+            if p is None:
+                continue
+            if self._pane_has_known_incomplete_course(p, cur_cp):
+                any_known_incomplete = True
+            else:
+                p.completed_course_paths.add(cur_cp)
+        if any_known_incomplete:
+            logger.info(
+                "Skipping completed_course_paths mark for %s (at least one student <100%%)",
+                cur_cp,
+            )
+            return False
+        self._completed_course_paths.add(cur_cp)
+        return True
+
     async def _try_advance_next_course_unlocked(
         self, now: float
     ) -> tuple[bool, int]:
         if not self.auto_rotate_next_course:
             return (False, 0)
+        if (
+            self._network_outage_streak > 0
+            or now < self._network_backoff_until_mono
+        ):
+            return (False, 0)
         cur_cp = canonical_course_path(self._rotation_current_course_url)
         if cur_cp:
-            self._completed_course_paths.add(cur_cp)
-            for aid in self._rotation_participants:
-                p = self._panes.get(aid)
-                if p is not None:
-                    p.completed_course_paths.add(cur_cp)
+            self._mark_course_completed_if_eligible_unlocked(cur_cp)
             self._save_rotation_state()
         next_participants = [
             aid
@@ -4344,7 +4756,10 @@ class CloudSessionManager:
     async def _fill_rotation_slots_unlocked(self, now: float) -> int:
         if self._browser_recycle_pending:
             return 0
+        if now < self._network_backoff_until_mono:
+            return 0
         rotated_in = 0
+        today_str = self._local_date_str()
         while self._rotation_queue and self.open_tab_count() < self.max_open_tabs:
             if (self.low_mem or self.pc_safe_mem) and self.open_tab_count() >= 2:
                 if time.monotonic() < self._ram_relief_until_mono:
@@ -4352,9 +4767,22 @@ class CloudSessionManager:
                 ram_used, ram_limit = detect_memory_limits()
                 if self.is_ram_pressured(ram_used, ram_limit, hard=False):
                     break
-            next_id = self._rotation_queue.pop(0)
+            pinned_only = self._is_pinned_exclusive_active(today_str)
+            if pinned_only:
+                active_pinned_set = set(self._active_pinned_ids(today_str))
+                pop_idx = next(
+                    (i for i, aid in enumerate(self._rotation_queue) if aid in active_pinned_set),
+                    -1,
+                )
+                if pop_idx < 0:
+                    break
+                next_id = self._rotation_queue.pop(pop_idx)
+            else:
+                next_id = self._rotation_queue.pop(0)
             pane = self._panes.get(next_id)
             if pane is None or pane.initialized:
+                continue
+            if self._is_pane_daily_limited_today(pane, today_str):
                 continue
             if not self._is_course_eligible_pane(pane):
                 if (
@@ -4377,14 +4805,22 @@ class CloudSessionManager:
             ok = False
             skipped_completed = False
             last_switch_reason = ""
+            had_network_error = False
+            init_err_msg = ""
+            consumed_resume_url = ""
             if pane.resume_lesson_url:
+                consumed_resume_url = pane.resume_lesson_url
                 try:
-                    ok, _ = await pane.ensure_initialized(
-                        initial_url=pane.resume_lesson_url
+                    ok, init_err_msg = await pane.ensure_initialized(
+                        initial_url=consumed_resume_url
                     )
-                except Exception:
+                except Exception as exc:
+                    init_err_msg = str(exc)
                     ok = False
-                if ok:
+                if pane.is_network_error_page() or _is_network_error_text(init_err_msg):
+                    had_network_error = True
+                    ok = False
+                elif ok:
                     pane.resume_lesson_url = ""
                     self._rotation_round_progressed = True
             elif self._rotation_action == "select_course" and self._rotation_target_url:
@@ -4450,8 +4886,15 @@ class CloudSessionManager:
                             enter_first_lesson=self._rotation_enter_first_lesson,
                         )
                     )
-                except Exception:
+                except Exception as exc:
+                    init_err_msg = str(exc)
                     ok = False
+                if not ok and (
+                    pane.is_network_error_page()
+                    or _is_network_error_text(pane.init_error)
+                    or _is_network_error_text(init_err_msg)
+                ):
+                    had_network_error = True
                 if ok:
                     self._rotation_round_progressed = True
                     # Skip lessons already completed by this student in earlier sessions.
@@ -4500,12 +4943,16 @@ class CloudSessionManager:
                 else:
                     prev_url = pane.last_url or pane.current_url
                     try:
-                        ok_init, _ = await pane.ensure_initialized(
+                        ok_init, init_err_msg = await pane.ensure_initialized(
                             initial_url=pane.last_url or None
                         )
-                    except Exception:
+                    except Exception as exc:
+                        init_err_msg = str(exc)
                         ok_init = False
-                    if ok_init and pane.is_http_error_page():
+                    if pane.is_network_error_page() or _is_network_error_text(init_err_msg):
+                        had_network_error = True
+                        ok = False
+                    elif ok_init and pane.is_http_error_page():
                         ok = await self._recover_from_http_error_unlocked(
                             pane,
                             self._rotation_current_course_title
@@ -4574,13 +5021,21 @@ class CloudSessionManager:
                             ok = False
             else:
                 try:
-                    ok, _ = await pane.ensure_initialized(
+                    ok, init_err_msg = await pane.ensure_initialized(
                         initial_url=pane.last_url or None
                     )
-                except Exception:
+                except Exception as exc:
+                    init_err_msg = str(exc)
                     ok = False
-                if ok:
+                if pane.is_network_error_page() or _is_network_error_text(init_err_msg):
+                    had_network_error = True
+                    ok = False
+                elif ok:
                     self._rotation_round_progressed = True
+
+            if pane.is_network_error_page() or _is_network_error_text(init_err_msg):
+                had_network_error = True
+                ok = False
 
             if skipped_completed:
                 continue
@@ -4595,6 +5050,37 @@ class CloudSessionManager:
 
             cur_low = (pane.current_url or "").strip().lower()
             if not ok or "/web/login" in cur_low:
+                if had_network_error:
+                    if consumed_resume_url:
+                        pane.resume_lesson_url = consumed_resume_url
+                    err_detail = (
+                        pane.network_error
+                        or pane.init_error
+                        or init_err_msg
+                        or "network_error"
+                    )
+                    if pane.initialized:
+                        await pane.sleep_tab(
+                            mode="deep", close_browser_if_idle=False
+                        )
+                    pane.network_error = ""
+                    pane.init_error = ""
+                    if not pane.initialized:
+                        pane.status = "idle"
+                    if next_id not in self._rotation_queue:
+                        self._rotation_queue.insert(0, next_id)
+                    backoff = self._record_network_outage_unlocked(
+                        now, pane, err_detail
+                    )
+                    logger.warning(
+                        "Rotation paused %.0fs due to network outage on %s (%s); kept queue=%d",
+                        backoff,
+                        pane.account_name,
+                        err_detail[:120],
+                        len(self._rotation_queue),
+                    )
+                    self._save_rotation_state()
+                    break
                 if pane.initialized:
                     await pane.sleep_tab(
                         mode="deep", close_browser_if_idle=False
@@ -4643,6 +5129,7 @@ class CloudSessionManager:
                 await pane.sleep_tab(
                     mode="background", close_browser_if_idle=False
                 )
+            self._clear_network_outage_unlocked()
             rotated_in += 1
             logger.info(
                 "Rotation IN: %s (action=%s, open=%d/%d, queue=%d)",
@@ -5342,6 +5829,35 @@ class CloudSessionManager:
                 healed += 1
                 continue
 
+            # 2.2. Network outage error page (e.g. ERR_INTERNET_DISCONNECTED / chrome-error://):
+            # sleep cleanly, keep resume_lesson_url, requeue at front, and back off without marking done.
+            if pane.is_network_error_page():
+                cur_u = pane.last_url or pane.current_url
+                if (
+                    is_lesson_slide_url(cur_u)
+                    and canonical_course_path(cur_u) not in pane.completed_lesson_paths
+                ):
+                    pane.resume_lesson_url = cur_u
+                err_detail = pane.network_error or pane.init_error or "network_error"
+                await pane.sleep_tab(mode="deep", close_browser_if_idle=False)
+                pane.network_error = ""
+                pane.init_error = ""
+                self._rotation_queue = [
+                    pane.account_id,
+                    *[aid for aid in self._rotation_queue if aid != pane.account_id],
+                ]
+                backoff = self._record_network_outage_unlocked(now, pane, err_detail)
+                logger.warning(
+                    "Watchdog: network error for %s (%s) — requeuing & pausing %.0fs without marking done",
+                    pane.account_name,
+                    err_detail[:120],
+                    backoff,
+                )
+                self._save_rotation_state()
+                self._watchdog_heals_count += 1
+                healed += 1
+                continue
+
             # 2.5. HTTP error page (e.g. 403 | EcoTek): refresh own courses and recover once, else rotate out cleanly.
             if pane.is_http_error_page():
                 if self._rotation_retry_counts.get(pane.account_id, 0) < 1:
@@ -5437,6 +5953,37 @@ class CloudSessionManager:
                     pane._no_timer_since_mono = now
                 else:
                     elapsed_nt = now - pane._no_timer_since_mono
+                    if elapsed_nt >= 20.0 and is_lesson_slide_url(pane.current_url):
+                        hit_limit, limit_msg = await pane.check_daily_limit_banner()
+                        if hit_limit:
+                            today_str = self._local_date_str()
+                            pane.daily_limit_date = today_str
+                            pane._daily_study_last_tick_mono = 0.0
+                            logger.info(
+                                "EcoTek 8h daily limit banner detected for %s: %s",
+                                pane.account_name,
+                                limit_msg,
+                            )
+                            ok_s, mode_s = await pane.sleep_tab(
+                                mode="deep", close_browser_if_idle=False
+                            )
+                            if ok_s and mode_s == "deep":
+                                pane.resume_lesson_url = ""
+                                self._rotation_queue = [
+                                    aid
+                                    for aid in self._rotation_queue
+                                    if aid != pane.account_id
+                                ]
+                                self._mark_pane_finished_round_unlocked(pane.account_id)
+                                self._save_rotation_state()
+                                self.record_activity(
+                                    "daily_limit",
+                                    f"Đạt giới hạn 8h/ngày (EcoTek): {pane.account_name}",
+                                    account_id=pane.account_id,
+                                    account_name=pane.account_name,
+                                )
+                                healed += 1
+                                continue
                     if (
                         elapsed_nt >= self.watchdog_no_timer_reload_sec
                         and not pane._no_timer_reloaded
@@ -5452,6 +5999,32 @@ class CloudSessionManager:
                             await pane.navigate("reload")
                         except Exception:
                             pass
+                        if pane.is_network_error_page():
+                            cur_u = pane.last_url or pane.current_url
+                            if (
+                                is_lesson_slide_url(cur_u)
+                                and canonical_course_path(cur_u) not in pane.completed_lesson_paths
+                            ):
+                                pane.resume_lesson_url = cur_u
+                            err_detail = pane.network_error or pane.init_error or "network_error"
+                            await pane.sleep_tab(mode="deep", close_browser_if_idle=False)
+                            pane.network_error = ""
+                            pane.init_error = ""
+                            self._rotation_queue = [
+                                pane.account_id,
+                                *[aid for aid in self._rotation_queue if aid != pane.account_id],
+                            ]
+                            backoff = self._record_network_outage_unlocked(now, pane, err_detail)
+                            logger.warning(
+                                "Watchdog: reload hit network error for %s (%s) — requeuing & pausing %.0fs without marking done",
+                                pane.account_name,
+                                err_detail[:120],
+                                backoff,
+                            )
+                            self._save_rotation_state()
+                            self._watchdog_heals_count += 1
+                            healed += 1
+                            continue
                         healed += 1
                     elif elapsed_nt >= self.watchdog_no_timer_rotate_sec:
                         switched = False
@@ -5531,8 +6104,18 @@ class CloudSessionManager:
             and p.lesson_timer.is_finished(now_mono=now_pre)
             for p in self._panes.values()
         )
+        today_pre = self._local_date_str()
+        has_pinned_new_day = any(
+            self._is_pane_pinned(p)
+            and bool(p.daily_limit_date)
+            and p.daily_limit_date != today_pre
+            for p in self._panes.values()
+        )
         if not self.auto_rotate_enabled or (
-            not self._rotation_active and not self._rotation_queue and not has_finished_open
+            not self._rotation_active
+            and not self._rotation_queue
+            and not has_finished_open
+            and not has_pinned_new_day
         ):
             return {
                 "rotated_out": 0,
@@ -5557,6 +6140,48 @@ class CloudSessionManager:
         async with self._rotation_lock:
             self._prune_rotation_ids()
             now = time.monotonic() if now_mono is None else float(now_mono)
+            today_str = self._local_date_str()
+            daily_changed = False
+            for p_d in self._panes.values():
+                cleared = self._reset_pane_daily_if_new_day(p_d, today_str)
+                if cleared and self._is_pane_pinned(p_d):
+                    daily_changed = True
+                    self._rotation_completed_ids.discard(p_d.account_id)
+                    logger.info(
+                        "New day (%s): cleared daily 8h limit for pinned student %s",
+                        today_str,
+                        p_d.account_name,
+                    )
+                if (
+                    p_d.initialized
+                    and p_d.lesson_timer.has_lesson
+                    and not p_d.lesson_timer.paused
+                    and not p_d.lesson_timer.is_finished(now_mono=now)
+                ):
+                    if p_d.daily_study_date != today_str:
+                        p_d.daily_study_date = today_str
+                        p_d.daily_study_sec = 0
+                        p_d._daily_study_last_tick_mono = 0.0
+                    if p_d._daily_study_last_tick_mono > 0:
+                        dt = max(0.0, min(60.0, now - p_d._daily_study_last_tick_mono))
+                        p_d.daily_study_sec += int(round(dt))
+                    p_d._daily_study_last_tick_mono = now
+                    if (
+                        self._pinned_daily_limit_sec > 0
+                        and p_d.daily_study_sec >= self._pinned_daily_limit_sec
+                        and p_d.daily_limit_date != today_str
+                    ):
+                        p_d.daily_limit_date = today_str
+                        daily_changed = True
+                        logger.info(
+                            "Daily 8h study target reached for %s (%ds) — will hand off after current lesson",
+                            p_d.account_name,
+                            p_d.daily_study_sec,
+                        )
+                else:
+                    p_d._daily_study_last_tick_mono = 0.0
+            if daily_changed:
+                self._save_rotation_state()
             rotated_out = 0
             rotated_in = 0
             advanced_round = False
@@ -5581,28 +6206,87 @@ class CloudSessionManager:
                         mode="deep", close_browser_if_idle=False
                     )
                     if ok_s and mode_s == "deep":
+                        pane._daily_study_last_tick_mono = 0.0
                         fin_url = pane.last_url or pane.current_url
                         fin_lp = canonical_course_path(fin_url)
                         if fin_lp and is_lesson_slide_url(fin_url):
                             pane.completed_lesson_paths.add(fin_lp)
                         pane.resume_lesson_url = ""
-                        requeued_prev = self._mark_pane_finished_round_unlocked(
-                            pane.account_id
-                        )
                         rotated_out += 1
-                        if requeued_prev:
-                            logger.info(
-                                "Rotation OUT (prev round finished): %s -> queued for round %d",
-                                pane.account_name,
-                                self._rotation_round,
-                            )
+                        if self._is_pane_pinned(pane):
+                            if (
+                                not self._is_pane_daily_limited_today(pane, today_str)
+                                and not self._is_pane_all_courses_complete(pane)
+                            ):
+                                self._rotation_queue = [
+                                    pane.account_id,
+                                    *[
+                                        aid
+                                        for aid in self._rotation_queue
+                                        if aid != pane.account_id
+                                    ],
+                                ]
+                                self._rotation_completed_ids.discard(pane.account_id)
+                                self._lessons_completed_session += 1
+                                self._lesson_done_timestamps.append(time.time())
+                                self._rotation_round_progressed = True
+                                self._rotation_active = True
+                                logger.info(
+                                    "Pinned OUT (requeued front): %s (daily_study=%ds)",
+                                    pane.account_name,
+                                    pane.daily_study_sec,
+                                )
+                            else:
+                                self._rotation_queue = [
+                                    aid
+                                    for aid in self._rotation_queue
+                                    if aid != pane.account_id
+                                ]
+                                self._mark_pane_finished_round_unlocked(pane.account_id)
+                                logger.info(
+                                    "Pinned student %s finished for today (daily_study=%ds, limit_date=%s)",
+                                    pane.account_name,
+                                    pane.daily_study_sec,
+                                    pane.daily_limit_date,
+                                )
+                                if not self._is_pinned_exclusive_active(today_str):
+                                    # All pinned students finished today — transition to remaining eligible students.
+                                    others = [
+                                        aid
+                                        for aid in self._rotation_participants
+                                        if aid in self._panes
+                                        and not self._is_pane_pinned(self._panes[aid])
+                                        and not self._panes[aid].initialized
+                                        and aid not in self._rotation_queue
+                                        and self._is_course_eligible_pane(self._panes[aid])
+                                        and not self._is_pane_daily_limited_today(
+                                            self._panes[aid], today_str
+                                        )
+                                        and not self._is_pane_all_courses_complete(
+                                            self._panes[aid]
+                                        )
+                                    ]
+                                    if others:
+                                        self._rotation_queue.extend(others)
+                                        self._rotation_active = True
+                                        self._rotation_finished_all = False
                         else:
-                            logger.info(
-                                "Rotation OUT (finished): %s (completed=%d/%d)",
-                                pane.account_name,
-                                len(self._rotation_completed_ids),
-                                self._rotation_total,
+                            requeued_prev = self._mark_pane_finished_round_unlocked(
+                                pane.account_id
                             )
+                            if requeued_prev:
+                                logger.info(
+                                    "Rotation OUT (prev round finished): %s -> queued for round %d",
+                                    pane.account_name,
+                                    self._rotation_round,
+                                )
+                            else:
+                                logger.info(
+                                    "Rotation OUT (finished): %s (completed=%d/%d)",
+                                    pane.account_name,
+                                    len(self._rotation_completed_ids),
+                                    self._rotation_total,
+                                )
                         if (
                             self.auto_sync_progress_on_startup
                             and not self._stop_event.is_set()
@@ -5646,6 +6330,26 @@ class CloudSessionManager:
                     ram_limit,
                 )
 
+            # Ensure active pinned students stay at the front of the queue in both
+            # hybrid fixed-slot mode (PC) and exclusive mode (Cloud / PC-off).
+            active_pinned = self._active_pinned_ids(today_str)
+            pinned_exclusive_now = self._is_pinned_exclusive_active(today_str)
+            if active_pinned:
+                for pid in reversed(active_pinned):
+                    if pid not in self._rotation_participants:
+                        self._rotation_participants.insert(0, pid)
+                pinned_unopened = [
+                    pid
+                    for pid in active_pinned
+                    if pid in self._panes and not self._panes[pid].initialized
+                ]
+                rest_q = [
+                    aid for aid in self._rotation_queue if aid not in active_pinned
+                ]
+                self._rotation_queue = list(pinned_unopened) + rest_q
+                self._rotation_active = True
+                self._rotation_finished_all = False
+
             # Phase B: Fill open tab slots up to max_open_tabs from rotation queue.
             rotated_in += await self._fill_rotation_slots_unlocked(now)
 
@@ -5654,6 +6358,7 @@ class CloudSessionManager:
             if (
                 self._rotation_active
                 and self.auto_rotate_next_lesson
+                and not pinned_exclusive_now
                 and not self._browser_recycle_pending
                 and not self._rotation_queue
                 and 0 < self.open_tab_count() < self.max_open_tabs
@@ -5676,12 +6381,14 @@ class CloudSessionManager:
                         and aid in self._panes
                         and not self._panes[aid].initialized
                         and self._is_course_eligible_pane(self._panes[aid])
+                        and not self._is_pane_daily_limited_today(self._panes[aid], today_str)
+                        and not self._is_pane_all_courses_complete(self._panes[aid])
                     ]
                     if ready_next:
                         still_open = {
                             p.account_id
                             for p in self._panes.values()
-                            if p.initialized
+                            if p.initialized and not self._is_pane_pinned(p)
                         }
                         self._rotation_prev_round_ids.update(still_open)
                         self._rotation_round += 1
@@ -5707,8 +6414,11 @@ class CloudSessionManager:
             # Phase C: Advance to next lesson round, or next course, or stop cleanly.
             if (
                 self._rotation_active
+                and not pinned_exclusive_now
                 and not self._rotation_queue
                 and self.open_tab_count() == 0
+                and now >= self._network_backoff_until_mono
+                and self._network_outage_streak == 0
             ):
                 if (
                     self.auto_rotate_next_lesson
@@ -5720,6 +6430,8 @@ class CloudSessionManager:
                         for aid in self._rotation_participants
                         if aid in self._panes
                         and self._is_course_eligible_pane(self._panes[aid])
+                        and not self._is_pane_daily_limited_today(self._panes[aid], today_str)
+                        and not self._is_pane_all_courses_complete(self._panes[aid])
                     ]
                     if next_participants:
                         self._rotation_round += 1
@@ -5753,14 +6465,15 @@ class CloudSessionManager:
                         )
                         rotated_in += opened_c
 
-                if not self._rotation_queue and self.open_tab_count() == 0:
+                if (
+                    not self._rotation_queue
+                    and self.open_tab_count() == 0
+                    and now >= self._network_backoff_until_mono
+                    and self._network_outage_streak == 0
+                ):
                     cur_cp = canonical_course_path(self._rotation_current_course_url)
                     if cur_cp:
-                        self._completed_course_paths.add(cur_cp)
-                        for aid in self._rotation_participants:
-                            p = self._panes.get(aid)
-                            if p is not None:
-                                p.completed_course_paths.add(cur_cp)
+                        self._mark_course_completed_if_eligible_unlocked(cur_cp)
                     self._rotation_active = False
                     logger.info("Rotation FINISHED ALL courses")
                     self.record_activity(
@@ -5873,6 +6586,13 @@ class CloudSessionManager:
                     "timer_note": timer_note,
                     "rotation_state": rot_state,
                     "queue_pos": q_pos,
+                    "is_pinned": self._is_pane_pinned(pane) if pane is not None else False,
+                    "daily_study_sec": int(pane.daily_study_sec or 0) if pane is not None else 0,
+                    "daily_limit_reached": (
+                        self._is_pane_daily_limited_today(pane, self._local_date_str())
+                        if pane is not None
+                        else False
+                    ),
                     "completed_lessons_count": len(pane.completed_lesson_paths) if pane is not None else 0,
                     "completed_courses_count": len(pane.completed_course_paths) if pane is not None else 0,
                     "courses_total_count": (

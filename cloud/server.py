@@ -1167,6 +1167,35 @@ def create_app(
         code = 200 if res.get("ok") else 404
         return _json(res, status_code=code, cookie_tok=cookie_tok)
 
+    @app.post("/api/rotation/pinned")
+    async def api_rotation_pinned(request: Request) -> JSONResponse:
+        ok, cookie_tok = _check_auth(request)
+        if not ok:
+            return _json({"error": "unauthorized"}, status_code=401)
+        body = await _read_json_body(request)
+        if not hasattr(mgr, "set_pinned_priority"):
+            return _json(
+                {"ok": False, "error": "unsupported"},
+                status_code=400,
+                cookie_tok=cookie_tok,
+            )
+        raw_keys = body.get("keys")
+        keys_list = (
+            [str(x) for x in raw_keys if str(x or "").strip()]
+            if isinstance(raw_keys, list)
+            else []
+        )
+        exclusive = bool(body.get("exclusive", True))
+        exclusive_mode = str(body.get("exclusive_mode") or "auto")
+        daily_limit_hours = body.get("daily_limit_hours", 8)
+        res = mgr.set_pinned_priority(
+            keys=keys_list,
+            exclusive=exclusive,
+            daily_limit_hours=float(daily_limit_hours),
+            exclusive_mode=exclusive_mode,
+        )
+        return _json(res, status_code=200, cookie_tok=cookie_tok)
+
     @app.get("/api/activity")
     async def api_activity(request: Request) -> JSONResponse:
         ok, cookie_tok = _check_auth(request)

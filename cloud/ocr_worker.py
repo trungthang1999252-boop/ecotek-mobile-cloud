@@ -125,13 +125,14 @@ async def scan_image_bytes_subprocess(
                 "Không có dữ liệu ảnh hợp lệ để quét.",
             )
 
+        thread_str = "1" if low_mem else str(max(2, min(4, os.cpu_count() or 2)))
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
-        env["OMP_NUM_THREADS"] = "1"
-        env["OPENBLAS_NUM_THREADS"] = "1"
-        env["MKL_NUM_THREADS"] = "1"
-        env["NUMEXPR_NUM_THREADS"] = "1"
+        env["OMP_NUM_THREADS"] = thread_str
+        env["OPENBLAS_NUM_THREADS"] = thread_str
+        env["MKL_NUM_THREADS"] = thread_str
+        env["NUMEXPR_NUM_THREADS"] = thread_str
         env["MALLOC_ARENA_MAX"] = "2"
         env["ORT_DISABLE_ALL_LOGGING"] = "1"
         existing_pp = env.get("PYTHONPATH", "")
@@ -242,6 +243,13 @@ def main(argv: list[str] | None = None) -> int:
             out_path,
         )
         return 1
+
+    if not ns.low_mem:
+        thread_str = str(max(2, min(4, os.cpu_count() or 2)))
+        os.environ["OMP_NUM_THREADS"] = thread_str
+        os.environ["OPENBLAS_NUM_THREADS"] = thread_str
+        os.environ["MKL_NUM_THREADS"] = thread_str
+        os.environ["NUMEXPR_NUM_THREADS"] = thread_str
 
     try:
         payload = scan_paths_to_dict(ns.paths, low_mem=bool(ns.low_mem))
