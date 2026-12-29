@@ -581,6 +581,79 @@ class NamedTunnelTests(unittest.TestCase):
         self.assertEqual(called_args[-1], "run")
         self.assertEqual(called_env["TUNNEL_TOKEN"], "secret-tunnel-token-xyz")
 
+    def test_static_public_url_normalization(self) -> None:
+        self.assertEqual(
+            _normalize_public_tunnel_url("my-pc.tail1234.ts.net/"),
+            "https://my-pc.tail1234.ts.net",
+        )
+        self.assertEqual(
+            _normalize_public_tunnel_url("https://my-pc.tail1234.ts.net"),
+            "https://my-pc.tail1234.ts.net",
+        )
+
+    def test_static_public_url_skips_cloudflared_lookup_and_registers_router(self) -> None:
+        import argparse
+        from unittest.mock import MagicMock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            env_file = data_dir / ".env.pc"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        "ECOTEK_ACCESS_TOKEN=test-tok-123",
+                        "ECOTEK_STATIC_PUBLIC_URL=my-pc.tail1234.ts.net/",
+                        "ECOTEK_ROUTER_URL=https://router.example.workers.dev",
+                        "ECOTEK_ROUTER_SECRET=sec-abc",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            fake_proc = MagicMock()
+            fake_proc.poll.return_value = None
+            args = argparse.Namespace(
+                port=7860,
+                env_file=str(env_file),
+                data_dir=str(data_dir),
+                log_file=str(data_dir / "pc_server.log"),
+                no_tunnel=False,
+            )
+
+            from pc_server import run_pc_server
+
+            class _StopNow(BaseException):
+                pass
+
+            with mock.patch.object(run_pc_server, "_configure_logging"), \
+                 mock.patch.object(run_pc_server, "acquire_lockfile", return_value=True), \
+                 mock.patch.object(run_pc_server, "release_lockfile"), \
+                 mock.patch.object(run_pc_server, "find_cloudflared_binary") as m_cf, \
+                 mock.patch.object(run_pc_server, "_start_cloud_app", return_value=(fake_proc, None)), \
+                 mock.patch.object(run_pc_server, "_wait_for_healthz", return_value=True), \
+                 mock.patch.object(run_pc_server, "check_public_tunnel_healthz", return_value=True), \
+                 mock.patch.object(run_pc_server, "register_router_url", return_value=True) as m_reg, \
+                 mock.patch.object(run_pc_server, "request_remote_handoff_standby", return_value=True), \
+                 mock.patch.object(run_pc_server, "request_remote_takeover", return_value=True), \
+                 mock.patch.object(run_pc_server, "request_local_handoff_standby", return_value=True), \
+                 mock.patch.object(run_pc_server, "unregister_router_url", return_value=True), \
+                 mock.patch.object(run_pc_server, "_terminate_process"), \
+                 mock.patch.object(run_pc_server.threading.Event, "wait", side_effect=_StopNow):
+                try:
+                    run_pc_server.run_server(args)
+                except _StopNow:
+                    pass
+
+            m_cf.assert_not_called()
+            m_reg.assert_called_once_with(
+                "https://router.example.workers.dev",
+                "sec-abc",
+                "https://my-pc.tail1234.ts.net",
+            )
+            self.assertEqual(
+                (data_dir / "pc_tunnel_url.txt").read_text(encoding="utf-8").strip(),
+                "https://my-pc.tail1234.ts.net",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1008,8 +1008,11 @@ def run_server(args: argparse.Namespace) -> int:
                 "Tam thoi bo qua dang ky router."
             )
 
+        static_public_url = _normalize_public_tunnel_url(
+            sub_env.get("ECOTEK_STATIC_PUBLIC_URL", "")
+        )
         cloudflared_bin: Optional[str] = None
-        if not args.no_tunnel:
+        if not args.no_tunnel and not static_public_url:
             cloudflared_bin = find_cloudflared_binary()
             if not cloudflared_bin:
                 logger.error(
@@ -1053,10 +1056,37 @@ def run_server(args: argparse.Namespace) -> int:
 
         def _launch_tunnel() -> bool:
             nonlocal tunnel_proc, active_tunnel_url, tunnel_fatal_event, last_tunnel_reachable
-            if args.no_tunnel or not cloudflared_bin:
+            if args.no_tunnel:
                 last_tunnel_reachable = True
                 return True
             last_tunnel_reachable = False
+            if static_public_url:
+                tunnel_proc = None
+                tunnel_fatal_event = None
+                active_tunnel_url = static_public_url
+                _save_tunnel_url(data_dir, active_tunnel_url)
+                logger.info(
+                    "Dung URL cong khai co dinh (bo qua cloudflared): %s",
+                    active_tunnel_url,
+                )
+                logger.info("Da luu URL vao: %s", data_dir / "pc_tunnel_url.txt")
+                if check_public_tunnel_healthz(active_tunnel_url, timeout=6.0):
+                    last_tunnel_reachable = True
+                    logger.info("URL cong khai co dinh da san sang (/healthz 200): %s", active_tunnel_url)
+                else:
+                    logger.warning(
+                        "URL cong khai co dinh chua phan hoi /healthz (%s) — van dang ky voi Router va theo doi lai.",
+                        active_tunnel_url,
+                    )
+                if use_router:
+                    if register_router_url(router_url, router_secret, active_tunnel_url):
+                        logger.info("Da dang ky PC URL len Router: %s", router_url)
+                    else:
+                        logger.warning("Dang ky Router that bai (se thu lai sau moi 120s).")
+                return True
+            if not cloudflared_bin:
+                last_tunnel_reachable = True
+                return True
             if named_tunnel_token and named_tunnel_url:
                 logger.info("Dang mo Cloudflare Named Tunnel co dinh (%s)...", named_tunnel_url)
                 proc, url, fatal_ev = _start_cloudflared_named(
@@ -1143,6 +1173,18 @@ def run_server(args: argparse.Namespace) -> int:
                 nonlocal last_tunnel_reachable
                 if args.no_tunnel:
                     return
+                if static_public_url:
+                    logger.warning("%s (static URL mode — kiem tra lai va lam moi Router)", reason)
+                    public_tunnel_fail_streak = 0
+                    last_tunnel_reachable = check_public_tunnel_healthz(static_public_url, timeout=6.0)
+                    if use_router:
+                        register_router_url(router_url, router_secret, static_public_url)
+                    if last_tunnel_reachable and render_url and not stop_event.is_set():
+                        request_remote_handoff_standby(render_url, access_token)
+                    now_mono = time.monotonic()
+                    last_periodic_check = now_mono
+                    last_public_tunnel_check = now_mono
+                    return
                 logger.warning("%s", reason)
                 _terminate_process(tunnel_proc, "cloudflared")
                 tunnel_proc = None
@@ -1208,7 +1250,7 @@ def run_server(args: argparse.Namespace) -> int:
                     last_health_check = time.monotonic()
                     continue
 
-                if not args.no_tunnel:
+                if not args.no_tunnel and not static_public_url:
                     if tunnel_fatal_event is not None and tunnel_fatal_event.is_set():
                         _restart_tunnel(
                             "cloudflared bao loi tunnel het han/khong ton tai (Tunnel not found) -> dang tao tunnel moi..."
