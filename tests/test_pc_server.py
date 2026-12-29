@@ -510,5 +510,22 @@ class LockfileTests(unittest.TestCase):
         self.assertFalse(is_pid_alive(os.getpid(), expected_python=True, max_creation_time=1015.0))
 
 
+class PublicTunnelHealthzTests(unittest.TestCase):
+    def test_falls_back_to_doh_on_isp_dns_gaierror(self) -> None:
+        import socket
+        import urllib.error
+
+        dns_err = urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed"))
+        with mock.patch("pc_server.run_pc_server.urllib.request.urlopen", side_effect=dns_err), \
+             mock.patch("pc_server.run_pc_server._resolve_via_doh", return_value="104.16.132.229") as m_doh, \
+             mock.patch("pc_server.run_pc_server._check_https_healthz_direct", return_value=True) as m_dir:
+            ok = check_public_tunnel_healthz("https://example-quick.trycloudflare.com", timeout=5.0)
+        self.assertTrue(ok)
+        m_doh.assert_called_once_with("example-quick.trycloudflare.com", timeout=4.0)
+        m_dir.assert_called_once_with(
+            "104.16.132.229", "example-quick.trycloudflare.com", port=443, timeout=5.0
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

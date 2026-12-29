@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import http.client
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -17,12 +18,15 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
 from typing import Mapping, Optional
 import urllib.error
+from urllib.parse import quote, urlparse
 import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -38,7 +42,8 @@ HEALTHZ_FREEZE_HEARTBEAT_AGE_SEC = 90.0
 HEALTHZ_MAX_CONSECUTIVE_FAILS = 3
 WAKE_WALL_GAP_SEC = 45.0
 PUBLIC_TUNNEL_CHECK_INTERVAL_SEC = 90.0
-PUBLIC_TUNNEL_MAX_CONSECUTIVE_FAILS = 2
+PUBLIC_TUNNEL_MAX_CONSECUTIVE_FAILS = 3
+TUNNEL_PROPAGATION_WAIT_SEC = 20.0
 CLOUDFLARED_RESTART_DELAY_SEC = 3.0
 CLOUD_APP_RESTART_DELAY_SEC = 5.0
 PLACEHOLDER_TOKEN = "CHANGE_ME_FROM_RENDER"
@@ -476,8 +481,62 @@ def check_local_healthz(port: int, *, timeout: float = 2.5) -> bool:
         return False
 
 
+def _resolve_via_doh(hostname: str, timeout: float = 4.0) -> Optional[str]:
+    """Resolve an IPv4 A record via Cloudflare DNS-over-HTTPS (1.1.1.1)."""
+    host = hostname.strip()
+    if not host:
+        return None
+    doh_url = f"https://1.1.1.1/dns-query?name={quote(host, safe='')}&type=A"
+    req = urllib.request.Request(
+        doh_url,
+        headers={
+            "Accept": "application/dns-json",
+            "User-Agent": "EcoTek-PC-Router/1.0",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if int(resp.status) != 200:
+                return None
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    for ans in payload.get("Answer") or []:
+        if isinstance(ans, dict) and int(ans.get("type") or 0) == 1:
+            ip = str(ans.get("data") or "").strip()
+            if ip:
+                return ip
+    return None
+
+
+def _check_https_healthz_direct(
+    ip: str, hostname: str, port: int = 443, timeout: float = 6.0
+) -> bool:
+    """Connect directly to `ip:port` with TLS SNI `hostname` and check GET /healthz == 200."""
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((ip, int(port)), timeout=timeout) as raw_sock:
+            with ctx.wrap_socket(raw_sock, server_hostname=hostname) as tls_sock:
+                tls_sock.settimeout(timeout)
+                req_bytes = (
+                    f"GET /healthz HTTP/1.1\r\n"
+                    f"Host: {hostname}\r\n"
+                    f"User-Agent: EcoTek-PC-Router/1.0\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                tls_sock.sendall(req_bytes)
+                head = tls_sock.recv(512).decode("iso-8859-1", errors="replace")
+                first_line = head.splitlines()[0].strip() if head else ""
+                return first_line.startswith("HTTP/1.1 200") or first_line.startswith("HTTP/1.0 200")
+    except (OSError, TimeoutError, ssl.SSLError, http.client.HTTPException):
+        return False
+
+
 def check_public_tunnel_healthz(tunnel_url: str, timeout: float = 6.0) -> bool:
-    """Return True if `{tunnel_url}/healthz` responds with HTTP 200."""
+    """Return True if `{tunnel_url}/healthz` responds with HTTP 200 (with 1.1.1.1 DoH DNS fallback)."""
     base = tunnel_url.strip().rstrip("/")
     if not base:
         return False
@@ -490,7 +549,32 @@ def check_public_tunnel_healthz(tunnel_url: str, timeout: float = 6.0) -> bool:
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return int(resp.status) == 200
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, socket.gaierror):
+            parsed = urlparse(base)
+            if parsed.scheme.lower() == "https" and parsed.hostname:
+                ip = _resolve_via_doh(parsed.hostname, timeout=min(4.0, timeout))
+                if ip:
+                    return _check_https_healthz_direct(
+                        ip,
+                        parsed.hostname,
+                        port=parsed.port or 443,
+                        timeout=timeout,
+                    )
+        return False
+    except socket.gaierror:
+        parsed = urlparse(base)
+        if parsed.scheme.lower() == "https" and parsed.hostname:
+            ip = _resolve_via_doh(parsed.hostname, timeout=min(4.0, timeout))
+            if ip:
+                return _check_https_healthz_direct(
+                    ip,
+                    parsed.hostname,
+                    port=parsed.port or 443,
+                    timeout=timeout,
+                )
+        return False
+    except (urllib.error.HTTPError, TimeoutError, OSError):
         return False
 
 
@@ -872,6 +956,7 @@ def run_server(args: argparse.Namespace) -> int:
         tunnel_proc: Optional[subprocess.Popen[str]] = None
         tunnel_fatal_event: Optional[threading.Event] = None
         active_tunnel_url = ""
+        last_tunnel_reachable = False
 
         def _close_cloud_stdio() -> None:
             nonlocal cloud_stdio
@@ -883,9 +968,11 @@ def run_server(args: argparse.Namespace) -> int:
                 cloud_stdio = None
 
         def _launch_tunnel() -> bool:
-            nonlocal tunnel_proc, active_tunnel_url, tunnel_fatal_event
+            nonlocal tunnel_proc, active_tunnel_url, tunnel_fatal_event, last_tunnel_reachable
             if args.no_tunnel or not cloudflared_bin:
+                last_tunnel_reachable = True
                 return True
+            last_tunnel_reachable = False
             logger.info("Dang mo Cloudflare Quick Tunnel toi http://127.0.0.1:%d ...", port)
             proc, url, fatal_ev = _start_cloudflared(cloudflared_bin, port, stop_event)
             if not proc or not url:
@@ -897,6 +984,24 @@ def run_server(args: argparse.Namespace) -> int:
             _save_tunnel_url(data_dir, active_tunnel_url)
             logger.info("Tunnel PC dang hoat dong tai: %s", active_tunnel_url)
             logger.info("Da luu URL vao: %s", data_dir / "pc_tunnel_url.txt")
+
+            deadline = time.monotonic() + TUNNEL_PROPAGATION_WAIT_SEC
+            while time.monotonic() < deadline:
+                if stop_event.is_set() or proc.poll() is not None:
+                    break
+                if check_public_tunnel_healthz(active_tunnel_url, timeout=5.0):
+                    last_tunnel_reachable = True
+                    logger.info("Tunnel PC da xac minh cong khai (/healthz 200): %s", active_tunnel_url)
+                    break
+                if stop_event.wait(2.0):
+                    break
+            if not last_tunnel_reachable and not stop_event.is_set():
+                logger.warning(
+                    "Tunnel PC chua xac minh duoc /healthz sau %.0fs (%s) — giu nguyen tunnel, khong ep Render Standby.",
+                    TUNNEL_PROPAGATION_WAIT_SEC,
+                    active_tunnel_url,
+                )
+
             if use_router:
                 if register_router_url(router_url, router_secret, active_tunnel_url):
                     logger.info("Da dang ky PC URL len Router: %s", router_url)
@@ -935,6 +1040,7 @@ def run_server(args: argparse.Namespace) -> int:
             def _restart_tunnel(reason: str) -> None:
                 nonlocal tunnel_proc, active_tunnel_url, tunnel_fatal_event
                 nonlocal last_periodic_check, last_public_tunnel_check, public_tunnel_fail_streak
+                nonlocal last_tunnel_reachable
                 if args.no_tunnel:
                     return
                 logger.warning("%s", reason)
@@ -942,12 +1048,12 @@ def run_server(args: argparse.Namespace) -> int:
                 tunnel_proc = None
                 tunnel_fatal_event = None
                 active_tunnel_url = ""
+                last_tunnel_reachable = False
                 public_tunnel_fail_streak = 0
                 if stop_event.wait(CLOUDFLARED_RESTART_DELAY_SEC):
                     return
-                if _launch_tunnel() and render_url and not stop_event.is_set():
-                    if request_remote_handoff_standby(render_url, access_token):
-                        request_local_takeover(port, access_token)
+                if _launch_tunnel() and last_tunnel_reachable and render_url and not stop_event.is_set():
+                    request_remote_handoff_standby(render_url, access_token)
                 now_mono = time.monotonic()
                 last_periodic_check = now_mono
                 last_public_tunnel_check = now_mono
