@@ -720,6 +720,8 @@ def _start_cloudflared(
         "tunnel",
         "--protocol",
         "http2",
+        "--edge-ip-version",
+        "4",
         "--url",
         f"http://127.0.0.1:{port}",
         "--no-autoupdate",
@@ -943,7 +945,9 @@ def run_server(args: argparse.Namespace) -> int:
                 public_tunnel_fail_streak = 0
                 if stop_event.wait(CLOUDFLARED_RESTART_DELAY_SEC):
                     return
-                _launch_tunnel()
+                if _launch_tunnel() and render_url and not stop_event.is_set():
+                    if request_remote_handoff_standby(render_url, access_token):
+                        request_local_takeover(port, access_token)
                 now_mono = time.monotonic()
                 last_periodic_check = now_mono
                 last_public_tunnel_check = now_mono
