@@ -1185,6 +1185,14 @@ def create_app(
             if isinstance(raw_keys, list)
             else []
         )
+        secondary_keys_arg: Optional[list[str]] = None
+        if "secondary_keys" in body:
+            raw_sec = body.get("secondary_keys")
+            secondary_keys_arg = (
+                [str(x) for x in raw_sec if str(x or "").strip()]
+                if isinstance(raw_sec, list)
+                else []
+            )
         exclusive = bool(body.get("exclusive", True))
         exclusive_mode = str(body.get("exclusive_mode") or "auto")
         daily_limit_hours = body.get("daily_limit_hours", 8)
@@ -1193,6 +1201,7 @@ def create_app(
             exclusive=exclusive,
             daily_limit_hours=float(daily_limit_hours),
             exclusive_mode=exclusive_mode,
+            secondary_keys=secondary_keys_arg,
         )
         return _json(res, status_code=200, cookie_tok=cookie_tok)
 

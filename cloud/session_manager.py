@@ -75,6 +75,16 @@ from src.scroll_pin import (
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_PINNED_PRIORITY_KEYS: tuple[str, ...] = (
+    "c:051199010844",  # BUI THI LE HUYEN N (Huyen)
+    "c:051300004453",  # NGO PHUONG TRINH DN (Trinh)
+    "c:051197004173",  # HO THI XUAN VUI (Vui)
+)
+DEFAULT_SECONDARY_PRIORITY_KEYS: tuple[str, ...] = (
+    "c:052301003015",  # NGO THU HANG NO (Hang)
+    "c:052198012803",  # NGUYENTHIAINHI NO (Nhi)
+)
+
 _HTTP_ERROR_TITLE_RE = re.compile(
     r"^\s*(?:401|403|404|500|502|503|504)\b|\b(?:403\s*\|\s*ecotek|access\s*denied|forbidden)\b",
     re.IGNORECASE,
@@ -436,6 +446,7 @@ class CloudBrowserPane:
         self.daily_limit_date: str = ""
         self._daily_study_last_tick_mono: float = 0.0
         self.resume_lesson_url: str = ""
+        self._advance_next_lesson_on_open: bool = False
         self._ever_had_page: bool = False
         self._no_timer_since_mono: Optional[float] = None
         self._no_timer_reloaded: bool = False
@@ -1966,7 +1977,8 @@ class CloudSessionManager:
         self._rotation_shared_first_url: str = ""
         self._rotation_direction: str = "next"
         self._rotation_participants: list[str] = []
-        self._pinned_priority_keys: list[str] = []
+        self._pinned_priority_keys: list[str] = list(DEFAULT_PINNED_PRIORITY_KEYS)
+        self._secondary_priority_keys: list[str] = list(DEFAULT_SECONDARY_PRIORITY_KEYS)
         self._pinned_exclusive: bool = True
         self._pinned_exclusive_mode: str = "auto"  # "auto" | "always" | "never"
         self._pinned_daily_limit_sec: int = 8 * 3600
@@ -2994,7 +3006,7 @@ class CloudSessionManager:
         if candidates:
             candidates.sort(
                 key=lambda p: (
-                    1 if self._is_pane_pinned(p) else 0,
+                    self._pane_priority_rank(p),
                     0 if p.background_sleep else 1,
                     1 if p.is_logged_in_session() else 0,
                     p.last_activity_mono,
@@ -3028,7 +3040,7 @@ class CloudSessionManager:
             return 0
         learning_candidates.sort(
             key=lambda p: (
-                1 if self._is_pane_pinned(p) else 0,
+                self._pane_priority_rank(p),
                 0 if p.background_sleep else 1,
                 -(p.lesson_timer.remaining_seconds() or 0),
                 p.last_activity_mono,
@@ -3475,6 +3487,7 @@ class CloudSessionManager:
                 "completed_course_paths": sorted(self._completed_course_paths),
                 "participant_keys": participant_keys,
                 "pinned_priority_keys": list(self._pinned_priority_keys),
+                "secondary_priority_keys": list(self._secondary_priority_keys),
                 "pinned_exclusive": bool(self._pinned_exclusive),
                 "pinned_exclusive_mode": str(self._pinned_exclusive_mode or "auto"),
                 "pinned_daily_limit_sec": int(self._pinned_daily_limit_sec),
@@ -3677,6 +3690,30 @@ class CloudSessionManager:
                     if nk and nk not in norm_pinned:
                         norm_pinned.append(nk)
                 self._pinned_priority_keys = norm_pinned
+            if "secondary_priority_keys" in ar:
+                norm_sec: list[str] = []
+                for sk_raw in ar.get("secondary_priority_keys") or []:
+                    nk = self._normalize_pinned_key(str(sk_raw))
+                    if nk and nk not in norm_sec and nk not in self._pinned_priority_keys:
+                        norm_sec.append(nk)
+                self._secondary_priority_keys = norm_sec
+            elif "pinned_priority_keys" in ar and any(
+                k in DEFAULT_SECONDARY_PRIORITY_KEYS for k in self._pinned_priority_keys
+            ):
+                sec_set = set(DEFAULT_SECONDARY_PRIORITY_KEYS)
+                migrated_sec = [
+                    k for k in DEFAULT_SECONDARY_PRIORITY_KEYS if k in self._pinned_priority_keys
+                ]
+                self._pinned_priority_keys = [
+                    k for k in self._pinned_priority_keys if k not in sec_set
+                ]
+                self._secondary_priority_keys = migrated_sec
+            else:
+                self._secondary_priority_keys = [
+                    k
+                    for k in self._secondary_priority_keys
+                    if k not in self._pinned_priority_keys
+                ]
             if "pinned_exclusive" in ar:
                 self._pinned_exclusive = bool(ar.get("pinned_exclusive", True))
             if "pinned_exclusive_mode" in ar:
@@ -3759,13 +3796,15 @@ class CloudSessionManager:
                         continue
                     rebuilt_queue.append(aid)
 
-            active_pinned_restore = self._active_pinned_ids()
-            if active_pinned_restore:
-                for pid in reversed(active_pinned_restore):
+            active_t1_restore = self._active_pinned_ids()
+            active_t2_restore = self._active_secondary_priority_ids()
+            priority_restore = list(active_t1_restore) + list(active_t2_restore)
+            if priority_restore:
+                for pid in reversed(priority_restore):
                     if pid not in self._rotation_participants:
                         self._rotation_participants.insert(0, pid)
-                rebuilt_queue = list(active_pinned_restore) + [
-                    aid for aid in rebuilt_queue if aid not in active_pinned_restore
+                rebuilt_queue = list(priority_restore) + [
+                    aid for aid in rebuilt_queue if aid not in priority_restore
                 ]
 
             self._rotation_queue = rebuilt_queue
@@ -4245,6 +4284,27 @@ class CloudSessionManager:
             return True
         return pane.account_id in self._pinned_priority_keys
 
+    def _is_pane_secondary_priority(self, pane: CloudBrowserPane) -> bool:
+        if self._is_pane_pinned(pane) or not self._secondary_priority_keys:
+            return False
+        key = self._pane_progress_key(pane)
+        if key in self._secondary_priority_keys:
+            return True
+        cccd = "".join(ch for ch in str(pane.account_cccd or "") if ch.isdigit())
+        if len(cccd) == 12 and f"c:{cccd}" in self._secondary_priority_keys:
+            return True
+        return pane.account_id in self._secondary_priority_keys
+
+    def _pane_priority_rank(self, pane: CloudBrowserPane) -> int:
+        if self._is_pane_pinned(pane):
+            return 2
+        if self._is_pane_secondary_priority(pane):
+            return 1
+        return 0
+
+    def _is_pane_priority(self, pane: CloudBrowserPane) -> bool:
+        return self._pane_priority_rank(pane) > 0
+
     def _reset_pane_daily_if_new_day(
         self, pane: CloudBrowserPane, today_str: str
     ) -> bool:
@@ -4303,24 +4363,89 @@ class CloudSessionManager:
             out.append(pane.account_id)
         return out
 
+    def _active_secondary_priority_ids(self, today_str: Optional[str] = None) -> list[str]:
+        if not self._secondary_priority_keys:
+            return []
+        today = today_str or self._local_date_str()
+        t1_set = set(self._active_pinned_ids(today))
+        out: list[str] = []
+        for sk in self._secondary_priority_keys:
+            pane = self._find_pane_by_progress_key(sk)
+            if pane is None and sk in self._panes:
+                pane = self._panes[sk]
+            if pane is None or pane.account_id in out or pane.account_id in t1_set:
+                continue
+            if not (
+                self._is_course_eligible_pane(pane)
+                or self._can_auto_relogin_pane(pane)
+            ):
+                continue
+            if self._is_pane_daily_limited_today(pane, today):
+                continue
+            if self._is_pane_all_courses_complete(pane):
+                continue
+            out.append(pane.account_id)
+        return out
+
+    def _active_priority_ids(self, today_str: Optional[str] = None) -> list[str]:
+        return self._active_pinned_ids(today_str) + self._active_secondary_priority_ids(today_str)
+
+    def _rebalance_priority_queue_unlocked(
+        self, today_str: str
+    ) -> tuple[list[str], list[str]]:
+        active_t1 = self._active_pinned_ids(today_str)
+        active_t2 = self._active_secondary_priority_ids(today_str)
+        if not active_t1 and not active_t2:
+            return ([], [])
+        for pid in reversed(active_t1 + active_t2):
+            if pid not in self._rotation_participants:
+                self._rotation_participants.insert(0, pid)
+        t1_set = set(active_t1)
+        t2_set = set(active_t2)
+        t1_unopened = [
+            aid
+            for aid in self._rotation_queue
+            if aid in t1_set and aid in self._panes and not self._panes[aid].initialized
+        ]
+        for pid in active_t1:
+            if pid not in t1_unopened and pid in self._panes and not self._panes[pid].initialized:
+                t1_unopened.append(pid)
+        t2_unopened = [
+            aid
+            for aid in self._rotation_queue
+            if aid in t2_set and aid in self._panes and not self._panes[aid].initialized
+        ]
+        for pid in active_t2:
+            if pid not in t2_unopened and pid in self._panes and not self._panes[pid].initialized:
+                t2_unopened.append(pid)
+        rest_q = [
+            aid
+            for aid in self._rotation_queue
+            if aid not in t1_set and aid not in t2_set
+        ]
+        self._rotation_queue = t1_unopened + t2_unopened + rest_q
+        self._rotation_active = True
+        self._rotation_finished_all = False
+        return (active_t1, active_t2)
+
     def _is_pinned_exclusive_active(self, today_str: Optional[str] = None) -> bool:
-        active_pinned = self._active_pinned_ids(today_str)
-        if not active_pinned or not self._pinned_exclusive:
+        active_priority = self._active_priority_ids(today_str)
+        if not active_priority or not self._pinned_exclusive:
             return False
         mode = str(self._pinned_exclusive_mode or "auto").strip().lower()
         if mode == "always":
             return True
         if mode == "never":
             return False
-        # Default "auto": exclusive only on low-mem/Cloud or when max_open_tabs <= pinned count;
+        # Default "auto": exclusive only on low-mem/Cloud or when max_open_tabs <= priority count;
         # PC Server with extra slots (e.g. 7-8 tabs) runs hybrid fixed-slot mode!
-        return bool(self.low_mem or self.max_open_tabs <= len(active_pinned))
+        return bool(self.low_mem or self.max_open_tabs <= len(active_priority))
 
     def _pinned_mode_label(self, today_str: Optional[str] = None) -> str:
-        active_pinned = self._active_pinned_ids(today_str)
+        active_priority = self._active_priority_ids(today_str)
         if self._is_pinned_exclusive_active(today_str):
             return "exclusive"
-        if active_pinned:
+        if active_priority:
             return "fixed_slots"
         return "off"
 
@@ -4330,6 +4455,7 @@ class CloudSessionManager:
         exclusive: bool = True,
         daily_limit_hours: float = 8.0,
         exclusive_mode: str = "auto",
+        secondary_keys: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         norm_keys: list[str] = []
         for raw in keys or []:
@@ -4337,6 +4463,19 @@ class CloudSessionManager:
             if nk and nk not in norm_keys:
                 norm_keys.append(nk)
         self._pinned_priority_keys = norm_keys
+        if secondary_keys is not None:
+            norm_sec: list[str] = []
+            for raw in secondary_keys or []:
+                nk = self._normalize_pinned_key(str(raw))
+                if nk and nk not in norm_sec and nk not in self._pinned_priority_keys:
+                    norm_sec.append(nk)
+            self._secondary_priority_keys = norm_sec
+        else:
+            self._secondary_priority_keys = [
+                k
+                for k in self._secondary_priority_keys
+                if k not in self._pinned_priority_keys
+            ]
         self._pinned_exclusive = bool(exclusive)
         raw_mode = str(exclusive_mode or "auto").strip().lower()
         self._pinned_exclusive_mode = (
@@ -4350,49 +4489,39 @@ class CloudSessionManager:
 
         today_str = self._local_date_str()
         active_pinned = self._active_pinned_ids(today_str)
-        if active_pinned:
-            for pid in reversed(active_pinned):
+        active_secondary = self._active_secondary_priority_ids(today_str)
+        active_priority = active_pinned + active_secondary
+        if active_priority:
+            for pid in reversed(active_priority):
                 if pid in self._rotation_participants:
                     self._rotation_participants.remove(pid)
                 self._rotation_participants.insert(0, pid)
                 self._rotation_completed_ids.discard(pid)
-            pinned_unopened = [
-                pid
-                for pid in active_pinned
-                if pid in self._panes and not self._panes[pid].initialized
-            ]
-            rest_q = [
-                aid for aid in self._rotation_queue if aid not in active_pinned
-            ]
-            self._rotation_queue = list(pinned_unopened) + rest_q
+            self._rebalance_priority_queue_unlocked(today_str)
             self._rotation_total = max(
                 int(self._rotation_total or 0), len(self._rotation_participants)
             )
-            if self._rotation_queue or any(
-                self._panes[pid].initialized
-                for pid in active_pinned
-                if pid in self._panes
-            ):
-                self._rotation_active = True
-                self._rotation_finished_all = False
 
         self._save_rotation_state()
         self.mark_remote_sync_dirty()
         return {
             "ok": True,
             "pinned_priority_keys": list(self._pinned_priority_keys),
+            "secondary_priority_keys": list(self._secondary_priority_keys),
             "pinned_exclusive": bool(self._pinned_exclusive),
             "pinned_exclusive_mode": str(self._pinned_exclusive_mode),
             "pinned_mode": self._pinned_mode_label(today_str),
             "pinned_daily_limit_sec": int(self._pinned_daily_limit_sec),
             "pinned_exclusive_active": bool(self._is_pinned_exclusive_active(today_str)),
             "active_pinned_ids": active_pinned,
+            "active_secondary_priority_ids": active_secondary,
         }
 
     def get_rotation_state(self) -> dict[str, Any]:
         self._prune_rotation_ids()
         today_str = self._local_date_str()
         active_pinned = self._active_pinned_ids(today_str)
+        active_secondary = self._active_secondary_priority_ids(today_str)
         return {
             "enabled": bool(self.auto_rotate_enabled),
             "auto_next_lesson": bool(self.auto_rotate_next_lesson),
@@ -4419,12 +4548,14 @@ class CloudSessionManager:
             "network_paused": bool(time.monotonic() < self._network_backoff_until_mono),
             "network_outage_streak": int(self._network_outage_streak),
             "pinned_priority_keys": list(self._pinned_priority_keys),
+            "secondary_priority_keys": list(self._secondary_priority_keys),
             "pinned_exclusive": bool(self._pinned_exclusive),
             "pinned_exclusive_mode": str(self._pinned_exclusive_mode),
             "pinned_mode": self._pinned_mode_label(today_str),
             "pinned_daily_limit_sec": int(self._pinned_daily_limit_sec),
             "pinned_exclusive_active": bool(self._is_pinned_exclusive_active(today_str)),
             "active_pinned_ids": active_pinned,
+            "active_secondary_priority_ids": active_secondary,
         }
 
     def set_auto_rotate(
@@ -4769,11 +4900,17 @@ class CloudSessionManager:
                     break
             pinned_only = self._is_pinned_exclusive_active(today_str)
             if pinned_only:
-                active_pinned_set = set(self._active_pinned_ids(today_str))
+                active_t1_set = set(self._active_pinned_ids(today_str))
                 pop_idx = next(
-                    (i for i, aid in enumerate(self._rotation_queue) if aid in active_pinned_set),
+                    (i for i, aid in enumerate(self._rotation_queue) if aid in active_t1_set),
                     -1,
                 )
+                if pop_idx < 0:
+                    active_t2_set = set(self._active_secondary_priority_ids(today_str))
+                    pop_idx = next(
+                        (i for i, aid in enumerate(self._rotation_queue) if aid in active_t2_set),
+                        -1,
+                    )
                 if pop_idx < 0:
                     break
                 next_id = self._rotation_queue.pop(pop_idx)
@@ -4808,6 +4945,7 @@ class CloudSessionManager:
             had_network_error = False
             init_err_msg = ""
             consumed_resume_url = ""
+            want_advance_lesson = bool(pane._advance_next_lesson_on_open)
             if pane.resume_lesson_url:
                 consumed_resume_url = pane.resume_lesson_url
                 try:
@@ -4823,7 +4961,11 @@ class CloudSessionManager:
                 elif ok:
                     pane.resume_lesson_url = ""
                     self._rotation_round_progressed = True
-            elif self._rotation_action == "select_course" and self._rotation_target_url:
+            elif (
+                self._rotation_action == "select_course"
+                and self._rotation_target_url
+                and not want_advance_lesson
+            ):
                 match = pane.course_list.find_matching_course(
                     self._rotation_target_url, self._rotation_target_title
                 )
@@ -4935,7 +5077,7 @@ class CloudSessionManager:
                             self._rotation_shared_lessons = _strip_lesson_completion(
                                 [ls.to_dict() for ls in m_after.lessons]
                             )
-            elif self._rotation_action == "switch_lesson":
+            elif self._rotation_action == "switch_lesson" or want_advance_lesson:
                 if not is_lesson_slide_url(pane.last_url):
                     ok, skipped_completed = await self._enter_student_own_course_unlocked(
                         pane, now
@@ -5038,6 +5180,7 @@ class CloudSessionManager:
                 ok = False
 
             if skipped_completed:
+                pane._advance_next_lesson_on_open = False
                 continue
 
             if ok and pane.is_http_error_page():
@@ -5122,6 +5265,7 @@ class CloudSessionManager:
                         break
                 continue
 
+            pane._advance_next_lesson_on_open = False
             active_pane = self._panes.get(self.store.active_account_id)
             if active_pane is None or not active_pane.initialized:
                 self.store.set_active_account(pane.account_id, save=False)
@@ -6106,7 +6250,7 @@ class CloudSessionManager:
         )
         today_pre = self._local_date_str()
         has_pinned_new_day = any(
-            self._is_pane_pinned(p)
+            self._is_pane_priority(p)
             and bool(p.daily_limit_date)
             and p.daily_limit_date != today_pre
             for p in self._panes.values()
@@ -6144,7 +6288,7 @@ class CloudSessionManager:
             daily_changed = False
             for p_d in self._panes.values():
                 cleared = self._reset_pane_daily_if_new_day(p_d, today_str)
-                if cleared and self._is_pane_pinned(p_d):
+                if cleared and self._is_pane_priority(p_d):
                     daily_changed = True
                     self._rotation_completed_ids.discard(p_d.account_id)
                     logger.info(
@@ -6213,30 +6357,33 @@ class CloudSessionManager:
                             pane.completed_lesson_paths.add(fin_lp)
                         pane.resume_lesson_url = ""
                         rotated_out += 1
-                        if self._is_pane_pinned(pane):
+                        if self._is_pane_priority(pane):
                             if (
                                 not self._is_pane_daily_limited_today(pane, today_str)
                                 and not self._is_pane_all_courses_complete(pane)
                             ):
+                                pane._advance_next_lesson_on_open = bool(
+                                    self.auto_rotate_next_lesson
+                                )
                                 self._rotation_queue = [
-                                    pane.account_id,
-                                    *[
-                                        aid
-                                        for aid in self._rotation_queue
-                                        if aid != pane.account_id
-                                    ],
+                                    aid
+                                    for aid in self._rotation_queue
+                                    if aid != pane.account_id
                                 ]
+                                self._rotation_queue.append(pane.account_id)
                                 self._rotation_completed_ids.discard(pane.account_id)
                                 self._lessons_completed_session += 1
                                 self._lesson_done_timestamps.append(time.time())
                                 self._rotation_round_progressed = True
                                 self._rotation_active = True
                                 logger.info(
-                                    "Pinned OUT (requeued front): %s (daily_study=%ds)",
+                                    "Priority OUT (tier=%d, requeued tail of tier): %s (daily_study=%ds)",
+                                    self._pane_priority_rank(pane),
                                     pane.account_name,
                                     pane.daily_study_sec,
                                 )
                             else:
+                                pane._advance_next_lesson_on_open = False
                                 self._rotation_queue = [
                                     aid
                                     for aid in self._rotation_queue
@@ -6244,18 +6391,19 @@ class CloudSessionManager:
                                 ]
                                 self._mark_pane_finished_round_unlocked(pane.account_id)
                                 logger.info(
-                                    "Pinned student %s finished for today (daily_study=%ds, limit_date=%s)",
+                                    "Priority student %s finished for today (tier=%d, daily_study=%ds, limit_date=%s)",
                                     pane.account_name,
+                                    self._pane_priority_rank(pane),
                                     pane.daily_study_sec,
                                     pane.daily_limit_date,
                                 )
                                 if not self._is_pinned_exclusive_active(today_str):
-                                    # All pinned students finished today — transition to remaining eligible students.
+                                    # All priority students finished today — transition to remaining eligible students.
                                     others = [
                                         aid
                                         for aid in self._rotation_participants
                                         if aid in self._panes
-                                        and not self._is_pane_pinned(self._panes[aid])
+                                        and not self._is_pane_priority(self._panes[aid])
                                         and not self._panes[aid].initialized
                                         and aid not in self._rotation_queue
                                         and self._is_course_eligible_pane(self._panes[aid])
@@ -6330,25 +6478,10 @@ class CloudSessionManager:
                     ram_limit,
                 )
 
-            # Ensure active pinned students stay at the front of the queue in both
-            # hybrid fixed-slot mode (PC) and exclusive mode (Cloud / PC-off).
-            active_pinned = self._active_pinned_ids(today_str)
+            # Ensure active Tier 1 -> Tier 2 priority students stay at the front of the queue
+            # in both hybrid fixed-slot mode (PC) and exclusive mode (Cloud / Render).
+            self._rebalance_priority_queue_unlocked(today_str)
             pinned_exclusive_now = self._is_pinned_exclusive_active(today_str)
-            if active_pinned:
-                for pid in reversed(active_pinned):
-                    if pid not in self._rotation_participants:
-                        self._rotation_participants.insert(0, pid)
-                pinned_unopened = [
-                    pid
-                    for pid in active_pinned
-                    if pid in self._panes and not self._panes[pid].initialized
-                ]
-                rest_q = [
-                    aid for aid in self._rotation_queue if aid not in active_pinned
-                ]
-                self._rotation_queue = list(pinned_unopened) + rest_q
-                self._rotation_active = True
-                self._rotation_finished_all = False
 
             # Phase B: Fill open tab slots up to max_open_tabs from rotation queue.
             rotated_in += await self._fill_rotation_slots_unlocked(now)
@@ -6388,7 +6521,7 @@ class CloudSessionManager:
                         still_open = {
                             p.account_id
                             for p in self._panes.values()
-                            if p.initialized and not self._is_pane_pinned(p)
+                            if p.initialized and not self._is_pane_priority(p)
                         }
                         self._rotation_prev_round_ids.update(still_open)
                         self._rotation_round += 1
@@ -6587,6 +6720,10 @@ class CloudSessionManager:
                     "rotation_state": rot_state,
                     "queue_pos": q_pos,
                     "is_pinned": self._is_pane_pinned(pane) if pane is not None else False,
+                    "is_secondary_priority": (
+                        self._is_pane_secondary_priority(pane) if pane is not None else False
+                    ),
+                    "priority_tier": self._pane_priority_rank(pane) if pane is not None else 0,
                     "daily_study_sec": int(pane.daily_study_sec or 0) if pane is not None else 0,
                     "daily_limit_reached": (
                         self._is_pane_daily_limited_today(pane, self._local_date_str())
