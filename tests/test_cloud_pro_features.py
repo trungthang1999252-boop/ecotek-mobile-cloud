@@ -305,6 +305,13 @@ class TestCloudProApiAndUi(unittest.TestCase):
         ralert = client.post("/api/alerts/test", json={}, headers=self.hdr)
         self.assertIn(ralert.status_code, (200, 400))
 
+        rupd = client.post("/api/update_app", json={"pull": False}, headers=self.hdr)
+        self.assertEqual(rupd.status_code, 200)
+        upd_json = rupd.json()
+        self.assertTrue(upd_json["ok"])
+        self.assertFalse(upd_json["restarting"])
+        self.assertIn("ui_version", upd_json)
+
     def test_cloud_ui_renders_all_pro_controls_and_valid_js(self) -> None:
         html = render_cloud_html("tok123", app_version="protest1")
         for needle in (
@@ -324,6 +331,8 @@ class TestCloudProApiAndUi(unittest.TestCase):
             'id="btnQualHd"',
             'id="btnDrainRam"',
             'id="btnPushSyncNow"',
+            'id="btnUpdateApp"',
+            "/api/update_app",
             'id="btnTestAlert"',
             'id="btnEditDeleteAcc"',
             "pv-del-btn",

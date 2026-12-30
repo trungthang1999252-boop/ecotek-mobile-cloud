@@ -10,6 +10,8 @@ import hmac
 import importlib
 import json
 import os
+import subprocess
+import threading
 import time
 import urllib.parse
 import zlib
@@ -89,6 +91,73 @@ async def _read_json_body(request: Request) -> dict[str, Any]:
     return {} if too_large else data
 
 
+def _run_safe_git_pull(repo_root: Path) -> dict[str, Any]:
+    """Run a fast-forward-only git pull from gitlab (fallback origin) without prompting."""
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+
+    def _rev() -> str:
+        try:
+            r = subprocess.run(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=str(repo_root),
+                env=env,
+                timeout=5,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return r.stdout.strip() if r.returncode == 0 else ""
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return ""
+
+    before_head = _rev()
+    last_err = ""
+    pulled_remote = ""
+    ok = False
+    for remote in ("gitlab", "origin"):
+        try:
+            res = subprocess.run(
+                ["git", "pull", "--ff-only", remote, "main"],
+                cwd=str(repo_root),
+                env=env,
+                timeout=15,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                ok = True
+                pulled_remote = remote
+                break
+            last_err = (res.stderr or res.stdout or "").strip()[:240]
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+            last_err = str(exc)[:240]
+            break
+
+    after_head = _rev()
+    changed = bool(before_head and after_head and before_head != after_head)
+    return {
+        "attempted": True,
+        "ok": ok,
+        "remote": pulled_remote,
+        "before": before_head,
+        "after": after_head,
+        "changed": changed,
+        "note": "" if ok else last_err,
+    }
+
+
+def _has_newer_code_on_disk(repo_root: Path, started_at: float) -> bool:
+    for rel in ("cloud/cloud_ui.py", "cloud/server.py", "cloud/session_manager.py"):
+        fp = repo_root / rel
+        try:
+            if fp.is_file() and fp.stat().st_mtime > started_at + 1.0:
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def create_app(
     data_dir: Path | str | None = None,
     access_token: str | None = None,
@@ -116,6 +185,7 @@ def create_app(
         else (env_tok or mgr.store.mobile_token)
     )
 
+    server_started_at = time.time()
     state_meta = {
         "token": active_token,
         "ui_version": _compute_ui_version(),
@@ -859,6 +929,24 @@ def create_app(
         if not ok:
             return _json({"error": "unauthorized"}, status_code=401)
         prev = state_meta["ui_version"]
+        body = await _read_json_body(request) if request.method == "POST" else {}
+        pull = bool(body.get("pull", False))
+        force_restart = bool(body.get("force_restart", False))
+        repo_root = Path(__file__).resolve().parent.parent
+        data_dir_path = Path(
+            getattr(getattr(mgr, "store", None), "data_dir", resolved_dir)
+        )
+        is_supervised_pc = (
+            os.environ.get("ECOTEK_SUPERVISED_PC", "").strip() == "1"
+            or (data_dir_path / "pc_server.lock").is_file()
+        )
+        pull_res: dict[str, Any] = {
+            "attempted": False,
+            "ok": True,
+            "changed": False,
+        }
+        if pull and is_supervised_pc and (repo_root / ".git").exists():
+            pull_res = await asyncio.to_thread(_run_safe_git_pull, repo_root)
         try:
             importlib.invalidate_caches()
             importlib.reload(cloud_ui_mod)
@@ -866,8 +954,29 @@ def create_app(
             pass
         new_ver = _compute_ui_version()
         state_meta["ui_version"] = new_ver
+        ui_changed = new_ver != prev
+        code_changed = bool(pull_res.get("changed")) or _has_newer_code_on_disk(
+            repo_root, server_started_at
+        )
+        should_restart = bool(is_supervised_pc and (code_changed or force_restart))
+        if should_restart:
+            if hasattr(mgr, "_save_rotation_state"):
+                try:
+                    mgr._save_rotation_state()
+                except Exception:
+                    pass
+            timer = threading.Timer(1.2, os._exit, args=(0,))
+            timer.daemon = True
+            timer.start()
         return _json(
-            {"ok": True, "ui_version": new_ver, "updated": new_ver != prev},
+            {
+                "ok": True,
+                "ui_version": new_ver,
+                "restarting": should_restart,
+                "updated": bool(ui_changed or code_changed),
+                "supervised_pc": is_supervised_pc,
+                "git_pull": pull_res,
+            },
             cookie_tok=cookie_tok,
         )
 

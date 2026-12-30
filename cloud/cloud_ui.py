@@ -885,6 +885,9 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         <button id="btnCopyShareUrl" type="button" style="flex:1;height:36px;">📋 Copy link</button>
         <button id="btnCloudLogout" type="button" style="flex:1;height:36px;background:#7F1D1D;">🚪 Đăng xuất</button>
       </div>
+      <div class="row">
+        <button id="btnUpdateApp" type="button" style="flex:1;height:38px;background:#065F46;color:#ECFDF5;border:1px solid #10B981;font-weight:700;">🔄 Cập nhật bản mới nhất</button>
+      </div>
       <div id="appVersionMeta" class="version-meta">Phiên bản Cloud PWA: <code>__ECOTEK_VERSION_HTML__</code></div>
       <div class="guide">
         <b>Cài thành App trên điện thoại:</b> iPhone (Safari) → <b>Chia sẻ</b> → <b>Thêm vào Màn hình chính</b> • Android (Chrome) → <b>⋮</b> → <b>Cài đặt ứng dụng</b>.
@@ -1078,6 +1081,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       const elBtnQualHd = document.getElementById("btnQualHd");
       const elBtnDrainRam = document.getElementById("btnDrainRam");
       const elBtnPushSyncNow = document.getElementById("btnPushSyncNow");
+      const elBtnUpdateApp = document.getElementById("btnUpdateApp");
       const elAlertsTestRow = document.getElementById("alertsTestRow");
       const elBtnTestAlert = document.getElementById("btnTestAlert");
       const elImg = document.getElementById("liveImg");
@@ -3573,6 +3577,7 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
       function syncUpdateNotice(serverVer) {
         const srv = String(serverVer || "").trim();
         const hasNew = !!(srv && CLIENT_VERSION && srv !== CLIENT_VERSION);
+        if (elBtnMenu) elBtnMenu.style.borderColor = hasNew ? "#10B981" : "";
         if (hasNew) {
           elAppVersionMeta.innerHTML = `Hiện tại: <code>${escapeHtml(CLIENT_VERSION)}</code> → Mới: <code>${escapeHtml(srv)}</code>`;
           try {
@@ -3588,12 +3593,37 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
         }
       }
 
-      async function applyAppUpdate() {
+      async function applyAppUpdate(opts = {}) {
+        const manual = !!(opts && opts.manual);
         if (updatingApp) return;
         updatingApp = true;
+        if (elBtnUpdateApp) {
+          elBtnUpdateApp.disabled = true;
+          elBtnUpdateApp.textContent = "⏳ Đang kiểm tra & cập nhật...";
+        }
         try {
-          const data = await apiPost("/api/update_app", {});
+          const data = await apiPost("/api/update_app", { pull: manual });
           const targetVer = String((data && data.ui_version) || state.ui_version || CLIENT_VERSION);
+          try {
+            if (window.caches && caches.keys) {
+              const keys = await caches.keys();
+              await Promise.all(keys.map(k => caches.delete(k)));
+            }
+          } catch (_e) {}
+          if (data && data.restarting) {
+            showToast("🔄 Máy chủ đang nạp bản mới (~8 giây)...");
+            await new Promise(r => setTimeout(r, 2500));
+            for (let i = 0; i < 25; i++) {
+              try {
+                const hr = await fetch("/healthz?_t=" + Date.now(), { cache: "no-store" });
+                if (hr.ok) {
+                  const hz = await hr.json();
+                  if (hz && Number(hz.uptime_sec || 999) < 90) break;
+                }
+              } catch (_e) {}
+              await new Promise(r => setTimeout(r, 1500));
+            }
+          }
           try {
             sessionStorage.setItem("ecotek_just_updated", "1");
             sessionStorage.setItem("ecotek_saved_view", viewMode);
@@ -3605,11 +3635,24 @@ _CLOUD_HTML_TEMPLATE = """<!doctype html>
           );
         } catch (e) {
           updatingApp = false;
+          if (elBtnUpdateApp) {
+            elBtnUpdateApp.disabled = false;
+            elBtnUpdateApp.textContent = "🔄 Cập nhật bản mới nhất";
+          }
+          showToast("Không thể kiểm tra cập nhật — đang tải lại trang...");
+          setTimeout(() => {
+            window.location.replace(
+              "/?token=" + encodeURIComponent(TOKEN)
+              + "&v=" + encodeURIComponent(CLIENT_VERSION)
+              + "&_t=" + Date.now()
+            );
+          }, 800);
         }
       }
 
       // Menu controls
       elBtnMenu.onclick = () => { renderHealth(); elMenu.style.display = "flex"; };
+      if (elBtnUpdateApp) elBtnUpdateApp.onclick = () => applyAppUpdate({ manual: true });
       if (elBtnResetProgress) {
         elBtnResetProgress.onclick = async () => {
           if (!pendingResetProgress) {
