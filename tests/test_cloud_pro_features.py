@@ -228,6 +228,27 @@ class TestCloudProManagerFeatures(unittest.IsolatedAsyncioTestCase):
         self.assertIn("038095001111", csv_text)
         self.assertIn("Hoàn thành 100%", csv_text)
 
+    def test_daily_study_no_backward_reset_and_vn_tz(self) -> None:
+        from cloud.session_manager import _VN_TZ
+
+        self.assertEqual(_VN_TZ.utcoffset(None).total_seconds(), 7 * 3600)
+        p1 = self.mgr._panes["a0000001"]
+        p1.daily_study_date = "2026-12-30"
+        p1.daily_study_sec = 23000
+        p1.daily_limit_date = "2026-12-30"
+        # Lagging UTC clock ("2026-12-29") must NOT wipe "2026-12-30".
+        self.assertFalse(self.mgr._reset_pane_daily_if_new_day(p1, "2026-12-29"))
+        self.assertEqual(p1.daily_study_date, "2026-12-30")
+        self.assertEqual(p1.daily_study_sec, 23000)
+        self.assertEqual(p1.daily_limit_date, "2026-12-30")
+        # Advancing to a genuinely newer date resets cleanly.
+        p1.daily_study_date = "2026-12-29"
+        p1.daily_limit_date = "2026-12-29"
+        self.assertTrue(self.mgr._reset_pane_daily_if_new_day(p1, "2026-12-30"))
+        self.assertEqual(p1.daily_study_date, "2026-12-30")
+        self.assertEqual(p1.daily_study_sec, 0)
+        self.assertEqual(p1.daily_limit_date, "")
+
 
 class TestCloudProApiAndUi(unittest.TestCase):
     def setUp(self) -> None:

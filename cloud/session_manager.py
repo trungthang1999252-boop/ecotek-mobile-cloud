@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import csv
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import gc
 import hashlib
 import io
@@ -74,6 +74,7 @@ from src.scroll_pin import (
 )
 
 logger = logging.getLogger(__name__)
+_VN_TZ = timezone(timedelta(hours=7))
 
 DEFAULT_PINNED_PRIORITY_KEYS: tuple[str, ...] = (
     "c:051199010844",  # BUI THI LE HUYEN N (Huyen)
@@ -4284,7 +4285,7 @@ class CloudSessionManager:
         return "\ufeff" + buf.getvalue()
 
     def _local_date_str(self) -> str:
-        return datetime.now().strftime("%Y-%m-%d")
+        return datetime.now(_VN_TZ).strftime("%Y-%m-%d")
 
     def _normalize_pinned_key(self, raw: str) -> str:
         s = str(raw or "").strip()
@@ -4340,11 +4341,11 @@ class CloudSessionManager:
     def _reset_pane_daily_if_new_day(
         self, pane: CloudBrowserPane, today_str: str
     ) -> bool:
-        if pane.daily_study_date and pane.daily_study_date != today_str:
+        if pane.daily_study_date and pane.daily_study_date < today_str:
             pane.daily_study_sec = 0
             pane.daily_study_date = today_str
             pane._daily_study_last_tick_mono = 0.0
-        if pane.daily_limit_date and pane.daily_limit_date != today_str:
+        if pane.daily_limit_date and pane.daily_limit_date < today_str:
             pane.daily_limit_date = ""
             return True
         return False
@@ -4380,7 +4381,7 @@ class CloudSessionManager:
                 and not p_d.lesson_timer.paused
                 and not p_d.lesson_timer.is_finished(now_mono=now_mono)
             ):
-                if p_d.daily_study_date != today_str:
+                if not p_d.daily_study_date or p_d.daily_study_date < today_str:
                     p_d.daily_study_date = today_str
                     p_d.daily_study_sec = 0
                     p_d._daily_study_last_tick_mono = 0.0
